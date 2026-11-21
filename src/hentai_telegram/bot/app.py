@@ -9,7 +9,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from hentai_telegram.bot.access import parse_command
 from hentai_telegram.bot.commands import configure_commands
-from hentai_telegram.bot.presentation import describe_task
+from hentai_telegram.bot.presentation import describe_manga, describe_task
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.services.diagnostics import Diagnostics
@@ -72,6 +72,7 @@ def create_dispatcher(
             "🤖 <b>Hentai-Telegram 频道搬运机器人</b>\n\n"
             "本机器人负责将禁漫漫画抓取并转存至 <b>Telegraph (Instant View)</b>，最后自动发布到指定的 Telegram 频道。\n\n"
             "📌 <b>常用指令</b>：\n"
+            "• <code>/check &lt;ID或链接&gt;</code>：检查漫画信息（仅查询，不下载或发布）\n"
             "• <code>/jm &lt;ID或链接&gt;</code>：抓取漫画并发布到频道\n"
             "• <code>/del &lt;ID或链接&gt;</code>：删除漫画（清理缓存、R2存储、Telegraph页面与频道消息）\n"
             "• <code>/tasks</code>：查看正在处理和排队的任务\n"
@@ -83,6 +84,29 @@ def create_dispatcher(
             "💡 <b>提示</b>：在私聊中直接发送漫画数字 ID 或链接，机器人将自动为您入队！"
         )
         await message.answer(text, parse_mode="HTML")
+
+    @router.message(Command("check"))
+    async def check_handler(message: Message):
+        _, _, arg = parse_command(message.text or "")
+        if not arg.strip():
+            await message.answer(
+                "请输入漫画 ID 或链接，例如：\n"
+                "<code>/check 123456</code> 或 <code>/check JM123456</code>\n"
+                "仅查询漫画信息，不会下载或发布。",
+                parse_mode="HTML",
+            )
+            return
+
+        reply = await message.answer("⏳ 正在检查漫画信息...")
+        try:
+            manga = await service.check(arg.strip(), message.from_user.id)
+            text = describe_manga(manga)
+        except (ValueError, JobError) as exc:
+            text = f"❌ <b>检查失败</b>\n{escape(str(exc)[:500])}"
+        except Exception:
+            logger.exception("check_manga_failed")
+            text = "❌ <b>检查失败</b>\n系统暂时无法查询漫画信息，请稍后重试。"
+        await reply.edit_text(text, parse_mode="HTML")
 
     @router.message(Command("channel"))
     async def channel_handler(message: Message):

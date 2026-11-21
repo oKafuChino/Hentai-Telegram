@@ -52,6 +52,14 @@ class TaskService:
         if not self.allowed_user_ids or user_id not in self.allowed_user_ids:
             raise ValueError("抱歉，本机器人为私有频道管理机器人，仅管理员可用。")
 
+    async def check(self, reference: str, user_id: int) -> Manga:
+        """Fetch current manga metadata without creating a download task."""
+        self.authorize(user_id)
+        source_id = parse_reference(reference, self.domains)
+        manga: Manga = await self.provider.get_manga(source_id)
+        self.authorize(user_id)
+        return manga
+
     async def download(
         self,
         reference: str,

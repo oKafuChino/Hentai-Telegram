@@ -1,6 +1,7 @@
 import json
 from html import escape
 
+from hentai_telegram.domain.models import Manga
 from hentai_telegram.services.channel_push import channel_post_link
 
 STATUS = {
@@ -15,6 +16,32 @@ STATUS = {
     "CANCEL_REQUESTED": "⏳ 正在取消任务",
     "CANCELLED": "🚫 任务已取消",
 }
+
+
+def describe_manga(manga: Manga) -> str:
+    """Render a bounded metadata preview with escaped provider text."""
+    def field(value: str, limit: int) -> str:
+        value = value.strip()
+        if len(value) > limit:
+            value = value[:limit - 1] + "…"
+        return escape(value or "未知")
+
+    lines = [
+        "📖 <b>漫画信息</b>",
+        f"• 标题：<b>{field(manga.title, 200)}</b>",
+        f"• 漫画 ID：<code>JM{field(manga.source_id, 16)}</code>",
+        f"• 作者：{field('、'.join(manga.authors), 200)}",
+        f"• 标签：{field('、'.join(manga.tags) or '暂无', 300)}",
+        f"• 章节数：{len(manga.chapters)}",
+    ]
+    if manga.chapters:
+        lines.extend(["", "📚 <b>章节预览</b>"])
+        for chapter in manga.chapters[:10]:
+            lines.append(f"• {chapter.ordinal}. {field(chapter.title, 100)}")
+        if len(manga.chapters) > 10:
+            lines.append(f"…另有 {len(manga.chapters) - 10} 个章节")
+    lines.extend(["", "ℹ️ 仅查询信息，未创建下载或发布任务。"])
+    return "\n".join(lines)
 
 
 def describe_task(task: dict, channel_id: str = "") -> str:

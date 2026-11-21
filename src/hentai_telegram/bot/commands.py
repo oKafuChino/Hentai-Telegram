@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 COMMANDS = (
     ("start", "启动并查看使用说明"),
     ("help", "使用帮助与指令说明"),
+    ("check", "检查漫画信息：/check 123456"),
     ("jm", "下载并发布到频道：/jm 123456"),
     ("del", "删除指定漫画：/del 123456"),
     ("tasks", "查看当前任务列表"),
