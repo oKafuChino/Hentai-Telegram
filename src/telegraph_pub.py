@@ -11,9 +11,11 @@ import httpx
 
 try:
     from src.config import Settings
+    from src.hentai_telegram.integrations.telegraph_titles import telegraph_title_matches
     from src.utils import setup_logger
 except ImportError:
     from config import Settings
+    from hentai_telegram.integrations.telegraph_titles import telegraph_title_matches
     from utils import setup_logger
 
 logger = setup_logger("telegraph_pub")
@@ -107,11 +109,11 @@ class TelegraphPublisher:
         path = res["path"]
         url = res["url"]
 
-        # Rename back to original title with retries and propagation check
+        title = title[:64]
         renamed = False
         for attempt in range(1, 4):
             try:
-                self._edit_page_raw(path, title[:64], content_nodes)
+                self._edit_page_raw(path, title, content_nodes)
                 renamed = True
                 break
             except Exception as exc:  # noqa: BLE001
@@ -123,29 +125,18 @@ class TelegraphPublisher:
             logger.error(f"更新 Telegraph 页面真实标题失败: {path}")
             raise RuntimeError(f"更新 Telegraph 页面真实标题失败: {path}")
 
-        if self.settle_delay > 0:
-            for attempt in range(1, 4):
+        with httpx.Client(timeout=10.0) as client:
+            for _ in range(3):
+                if self.settle_delay > 0:
+                    time.sleep(self.settle_delay)
                 try:
-                    page_data = self._call_api_sync("getPage", {"path": path, "return_content": False})
-                    if page_data.get("title") != random_title:
-                        break
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(f"getPage title check failed path={path}: {exc}")
-                time.sleep(0.5 * attempt)
+                    resp = client.get(url)
+                    if resp.status_code == 200 and telegraph_title_matches(resp.text, title):
+                        return {"path": path, "url": url}
+                except (httpx.RequestError, UnicodeError) as exc:
+                    logger.debug("telegraph_web_title_check_error path=%s error=%s", path, exc)
 
-            try:
-                with httpx.Client(timeout=10.0) as client:
-                    for attempt in range(1, 4):
-                        resp = client.get(url)
-                        if resp.status_code == 200 and random_title not in resp.text:
-                            break
-                        time.sleep(0.8 * attempt)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"Web check failed url={url}: {exc}")
-
-            time.sleep(self.settle_delay)
-
-        return {"path": path, "url": url}
+        raise RuntimeError(f"Telegraph 页面标题尚未生效: {path}")
 
     def _edit_page_raw(self, path: str, title: str, content_nodes: list[dict[str, Any]]) -> None:
         """Edit an existing Telegraph page."""

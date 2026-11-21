@@ -15,8 +15,12 @@ class CommandProvider:
     source = "jmcomic"
 
     def child_environment(self):
+        private_prefixes = (
+            "TELEGRAM_", "TG_", "TELEGRAPH_", "CATBOX_", "S3_", "R2_", "B2_", "AWS_",
+            "KOMGA_", "AGENT_", "DOWNLOAD_AGENT_", "DISTRIBUTED_", "EXHENTAI_",
+        )
         return {key: value for key, value in os.environ.items()
-                if not key.startswith(("TELEGRAM_", "KOMGA_", "AGENT_", "DOWNLOAD_AGENT_", "DISTRIBUTED_"))}
+                if not key.upper().startswith(private_prefixes)}
 
     def error_message(self, code):
         return {

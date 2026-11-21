@@ -1,7 +1,7 @@
 import json
 from html import escape
 
-from hentai_telegram.domain.models import Manga
+from hentai_telegram.domain.models import Manga, manga_display_id
 from hentai_telegram.services.channel_push import channel_post_link
 
 STATUS = {
@@ -47,12 +47,12 @@ def describe_manga(manga: Manga) -> str:
 def describe_task(task: dict, channel_id: str = "") -> str:
     manga = json.loads(task["snapshot"]) if isinstance(task["snapshot"], str) else task["snapshot"]
     title = escape(str(manga.get("title", "未知标题"))[:200])
-    source_id = escape(str(manga.get("source_id", "")))
+    source_id = escape(manga_display_id(manga.get("source", "jmcomic"), str(manga.get("source_id", ""))))
     status_str = STATUS.get(task["status"], task["status"])
 
     lines = [
         f"📖 <b>{title}</b>",
-        f"🆔 漫画 ID：<code>JM{source_id}</code>",
+        f"🆔 漫画 ID：<code>{source_id}</code>",
         f"📊 状态：{status_str}",
     ]
 

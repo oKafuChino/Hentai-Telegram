@@ -1,36 +1,96 @@
 import json
 import logging
 import re
+import shutil
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from hentai_telegram.db.store import Store, decode_manga
-from hentai_telegram.domain.models import Manga
-from hentai_telegram.providers.reference import parse_reference
+from hentai_telegram.db.store import TERMINAL, Store, decode_manga
+from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, manga_display_id, manga_storage_id
+from hentai_telegram.providers.reference import parse_gallery_reference, parse_reference
+from hentai_telegram.storage.cbz import id_component
 
 logger = logging.getLogger(__name__)
 
 
-def _extract_telegraph_urls(val: Any) -> list[str]:
-    """Extract all Telegraph URLs from string, dict, or list recursively."""
+def _telegraph_url(value: str) -> str | None:
+    value = value.strip()
+    if re.search(r"[\s\x00-\x1f\x7f]", value):
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != "telegra.ph":
+        return None
+    if not re.fullmatch(r"/[^/\\<>'\"]+/?", parsed.path) or parsed.path.strip("/") in {".", ".."}:
+        return None
+    return f"https://telegra.ph{parsed.path.rstrip('/')}"
+
+
+def _stored_telegraph_urls(val: Any) -> list[str]:
     if not val:
         return []
     if isinstance(val, (list, tuple)):
-        urls: list[str] = []
-        for v in val:
-            urls.extend(_extract_telegraph_urls(v))
-        return urls
-    val_str = str(val).strip()
-    if val_str.startswith("[") and val_str.endswith("]"):
+        return [url for v in val if isinstance(v, str) and (url := _telegraph_url(v))]
+    if not isinstance(val, str):
+        return []
+    if val.lstrip().startswith("["):
         try:
-            parsed = json.loads(val_str)
-            if isinstance(parsed, list):
-                return _extract_telegraph_urls(parsed)
-        except (json.JSONDecodeError, TypeError):
-            pass
-    matches = re.findall(r"https?://telegra\.ph/[^\s\"',?#<>]+", val_str)
-    if matches:
-        return [m.rstrip("/") for m in matches]
-    return []
+            parsed = json.loads(val)
+        except json.JSONDecodeError:
+            return []
+        return _stored_telegraph_urls(parsed) if isinstance(parsed, list) else []
+    url = _telegraph_url(val)
+    return [url] if url else []
+
+
+def _cache_directory(path: Path) -> bool:
+    return not path.is_symlink() and not path.is_junction() and path.is_dir()
+
+
+def _delete_cache(root: Path, source: str, source_id: str, tasks: list[dict]) -> int:
+    if not root.is_dir():
+        return 0
+
+    candidates: set[Path] = set()
+    staging = root / "staging"
+    if _cache_directory(staging):
+        for task in tasks:
+            task_id = task["id"]
+            if re.fullmatch(r"[a-f0-9]{32}", task_id):
+                candidates.update((staging / task_id, staging / f"task_{task_id}"))
+
+    id_comp = id_component(source_id)
+    markers = (f"[{id_component(source)}-{id_comp}]",)
+    legacy_names = set()
+    if source not in GALLERY_SOURCES:
+        markers += (f"[{id_comp}]", f"[JM{source_id}]", f"_JM{source_id}")
+        legacy_names = {f"JM{source_id}", source_id}
+    for directory in (root, root / "library", root / "download"):
+        if not _cache_directory(directory):
+            continue
+        for item in directory.iterdir():
+            name = item.stem if item.suffix.lower() in {".cbz", ".zip"} else item.name
+            if name in legacy_names or name.endswith(markers):
+                candidates.add(item)
+
+    deleted = 0
+    for item in candidates:
+        try:
+            if item.is_symlink() or item.is_junction():
+                continue
+            if item.is_dir():
+                shutil.rmtree(item)
+            elif item.is_file():
+                item.unlink()
+            else:
+                continue
+            deleted += 1
+        except OSError as exc:
+            logger.warning("删除本地缓存文件失败 item=%s: %s", item, exc)
+    return deleted
 
 
 class TaskService:
@@ -41,12 +101,21 @@ class TaskService:
         domains: tuple[str, ...] = (),
         allowed_user_ids: frozenset[int] | None = None,
         telegraph=None,
+        *,
+        exhentai_provider=None,
+        ehentai_provider=None,
     ):
         self.store = store
         self.provider = provider
+        self.gallery_providers = {"exhentai": exhentai_provider, "ehentai": ehentai_provider}
         self.domains = domains
         self.allowed_user_ids = allowed_user_ids or frozenset()
         self.telegraph = telegraph
+        self._deleting: set[tuple[str, str]] = set()
+
+    def _ensure_not_deleting(self, source: str, source_id: str):
+        if (source, source_id) in self._deleting:
+            raise ValueError("该漫画正在删除，请稍后重试")
 
     def authorize(self, user_id: int):
         if not self.allowed_user_ids or user_id not in self.allowed_user_ids:
@@ -70,9 +139,45 @@ class TaskService:
     ) -> dict:
         self.authorize(user_id)
         source_id = parse_reference(reference, self.domains)
-        self.store.check_submission(getattr(self.provider, "source", "jmcomic"), source_id, user_id, force=force)
-        manga: Manga = await self.provider.get_manga(source_id)
+        source = getattr(self.provider, "source", "jmcomic")
+        return await self._submit(self.provider, source, source_id, source_id, user_id, chat_id, message_id, force)
+
+    async def download_exhentai(
+        self,
+        reference: str,
+        user_id: int,
+        chat_id: int,
+        message_id: int | None = None,
+        force: bool = False,
+    ) -> dict:
+        return await self.download_gallery(reference, user_id, chat_id, message_id, force, source="exhentai")
+
+    async def download_gallery(
+        self,
+        reference: str,
+        user_id: int,
+        chat_id: int,
+        message_id: int | None = None,
+        force: bool = False,
+        *,
+        source: str,
+    ) -> dict:
         self.authorize(user_id)
+        source_id, gallery_url = parse_gallery_reference(reference, source)
+        provider = self.gallery_providers[source]
+        if provider is None:
+            raise ValueError(f"{GALLERY_SOURCES[source][0]} 下载模块未配置")
+        return await self._submit(
+            provider, source, source_id, gallery_url, user_id, chat_id, message_id, force,
+        )
+
+    async def _submit(self, provider, source, source_id, reference, user_id, chat_id, message_id, force):
+        self._ensure_not_deleting(source, source_id)
+        self.store.check_submission(source, source_id, user_id, force=force)
+        manga: Manga = await provider.get_manga(reference)
+        self.authorize(user_id)
+        self._ensure_not_deleting(source, source_id)
+        self.store.check_submission(source, source_id, user_id, force=force)
         return self.store.submit(manga, user_id, chat_id, message_id=message_id, force=force)
 
     def get(self, task_id: str, user_id: int) -> dict:
@@ -92,6 +197,7 @@ class TaskService:
         if task["status"] != "FAILED":
             raise ValueError("只能重试失败的任务")
         manga = decode_manga(task["snapshot"])
+        self._ensure_not_deleting(manga.source, manga.source_id)
         return self.store.submit(
             manga,
             user_id,
@@ -117,11 +223,10 @@ class TaskService:
         self.authorize(user_id)
         active_telegraph = telegraph_client or self.telegraph
 
-        # Check if reference is a direct Telegraph URL
-        if "telegra.ph/" in reference.lower():
+        clean_url = _telegraph_url(reference)
+        if clean_url:
             if not active_telegraph:
                 raise ValueError("未配置 Telegraph 客户端，无法清空 Telegraph 页面")
-            clean_url = reference.strip()
             deleted = await active_telegraph.delete_page(clean_url)
             if not deleted:
                 raise ValueError(f"清空 Telegraph 页面失败，请确认链接有效且由本账号创建: {clean_url}")
@@ -137,27 +242,38 @@ class TaskService:
                 "deleted_local_files": 0,
             }
 
-        source_id = parse_reference(reference, self.domains)
-        source = getattr(self.provider, "source", "jmcomic")
+        for source in GALLERY_SOURCES:
+            try:
+                source_id, _ = parse_gallery_reference(reference, source)
+                break
+            except ValueError:
+                continue
+        else:
+            source_id = parse_reference(reference, self.domains)
+            source = getattr(self.provider, "source", "jmcomic")
+        self._ensure_not_deleting(source, source_id)
+        key = (source, source_id)
+        self._deleting.add(key)
+        try:
+            return await self._delete_manga(source, source_id, bot, channel_id, s3_client, storage_root, active_telegraph)
+        finally:
+            self._deleting.remove(key)
 
+    async def _delete_manga(self, source, source_id, bot, channel_id, s3_client, storage_root, active_telegraph):
         # 1. Fetch details before database deletion
         manga_info = self.store.get_manga_with_details(source, source_id)
-        title = manga_info["title"] if manga_info else f"JM{source_id}"
+        title = manga_info["title"] if manga_info else manga_display_id(source, source_id)
         tasks = manga_info.get("tasks", []) if manga_info else []
         chapters = manga_info.get("chapters", []) if manga_info else []
+        if any(task["status"] not in TERMINAL for task in tasks):
+            raise ValueError("该漫画还有未结束的任务，请先取消或等待任务结束")
 
         # 2. Telegraph pages deletion
         deleted_telegraph_count = 0
         if active_telegraph and manga_info:
-            telegraph_urls: list[str] = []
-            if manga_info.get("index_url"):
-                telegraph_urls.extend(_extract_telegraph_urls(manga_info["index_url"]))
+            telegraph_urls = _stored_telegraph_urls(manga_info.get("index_url"))
             for ch in chapters:
-                if ch.get("telegraph_url"):
-                    telegraph_urls.extend(_extract_telegraph_urls(ch["telegraph_url"]))
-            for t in tasks:
-                if t.get("snapshot"):
-                    telegraph_urls.extend(_extract_telegraph_urls(t["snapshot"]))
+                telegraph_urls.extend(_stored_telegraph_urls(ch.get("telegraph_url")))
 
             unique_telegraph_urls = list(dict.fromkeys(telegraph_urls))
             if unique_telegraph_urls:
@@ -189,67 +305,18 @@ class TaskService:
         deleted_r2_count = 0
         if s3_client and s3_client.is_configured():
             try:
-                deleted_r2_count = await s3_client.delete_manga_objects(source_id)
+                deleted_r2_count = await s3_client.delete_manga_objects(manga_storage_id(source, source_id))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("删除R2对象失败 (source_id=%s): %s", source_id, exc)
 
         # 5. Local cache and staging deletion
-        deleted_local_files = 0
-        if storage_root:
-            import shutil
-            from pathlib import Path
-
-            from hentai_telegram.storage.cbz import id_component
-
-            root_path = Path(storage_root).resolve()
-            if root_path.is_dir():
-                staging_dir = (root_path / "staging").resolve()
-                for t in tasks:
-                    t_stage = (staging_dir / f"task_{t['id']}").resolve()
-                    if t_stage.exists() and t_stage.is_relative_to(staging_dir) and t_stage != staging_dir:
-                        shutil.rmtree(t_stage, ignore_errors=True)
-                        deleted_local_files += 1
-
-                id_comp = id_component(source_id)
-                src_comp = id_component(source)
-                matched_items = set()
-
-                def _scan_and_match(directory: Path):
-                    if not directory.is_dir():
-                        return
-                    for item in directory.iterdir():
-                        if item == staging_dir or item.name == "staging":
-                            continue
-                        name = item.name
-                        if (
-                            f"[{src_comp}-{id_comp}]" in name
-                            or f"[{id_comp}]" in name
-                            or f"[JM{source_id}]" in name
-                            or f"_JM{source_id}" in name
-                            or name in (f"JM{source_id}", str(source_id))
-                        ):
-                            matched_items.add(item)
-
-                _scan_and_match(root_path)
-                for sub in ("library", "download"):
-                    _scan_and_match((root_path / sub).resolve())
-
-                for item in matched_items:
-                    try:
-                        if item.is_relative_to(root_path) and item != root_path and item != staging_dir:
-                            if item.is_dir():
-                                shutil.rmtree(item, ignore_errors=True)
-                                deleted_local_files += 1
-                            elif item.is_file():
-                                item.unlink(missing_ok=True)
-                                deleted_local_files += 1
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("删除本地缓存文件失败 item=%s: %s", item, exc)
+        deleted_local_files = _delete_cache(Path(storage_root).resolve(), source, source_id, tasks) if storage_root else 0
 
         # 6. Database record deletion
         self.store.delete_manga(source, source_id)
 
         return {
+            "source": source,
             "source_id": source_id,
             "title": title,
             "found_in_db": bool(manga_info),

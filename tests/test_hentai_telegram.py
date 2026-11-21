@@ -1,17 +1,22 @@
 import io
 import json
+import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from PIL import Image
 
+from hentai_telegram.bot.app import AdminAuthorization
 from hentai_telegram.bot.presentation import describe_task
 from hentai_telegram.config import Settings
 from hentai_telegram.db.store import Store
 from hentai_telegram.domain.models import Chapter, Manga, Page
-from hentai_telegram.integrations.telegraph import TelegraphClient
+from hentai_telegram.integrations.telegraph import TelegraphClient, TelegraphError
+from hentai_telegram.providers.command import CommandProvider
 from hentai_telegram.runtime import instance_lock
 from hentai_telegram.services.channel_push import ChannelPublisher, channel_post_link
 from hentai_telegram.services.tasks import TaskService
@@ -93,6 +98,40 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         # Should not raise for authorized admin
         svc.authorize(1001)
 
+    async def test_admin_group_messages_only_dispatch_explicit_downloads(self):
+        middleware = AdminAuthorization(frozenset({1001}))
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=1001, is_bot=False),
+            chat=SimpleNamespace(type="supergroup"),
+            answer=AsyncMock(),
+        )
+        handler = AsyncMock()
+        for text in ("12345", "https://example.org/album/12345", "/logs", "/status", "/del 12345"):
+            with self.subTest(text=text):
+                message.text = text
+                await middleware(handler, message, {})
+                handler.assert_not_awaited()
+
+        message.text = "/jm 12345"
+        await middleware(handler, message, {})
+        handler.assert_awaited_once()
+
+        handler.reset_mock()
+        message.chat.type = "private"
+        message.text = "/logs"
+        await middleware(handler, message, {})
+        handler.assert_awaited_once()
+
+    def test_provider_child_keeps_provider_settings_without_service_credentials(self):
+        provider = CommandProvider('["provider"]')
+        provider_inputs = {"JM_API_DOMAINS": "example.org", "HTTP_PROXY": "http://example.org"}
+        service_inputs = dict.fromkeys((
+            "TELEGRAM_BOT_TOKEN", "TG_BOT_TOKEN", "TELEGRAPH_ACCESS_TOKEN", "CATBOX_USERHASH",
+            "S3_SECRET_ACCESS_KEY", "R2_ACCESS_KEY_ID", "b2_application_key", "AWS_SESSION_TOKEN",
+        ), "dummy")
+        with patch.dict(os.environ, provider_inputs | service_inputs, clear=True):
+            self.assertEqual(provider.child_environment(), provider_inputs)
+
     async def test_task_service_submission_and_deduplication(self):
         svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
         task = await svc.download("12345", 1001, 1001, message_id=10)
@@ -161,6 +200,22 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
             instance_lock(lock_path),
         ):
             self.assertIn("权限不足", str(ctx.exception))
+
+    async def test_telegraph_token_is_saved_and_reused(self):
+        path = self.root / "telegraph_token.txt"
+        session = MagicMock()
+        response = session.post.return_value.__aenter__.return_value
+        response.json = AsyncMock(return_value={"ok": True, "result": {"access_token": "test-token"}})
+        self.assertEqual(await TelegraphClient(token_file=path).ensure_token(session), "test-token")
+        self.assertEqual(path.read_text(encoding="utf-8"), "test-token")
+        if os.name == "posix":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            path.chmod(0o644)
+
+        self.assertEqual(await TelegraphClient(token_file=path).ensure_token(session), "test-token")
+        if os.name == "posix":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        session.post.assert_called_once()
 
     async def test_telegraph_upload_catbox(self):
         img = Path(self.temp_dir.name) / "sample.png"
@@ -297,10 +352,15 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
 
     async def test_task_service_delete_full_flow(self):
         svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
+        manga = await self.provider.get_manga("12345")
+        self.provider.get_manga = AsyncMock(return_value=replace(
+            manga, tags=("https://telegra.ph/unrelated-page",),
+        ))
         task = await svc.download("12345", 1001, 1001)
 
         # Set task channel_message_id in db
         self.store.update(task["id"], channel_message_id=666)
+        self.store.finish(task["id"], "COMPLETED")
 
         # Update chapter telegraph_url and manga index_url
         manga_row = self.store.get_manga("jmcomic", "12345")
@@ -314,6 +374,10 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         task_staging = storage_root / "staging" / f"task_{task['id']}"
         task_staging.mkdir(parents=True, exist_ok=True)
         (task_staging / "dummy.png").write_bytes(b"data")
+        current_staging = storage_root / "staging" / task["id"]
+        current_staging.mkdir()
+        unrelated_cache = storage_root / "Test _JM123456"
+        unrelated_cache.mkdir()
 
         # Mock bot, s3_client, telegraph
         mock_bot = AsyncMock()
@@ -341,18 +405,50 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["deleted_r2_count"], 12)
         self.assertEqual(res["deleted_tasks"], 1)
         self.assertEqual(res["deleted_chapters"], 2)
-        self.assertEqual(res["deleted_local_files"], 1)
+        self.assertEqual(res["deleted_local_files"], 2)
 
         mock_bot.delete_message.assert_called_once_with(chat_id=-1009999999, message_id=666)
         mock_s3.delete_manga_objects.assert_called_once_with("12345")
-        mock_telegraph.delete_pages.assert_called_once()
+        mock_telegraph.delete_pages.assert_awaited_once_with([
+            "https://telegra.ph/index-12345", "https://telegra.ph/ch-1", "https://telegra.ph/ch-2",
+        ])
         self.assertFalse(task_staging.exists())
+        self.assertFalse(current_staging.exists())
+        self.assertTrue(unrelated_cache.exists())
         self.assertIsNone(self.store.get_manga("jmcomic", "12345"))
+
+    async def test_task_service_refuses_to_delete_active_manga(self):
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
+        task = await svc.download("12345", 1001, 1001)
+        bot = AsyncMock()
+        with self.assertRaisesRegex(ValueError, "未结束的任务"):
+            await svc.delete("12345", 1001, bot=bot, channel_id="-1009999999")
+        bot.delete_message.assert_not_awaited()
+        self.assertEqual(self.store.get(task["id"])["status"], "QUEUED")
+
+    async def test_task_service_blocks_submission_and_retry_during_manga_deletion(self):
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
+        task = await svc.download("12345", 1001, 1001)
+        self.store.finish(task["id"], "FAILED")
+        self.store.update_manga(task["manga_id"], index_url="https://telegra.ph/recorded-page")
+
+        async def delete_pages(_):
+            with self.assertRaisesRegex(ValueError, "正在删除"):
+                await svc.download("12345", 1001, 1001, force=True)
+            with self.assertRaisesRegex(ValueError, "正在删除"):
+                svc.retry(task["id"], 1001)
+            return 1
+
+        telegraph = SimpleNamespace(delete_pages=AsyncMock(side_effect=delete_pages))
+        await svc.delete("12345", 1001, telegraph_client=telegraph)
+        telegraph.delete_pages.assert_awaited_once()
+        self.assertEqual((await svc.download("12345", 1001, 1001))["status"], "QUEUED")
 
     async def test_task_service_delete_channel_delete_exception_handled(self):
         svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
         task = await svc.download("77777", 1001, 1001)
         self.store.update(task["id"], channel_message_id=999)
+        self.store.finish(task["id"], "COMPLETED")
 
         mock_bot = AsyncMock()
         mock_bot.delete_message.side_effect = Exception("Message already deleted")
@@ -380,6 +476,13 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["source_id"], "Telegraph")
         self.assertEqual(res["deleted_telegraph_count"], 1)
         mock_telegraph.delete_page.assert_called_once_with("https://telegra.ph/my-manga-page")
+
+    async def test_task_service_delete_requires_exact_telegraph_host(self):
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
+        telegraph = AsyncMock()
+        with self.assertRaises(ValueError):
+            await svc.delete("https://example.org/telegra.ph/unrelated", 1001, telegraph_client=telegraph)
+        telegraph.delete_page.assert_not_awaited()
 
     async def test_telegraph_client_delete_page(self):
         client = TelegraphClient(access_token="test_token")
@@ -424,6 +527,13 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
 
         mock_session = MagicMock()
         mock_session.post.return_value.__aenter__.side_effect = [mock_create_resp, mock_edit_resp]
+        mock_web_resp = AsyncMock(status=200)
+        mock_web_resp.text.return_value = (
+            '<meta property="og:title" content="实际漫画原标题">'
+            '<meta property="og:url" content="https://telegra.ph/random-uuid-slug-11-15">'
+            '<h1>实际漫画原标题</h1>'
+        )
+        mock_session.get.return_value.__aenter__.return_value = mock_web_resp
 
         content = [{"tag": "p", "children": ["测试正文"]}]
         url = await client.create_page(
@@ -434,6 +544,7 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(url, "https://telegra.ph/random-uuid-slug-11-15")
         self.assertEqual(mock_session.post.call_count, 2)
+        self.assertEqual(mock_session.get.call_args.args, (url,))
 
         # 1st call: createPage with random UUID as title
         call_create = mock_session.post.call_args_list[0]
@@ -451,35 +562,54 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edit_payload["path"], "random-uuid-slug-11-15")
         self.assertEqual(edit_payload["title"], "实际漫画原标题")
 
-    async def test_restore_and_verify_title_checks(self):
-        client = TelegraphClient(access_token="test_token", settle_delay=0.01)
+    async def test_restore_and_verify_title_waits_for_public_preview_and_heading(self):
+        client = TelegraphClient(access_token="test_token", settle_delay=0)
         mock_edit_resp = AsyncMock()
         mock_edit_resp.status = 200
-        mock_edit_resp.json.return_value = {"ok": True, "result": {"title": "新标题"}}
+        mock_edit_resp.json.return_value = {"ok": True, "result": {"title": "新 & 标题"}}
 
-        mock_get_api_resp = AsyncMock()
-        mock_get_api_resp.status = 200
-        mock_get_api_resp.json.return_value = {"ok": True, "result": {"title": "新标题"}}
-
-        mock_get_web_resp = AsyncMock()
-        mock_get_web_resp.status = 200
-        mock_get_web_resp.text.return_value = "<html><head><title>新标题</title></head></html>"
+        mock_get_web_resp = AsyncMock(status=200)
+        mock_get_web_resp.text.side_effect = [
+            '<meta property="og:title" content="old-uuid"><h1>新 &amp; 标题</h1>',
+            '<meta property="og:title" content="新 &amp; 标题"><h1>old-uuid</h1>',
+            '<meta property="og:title" content="新 &amp; 标题"><h1>新 &amp; 标题</h1>',
+        ]
 
         mock_session = MagicMock()
         mock_session.post.return_value.__aenter__.return_value = mock_edit_resp
-        mock_session.get.return_value.__aenter__.side_effect = [mock_get_api_resp, mock_get_web_resp]
+        mock_session.get.return_value.__aenter__.return_value = mock_get_web_resp
 
         await client._restore_and_verify_title(
             session=mock_session,
             page_path="test-path",
             page_url="https://telegra.ph/test-path",
-            title="新标题",
+            title="新 & 标题",
             content=[],
-            temp_uuid="old-uuid",
         )
 
         self.assertEqual(mock_session.post.call_count, 1)
-        self.assertEqual(mock_session.get.call_count, 2)
+        self.assertEqual(mock_session.get.call_count, 3)
+
+    async def test_create_page_rejects_unconfirmed_public_title(self):
+        client = TelegraphClient(access_token="test_token", settle_delay=0)
+        create_resp = AsyncMock(status=200)
+        create_resp.json.return_value = {
+            "ok": True,
+            "result": {"path": "old-uuid", "url": "https://telegra.ph/old-uuid"},
+        }
+        web_resp = AsyncMock(status=200)
+        web_resp.text.return_value = '<meta property="og:title" content="old-uuid"><h1>old-uuid</h1>'
+        session = MagicMock()
+        session.post.return_value.__aenter__.return_value = create_resp
+        session.get.return_value.__aenter__.return_value = web_resp
+
+        with (
+            patch.object(client, "edit_page", return_value=True),
+            self.assertRaisesRegex(TelegraphError, "页面标题尚未生效"),
+        ):
+            await client.create_page(session, "新标题", [])
+
+        self.assertEqual(session.get.call_count, 3)
 
     def test_staged_pages_supports_jpeg(self):
         staging = Path(self.temp_dir.name) / "test_staged"

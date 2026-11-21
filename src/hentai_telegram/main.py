@@ -11,6 +11,8 @@ from hentai_telegram.domain.errors import JobError
 from hentai_telegram.integrations.telegraph import TelegraphClient
 from hentai_telegram.providers.builtin import JmProvider
 from hentai_telegram.providers.command import CommandProvider
+from hentai_telegram.providers.ehentai import EHentaiProvider
+from hentai_telegram.providers.exhentai import ExHentaiProvider
 from hentai_telegram.runtime import JsonFormatter, backup_database, database_path, instance_lock
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.services.diagnostics import Diagnostics, RecentLogs
@@ -28,6 +30,10 @@ async def run(settings: Settings, db_path, recent_logs):
 
     provider_type = CommandProvider if os.getenv("PROVIDER_COMMAND") else JmProvider
     provider = provider_type(settings.provider_command, settings.operation_timeout)
+    exhentai_provider = ExHentaiProvider(
+        settings.exhentai_cookie, settings.operation_timeout, settings.max_chapter_pages,
+    )
+    ehentai_provider = EHentaiProvider(settings.operation_timeout, settings.max_chapter_pages)
 
     store = Store(db_path)
 
@@ -57,7 +63,10 @@ async def run(settings: Settings, db_path, recent_logs):
 
     bot = Bot(settings.telegram_bot_token)
     publisher = ChannelPublisher(bot, settings.telegram_channel_id)
-    worker = Worker(store, provider, telegraph, publisher, settings)
+    worker = Worker(
+        store, provider, telegraph, publisher, settings,
+        exhentai_provider=exhentai_provider, ehentai_provider=ehentai_provider,
+    )
     users = UserService(settings.allowed_user_ids)
     task_service = TaskService(
         store,
@@ -65,6 +74,8 @@ async def run(settings: Settings, db_path, recent_logs):
         settings.provider_domains,
         settings.allowed_user_ids,
         telegraph=telegraph,
+        exhentai_provider=exhentai_provider,
+        ehentai_provider=ehentai_provider,
     )
     diagnostics = Diagnostics(users, worker, recent_logs, publisher)
 

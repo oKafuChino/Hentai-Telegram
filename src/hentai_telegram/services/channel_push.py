@@ -4,7 +4,7 @@ from pathlib import Path
 
 from aiogram import Bot
 
-from hentai_telegram.domain.models import Manga
+from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, manga_display_id
 
 logger = logging.getLogger(__name__)
 
@@ -62,21 +62,21 @@ class ChannelPublisher:
         raw_source = getattr(manga, "source", None) or "jmcomic"
         if raw_source.lower() in ("jmcomic", "jm"):
             source_name = "JMComic"
+        elif raw_source in GALLERY_SOURCES:
+            source_name = GALLERY_SOURCES[raw_source][0]
         else:
             source_name = raw_source
 
         authors_text = escape(", ".join(manga.authors) if manga.authors else "未知")
         tags_text = escape(", ".join(manga.tags[:15]) if manga.tags else "无")
         title_text = escape(manga.title)
-        raw_sid = str(manga.source_id).strip()
-        clean_sid = raw_sid[2:] if raw_sid.upper().startswith("JM") else raw_sid
-        source_id_text = escape(clean_sid)
+        source_id_text = escape(manga_display_id(raw_source, str(manga.source_id).strip()))
 
         caption_lines = [
             f"📚 <b>{title_text}</b>",
             f"📝 作者：{authors_text}",
             f"🏷 标签：{tags_text}",
-            f"🆔 漫画 ID：<code>JM{source_id_text}</code>",
+            f"🆔 漫画 ID：<code>{source_id_text}</code>",
             f"📖 来源:{escape(source_name)}",
         ]
 

@@ -4,6 +4,18 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+GALLERY_SOURCES = {"ehentai": ("E-Hentai", "EH"), "exhentai": ("ExHentai", "EX")}
+
+
+def manga_display_id(source: str, source_id: str) -> str:
+    if source in GALLERY_SOURCES:
+        return f"{GALLERY_SOURCES[source][1]}{source_id}"
+    return source_id if source_id.upper().startswith("JM") else f"JM{source_id}"
+
+
+def manga_storage_id(source: str, source_id: str) -> str:
+    return f"{source}-{source_id}" if source in GALLERY_SOURCES else source_id
+
 
 def normalize_tags(value: Any) -> tuple[str, ...]:
     if isinstance(value, str):

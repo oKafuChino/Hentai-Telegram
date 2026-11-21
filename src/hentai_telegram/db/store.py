@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from hentai_telegram.domain.models import Chapter, Manga, Page, normalize_tags
+from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page, normalize_tags
 
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
 
@@ -172,7 +172,9 @@ class Store:
         if row:
             if row["status"] == "COMPLETED":
                 if not force:
-                    raise ValueError("该漫画已完成并发布到频道。如需强制重新抓取发布，请使用：/jm <ID> force")
+                    gallery = GALLERY_SOURCES.get(source)
+                    command = f"/{gallery[1].lower()} <链接> force" if gallery else "/jm <ID> force"
+                    raise ValueError(f"该漫画已完成并发布到频道。如需强制重新抓取发布，请使用：{command}")
                 return
             raise ValueError(f"该漫画已有正在处理的任务 (状态: {row['status']})")
 
@@ -205,6 +207,8 @@ class Store:
                 )
                 if force:
                     db.execute("UPDATE chapters SET telegraph_url=NULL, status='PENDING' WHERE manga_id=?", (manga_id,))
+                    if manga.source in GALLERY_SOURCES:
+                        db.execute("UPDATE chapters SET pages=NULL WHERE manga_id=?", (manga_id,))
             else:
                 cursor = db.execute(
                     "INSERT INTO manga(source, source_id, title, authors, tags, cover_url, created_at) "
@@ -303,7 +307,7 @@ class Store:
     def tasks(self, limit: int = 20, active_only: bool = False) -> list[dict]:
         where = "WHERE status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')" if active_only else ""
         rows = self.connection.execute(
-            f"""SELECT t.*, m.title, m.source_id as jm_id FROM tasks t
+            f"""SELECT t.*, m.title, m.source, m.source_id as jm_id FROM tasks t
                 JOIN manga m ON m.id = t.manga_id
                 {where}
                 ORDER BY t.created_at DESC LIMIT ?""",

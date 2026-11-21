@@ -11,11 +11,14 @@ from hentai_telegram.bot.access import parse_command
 from hentai_telegram.bot.commands import configure_commands
 from hentai_telegram.bot.presentation import describe_manga, describe_task
 from hentai_telegram.domain.errors import JobError
+from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id
+from hentai_telegram.providers.reference import GALLERY_HOSTS
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.services.diagnostics import Diagnostics
 from hentai_telegram.services.tasks import TaskService
 
 logger = logging.getLogger(__name__)
+GALLERY_COMMANDS = {f"/{prefix.lower()}": source for source, (_, prefix) in GALLERY_SOURCES.items()}
 
 
 class AdminAuthorization(BaseMiddleware):
@@ -32,22 +35,29 @@ class AdminAuthorization(BaseMiddleware):
         if not user or user.is_bot or not chat:
             return
 
-        # Check bot username if command has @mention
-        text = getattr(event, "text", "") or ""
-        command, recipient, _ = parse_command(text)
-        if command.startswith("/") and recipient:
-            if self.bot_username is None:
-                self.bot_username = (await data["bot"].get_me()).username or ""
-            if recipient.lower() != self.bot_username.lower():
-                return
-
-        # Restrict to configured admin IDs only
         if user.id not in self.allowed_user_ids:
             if callback:
                 await event.answer("⚠️ 仅管理员可用", show_alert=True)
             elif chat.type == "private":
                 await message.answer("⚠️ 抱歉，本机器人为私有频道管理机器人，仅管理员可用。")
             return
+
+        text = getattr(event, "text", "") or ""
+        command, recipient, _ = parse_command(text)
+        if chat.type != "private":
+            if chat.type not in {"group", "supergroup"}:
+                return
+            if callback:
+                if not (event.data or "").startswith(("cancel:", "retry:")):
+                    return
+            elif command not in {"/jm", "/download", *GALLERY_COMMANDS}:
+                return
+
+        if command.startswith("/") and recipient:
+            if self.bot_username is None:
+                self.bot_username = (await data["bot"].get_me()).username or ""
+            if recipient.lower() != self.bot_username.lower():
+                return
 
         return await handler(event, data)
 
@@ -70,10 +80,12 @@ def create_dispatcher(
     async def start_handler(message: Message):
         text = (
             "🤖 <b>Hentai-Telegram 频道搬运机器人</b>\n\n"
-            "本机器人负责将禁漫漫画抓取并转存至 <b>Telegraph (Instant View)</b>，最后自动发布到指定的 Telegram 频道。\n\n"
+            "本机器人负责将 JMComic、ExHentai 和 E-Hentai 漫画抓取并转存至 <b>Telegraph (Instant View)</b>，最后自动发布到指定的 Telegram 频道。\n\n"
             "📌 <b>常用指令</b>：\n"
             "• <code>/check &lt;ID或链接&gt;</code>：检查漫画信息（仅查询，不下载或发布）\n"
             "• <code>/jm &lt;ID或链接&gt;</code>：抓取漫画并发布到频道\n"
+            "• <code>/ex &lt;画廊链接&gt;</code>：将 ExHentai 画廊入库并发布到频道\n"
+            "• <code>/eh &lt;画廊链接&gt;</code>：将公开的 E-Hentai 画廊入库并发布到频道\n"
             "• <code>/del &lt;ID或链接&gt;</code>：删除漫画（清理缓存、R2存储、Telegraph页面与频道消息）\n"
             "• <code>/tasks</code>：查看正在处理和排队的任务\n"
             "• <code>/cancel &lt;任务ID&gt;</code>：取消指定任务\n"
@@ -146,7 +158,8 @@ def create_dispatcher(
         lines = [f"📋 <b>当前活动任务 ({len(tasks)})</b>\n"]
         buttons = []
         for t in tasks:
-            lines.append(f"• <code>{t['id'][:8]}</code> | JM{t.get('jm_id', '')} | {t['status']}")
+            source_id = manga_display_id(t.get("source", "jmcomic"), str(t.get("jm_id", "")))
+            lines.append(f"• <code>{t['id'][:8]}</code> | {escape(source_id)} | {t['status']}")
             if t["progress"]:
                 lines.append(f"  └ <i>{escape(t['progress'])}</i>")
             buttons.append([InlineKeyboardButton(text=f"⏹ 取消 {t['id'][:8]}", callback_data=f"cancel:{t['id']}")])
@@ -185,7 +198,8 @@ def create_dispatcher(
         _, _, arg = parse_command(message.text or "")
         if not arg.strip():
             await message.answer(
-                "请输入要删除的漫画 ID 或链接，例如：\n<code>/del 123456</code> 或 <code>/del JM123456</code> 或 <code>/del https://telegra.ph/...</code>",
+                "请输入要删除的 JM 漫画 ID、E-Hentai 或 ExHentai 画廊链接、或 Telegraph 链接，例如：\n"
+                "<code>/del 123456</code> 或 <code>/del https://exhentai.org/g/123456/0123456789/</code>",
                 parse_mode="HTML",
             )
             return
@@ -204,7 +218,11 @@ def create_dispatcher(
                 telegraph_client=telegraph,
             )
 
-            id_line = f"• <b>漫画 ID</b>：<code>JM{res['source_id']}</code>" if res["source_id"] != "Telegraph" else "• <b>类型</b>：Telegraph 独立页面"
+            if res["source_id"] == "Telegraph":
+                id_line = "• <b>类型</b>：Telegraph 独立页面"
+            else:
+                source_id = manga_display_id(res.get("source", "jmcomic"), res["source_id"])
+                id_line = f"• <b>漫画 ID</b>：<code>{escape(source_id)}</code>"
             lines = [
                 "🗑 <b>删除成功</b>\n",
                 f"• <b>目标名称</b>：{escape(res['title'])}",
@@ -242,17 +260,20 @@ def create_dispatcher(
         except Exception as exc:
             await query.answer(f"重试失败: {exc}", show_alert=True)
 
-    async def handle_submission(message: Message, reference: str, force: bool = False):
+    async def handle_submission(message: Message, reference: str, force: bool = False, *, gallery_source: str | None = None):
         ref_clean = reference.strip()
-        reply = await message.answer(f"⏳ 正在查询漫画 <code>{escape(ref_clean)}</code> 元数据...", parse_mode="HTML")
+        text = (
+            f"⏳ 正在查询 {GALLERY_SOURCES[gallery_source][0]} 画廊元数据..." if gallery_source else
+            f"⏳ 正在查询漫画 <code>{escape(ref_clean)}</code> 元数据..."
+        )
+        reply = await message.answer(text, parse_mode="HTML")
+        submission = dict(reference=ref_clean, user_id=message.from_user.id, chat_id=message.chat.id,
+                          message_id=reply.message_id, force=force)
         try:
-            task = await service.download(
-                reference=ref_clean,
-                user_id=message.from_user.id,
-                chat_id=message.chat.id,
-                message_id=reply.message_id,
-                force=force,
-            )
+            if gallery_source:
+                task = await service.download_gallery(**submission, source=gallery_source)
+            else:
+                task = await service.download(**submission)
             cancel_btn = [[InlineKeyboardButton(text="⏹ 取消下载", callback_data=f"cancel:{task['id']}")]]
             await reply.edit_text(
                 describe_task(task, channel_id),
@@ -261,18 +282,22 @@ def create_dispatcher(
             )
         except (ValueError, JobError) as exc:
             await reply.edit_text(f"❌ <b>提交失败</b>\n{escape(str(exc))}", parse_mode="HTML")
-        except Exception as exc:
-            logger.exception("submit_error reference=%s exc=%s", reference, exc)
-            await reply.edit_text(f"❌ <b>提交失败</b>\n系统错误: {escape(str(exc))}", parse_mode="HTML")
+        except Exception:
+            logger.exception("submit_error gallery_source=%s", gallery_source)
+            await reply.edit_text("❌ <b>提交失败</b>\n系统暂时无法提交任务，请稍后重试。", parse_mode="HTML")
 
-    @router.message(Command("jm", "download"))
-    async def jm_command_handler(message: Message):
-        _, _, arg = parse_command(message.text or "")
+    @router.message(Command("jm", "download", "ex", "eh"))
+    async def download_command_handler(message: Message):
+        command, _, arg = parse_command(message.text or "")
+        gallery_source = GALLERY_COMMANDS.get(command)
         if not arg.strip():
-            await message.answer(
-                "请输入漫画 ID 或链接，例如：\n<code>/jm 123456</code>\n如需强制重新抓取已完成的漫画：\n<code>/jm 123456 force</code>",
-                parse_mode="HTML",
-            )
+            if gallery_source:
+                name, _ = GALLERY_SOURCES[gallery_source]
+                host = GALLERY_HOSTS[gallery_source]
+                usage = f"请输入 {name} 画廊链接，例如：\n<code>{command} https://{host}/g/123456/0123456789/</code>"
+            else:
+                usage = "请输入漫画 ID 或链接，例如：\n<code>/jm 123456</code>\n如需强制重新抓取已完成的漫画：\n<code>/jm 123456 force</code>"
+            await message.answer(usage, parse_mode="HTML")
             return
         parts = arg.strip().split()
         force = False
@@ -283,7 +308,7 @@ def create_dispatcher(
             else:
                 ref_tokens.append(p)
         ref = " ".join(ref_tokens) if ref_tokens else parts[0]
-        await handle_submission(message, ref, force=force)
+        await handle_submission(message, ref, force=force, gallery_source=gallery_source)
 
     @router.message(F.text)
     async def text_handler(message: Message):

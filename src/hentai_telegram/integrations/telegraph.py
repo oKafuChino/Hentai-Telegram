@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import os
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -8,6 +10,8 @@ from typing import Any
 import aiohttp
 
 from hentai_telegram.domain.errors import JobError
+
+from .telegraph_titles import telegraph_title_matches
 
 logger = logging.getLogger(__name__)
 
@@ -39,15 +43,26 @@ class TelegraphClient:
         self.catbox_userhash = catbox_userhash.strip()
         self.s3_client = s3_client
         self.settle_delay = settle_delay
+        self._token_lock = asyncio.Lock()
 
     async def ensure_token(self, session: aiohttp.ClientSession) -> str:
         if self.access_token:
             return self.access_token
+        async with self._token_lock:
+            if not self.access_token:
+                self.access_token = await self._load_or_create_token(session)
+            return self.access_token
+
+    async def _load_or_create_token(self, session: aiohttp.ClientSession) -> str:
+        if self.token_file and self.token_file.is_symlink():
+            raise TelegraphError("Telegraph 令牌文件不能是符号链接", retryable=False)
         if self.token_file and self.token_file.is_file():
-            token = self.token_file.read_text().strip()
+            with self.token_file.open(encoding="utf-8") as stream:
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o600)
+                token = stream.read().strip()
             if token:
-                self.access_token = token
-                return self.access_token
+                return token
 
         logger.info("creating_telegraph_account author=%s", self.author_name)
         payload = {
@@ -59,16 +74,23 @@ class TelegraphClient:
             data = await resp.json()
             if not data.get("ok"):
                 raise TelegraphError(f"创建 Telegraph 账号失败: {data.get('error', '未知错误')}")
-            self.access_token = data["result"]["access_token"]
+            token = data["result"]["access_token"]
 
         if self.token_file:
             try:
                 self.token_file.parent.mkdir(parents=True, exist_ok=True)
-                self.token_file.write_text(self.access_token)
+                fd, name = tempfile.mkstemp(prefix=".telegraph-token-", dir=self.token_file.parent)
+                temporary = Path(name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        stream.write(token)
+                    temporary.replace(self.token_file)
+                finally:
+                    temporary.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("save_telegraph_token_failed error=%s", exc)
 
-        return self.access_token
+        return token
 
     async def upload_image(
         self,
@@ -271,14 +293,12 @@ class TelegraphClient:
         page_path = created_res.get("path") or created_res["url"].split("telegra.ph/")[-1]
         page_url = created_res["url"]
 
-        # Rename back to original title and ensure propagation before returning
         await self._restore_and_verify_title(
             session=session,
             page_path=page_path,
             page_url=page_url,
-            title=title,
+            title=title[:250] or "已删除",
             content=content,
-            temp_uuid=random_title,
             author_name=author_name,
             author_url=author_url,
         )
@@ -292,14 +312,10 @@ class TelegraphClient:
         page_url: str,
         title: str,
         content: list[dict[str, Any]],
-        temp_uuid: str,
         author_name: str | None = None,
         author_url: str | None = None,
     ) -> None:
-        """Restore title via editPage and ensure Telegraph web cache propagates before returning.
-
-        Prevents Telegram Instant View from caching the temporary UUID title.
-        """
+        """Restore the title and confirm it on the public page before publication."""
         clean_path = page_path.strip().split("telegra.ph/")[-1].split("?")[0].split("#")[0].strip("/")
 
         # 1. Edit page with retries until Telegraph API confirms ok
@@ -326,44 +342,23 @@ class TelegraphClient:
             logger.error("telegraph_restore_title_failed_all_attempts path=%s", clean_path)
             raise TelegraphError(f"更新 Telegraph 页面真实标题失败: {clean_path}")
 
-        # 2. Verify title via Telegraph getPage API
-        if self.settle_delay > 0:
-            for _ in range(3):
-                try:
-                    async with session.get(
-                        f"{self.api_url}/getPage/{clean_path}?return_content=false",
-                        timeout=aiohttp.ClientTimeout(total=10),
-                    ) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            current_title = data.get("result", {}).get("title", "")
-                            if current_title and current_title != temp_uuid:
-                                break
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("get_page_api_check_error path=%s error=%s", clean_path, exc)
-                    break
-                await asyncio.sleep(0.5)
+        for attempt in range(1, 4):
+            if self.settle_delay > 0:
+                await asyncio.sleep(self.settle_delay)
+            try:
+                async with session.get(page_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200 and telegraph_title_matches(await resp.text(), title):
+                        return
+                    logger.debug(
+                        "telegraph_web_title_unconfirmed path=%s attempt=%d status=%d",
+                        clean_path,
+                        attempt,
+                        resp.status,
+                    )
+            except (TimeoutError, aiohttp.ClientError, UnicodeError) as exc:
+                logger.debug("telegraph_web_title_check_error path=%s error=%s", clean_path, exc)
 
-            # 3. Verify public web page HTML does not serve stale UUID title
-            target_web_url = page_url if page_url.startswith("http") else f"https://telegra.ph/{clean_path}"
-            for attempt in range(3):
-                try:
-                    async with session.get(
-                        target_web_url,
-                        timeout=aiohttp.ClientTimeout(total=10),
-                    ) as resp:
-                        if resp.status == 200:
-                            html_text = await resp.text()
-                            if temp_uuid not in html_text:
-                                break
-                            logger.info("telegraph_web_stale_uuid_detected path=%s attempt=%d; waiting...", clean_path, attempt + 1)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("get_page_web_check_error url=%s error=%s", page_url, exc)
-                    break
-                await asyncio.sleep(0.8)
-
-            # 4. Settling delay to allow CDN edge caches to synchronize before Instant View crawler hits
-            await asyncio.sleep(self.settle_delay)
+        raise TelegraphError(f"Telegraph 页面标题尚未生效: {clean_path}")
 
     async def edit_page(
         self,

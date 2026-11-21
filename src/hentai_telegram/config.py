@@ -25,6 +25,7 @@ class Settings:
     disk_space_check_enabled: bool = False
     provider_command: str = ""
     provider_domains: tuple[str, ...] = ()
+    exhentai_cookie: str = field(default="", repr=False)
     operation_timeout: int = 300
     max_page_bytes: int = 30 * 1024 * 1024
     max_pixels: int = 50_000_000
@@ -153,6 +154,7 @@ class Settings:
             disk_space_check_enabled=os.getenv("DISK_SPACE_CHECK_ENABLED", "false").lower() in {"true", "1", "yes"},
             provider_command=os.getenv("PROVIDER_COMMAND") or json.dumps([sys.executable, "-m", "hentai_telegram.providers.jm_adapter"]),
             provider_domains=tuple(x.strip().lower() for x in os.getenv("PROVIDER_DOMAINS", "").split(",") if x.strip()),
+            exhentai_cookie=os.getenv("EXHENTAI_COOKIE", "").strip(),
             operation_timeout=_int("OPERATION_TIMEOUT", 300),
             max_page_bytes=_int("MAX_PAGE_BYTES", 30 * 1024 * 1024),
             max_pixels=_int("MAX_PIXELS", 50_000_000),

@@ -1,0 +1,243 @@
+import io
+import tempfile
+import unittest
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from aiogram import Bot
+from aiogram.types import Chat, Message, Update, User
+from PIL import Image
+
+from hentai_telegram.bot.app import create_dispatcher
+from hentai_telegram.config import Settings
+from hentai_telegram.db.store import Store
+from hentai_telegram.domain.errors import JobError
+from hentai_telegram.domain.models import Chapter, Manga, Page
+from hentai_telegram.providers.ehentai import EHentaiProvider
+from hentai_telegram.providers.exhentai import ExHentaiProvider
+from hentai_telegram.providers.reference import parse_exhentai_reference, parse_gallery_reference
+from hentai_telegram.services.tasks import TaskService
+from hentai_telegram.workers.queue import Worker
+
+GALLERY = "https://exhentai.org/g/123456/0123456789/"
+PAGE_ONE = "https://exhentai.org/s/1111111111/123456-1"
+PAGE_TWO = "https://exhentai.org/s/2222222222/123456-2"
+IMAGE_ONE = "https://images.hath.network:34567/h/first.png"
+IMAGE_TWO = "https://images.hath.network:34567/h/second.png"
+COOKIES = "ipb_member_id=123; ipb_pass_hash=sample; igneous=sample"
+PUBLIC_GALLERY = GALLERY.replace("exhentai.org", "e-hentai.org")
+
+
+def gallery_html(page_url):
+    return (
+        '<h1 id="gn">Gallery &amp; preview</h1><td class="gdt2">2 pages</td>'
+        '<a id="ta_artist:artist">Artist</a>'
+        f'<div id="gdt"><div><a href="{page_url}">thumbnail</a></div></div>'
+        '<a href="/s/0000000000/123456-2">comment link</a>'
+    ).encode()
+
+
+class MockExSession:
+    def __init__(self, host="exhentai.org"):
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2), "white").save(image, format="PNG")
+        self.image = image.getvalue()
+        gallery, page_one, page_two = (
+            url.replace("exhentai.org", host) for url in (GALLERY, PAGE_ONE, PAGE_TWO)
+        )
+        self.responses = {
+            gallery: (200, "text/html", gallery_html(page_one)),
+            f"{gallery}?p=1": (200, "text/html", gallery_html("/s/2222222222/123456-2")),
+            page_one: (200, "text/html", f'<img src="{IMAGE_ONE}" id="img">'.encode()),
+            page_two: (200, "text/html", f'<img id="img" src="{IMAGE_TWO}">'.encode()),
+            IMAGE_ONE: (200, "image/png", self.image),
+            IMAGE_TWO: (200, "image/png", self.image),
+        }
+        self.requests = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    @asynccontextmanager
+    async def get(self, url, *, headers, allow_redirects):
+        self.requests.append((url, headers, allow_redirects))
+        status, content_type, data = self.responses[url]
+
+        async def iter_chunked(size):
+            for offset in range(0, len(data), size):
+                yield data[offset:offset + size]
+
+        yield SimpleNamespace(
+            status=status, content_type=content_type, content_length=None,
+            content=SimpleNamespace(iter_chunked=iter_chunked),
+        )
+
+
+class TestExHentai(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.store = Store(self.root / "test.db")
+        self.addCleanup(self.store.close)
+        self.http = MockExSession()
+        self.provider = ExHentaiProvider(f"{COOKIES}; extra=discarded", timeout=2, max_pages=10)
+        sessions = patch.object(self.provider, "_session", return_value=self.http)
+        sessions.start()
+        self.addCleanup(sessions.stop)
+        self.jm = MagicMock(source="jmcomic")
+        self.jm.get_manga = AsyncMock(return_value=Manga(
+            "jmcomic", "123456", "JM gallery", chapters=(Chapter("123456", 1, "Chapter"),),
+        ))
+        self.service = TaskService(
+            self.store, self.jm, allowed_user_ids=frozenset({1001}), exhentai_provider=self.provider,
+        )
+
+    def test_reference_uses_exact_gallery_host_and_path(self):
+        self.assertEqual(parse_exhentai_reference(f"{GALLERY}?p=2#item"), ("123456", GALLERY))
+        for url in (
+            "123456", PAGE_ONE, GALLERY.replace("https:", "http:"),
+            GALLERY.replace("exhentai.org", "exhentai.org.example.com"),
+            GALLERY.replace("exhentai.org", "user@exhentai.org"),
+            GALLERY.replace("exhentai.org", "exhentai.org:8443"),
+        ):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                parse_exhentai_reference(url)
+
+    async def send_command(self, text, service):
+        bot = Bot("123456:TEST_TOKEN")
+        self.addAsyncCleanup(bot.session.close)
+        dispatcher = create_dispatcher(service, MagicMock(), MagicMock(), frozenset({1001}))
+        reply = SimpleNamespace(message_id=50, edit_text=AsyncMock())
+        message = Message(
+            message_id=1, date=datetime.now(UTC), chat=Chat(id=-1001, type="supergroup"),
+            from_user=User(id=1001, is_bot=False, first_name="Admin"), text=text,
+        )
+        with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply):
+            await dispatcher.feed_update(bot, Update(update_id=1, message=message))
+        return reply
+
+    async def test_submission_download_and_publish_use_exhentai(self):
+        reply = await self.send_command(f"/ex {GALLERY}?p=1", self.service)
+        task, = self.store.tasks()
+        self.assertEqual(task["status"], "QUEUED")
+        self.assertEqual(task["source"], "exhentai")
+        self.assertEqual(task["message_id"], 50)
+        self.assertIn("EX123456", reply.edit_text.call_args.args[0])
+        self.jm.get_manga.assert_not_awaited()
+        self.assertEqual(self.store.get_manga("exhentai", "123456")["title"], "Gallery & preview")
+        with self.assertRaisesRegex(ValueError, "已有正在处理"):
+            await self.service.download_exhentai(GALLERY, 1001, 1001)
+
+        telegraph = MagicMock()
+        telegraph.upload_image = AsyncMock(side_effect=["https://example.com/1", "https://example.com/2"])
+        telegraph.create_chapter_page = AsyncMock(return_value="https://telegra.ph/example")
+        publisher = MagicMock()
+        publisher.publish = AsyncMock(return_value=99)
+        settings = Settings("token", frozenset({1001}), "@channel", storage_root=str(self.root))
+        worker = Worker(self.store, self.jm, telegraph, publisher, settings, exhentai_provider=self.provider)
+        self.assertTrue(await worker.run_once())
+        self.assertEqual(self.store.get(task["id"])["status"], "COMPLETED")
+        self.assertEqual(self.store.get(task["id"])["channel_message_id"], 99)
+        self.jm.get_pages.assert_not_called()
+        self.assertEqual(publisher.publish.call_args.kwargs["manga"].authors, ("Artist",))
+        self.assertEqual(telegraph.create_chapter_page.call_args.kwargs["image_urls"], [
+            "https://example.com/1", "https://example.com/2",
+        ])
+        self.assertEqual([call.args[0] for call in telegraph.s3_client.build_key.call_args_list], [
+            "exhentai-123456", "exhentai-123456",
+        ])
+        for url, headers, redirects in self.http.requests:
+            self.assertFalse(redirects)
+            if url.startswith("https://exhentai.org/"):
+                self.assertEqual(headers.get("Cookie"), COOKIES)
+            else:
+                self.assertNotIn("Cookie", headers)
+
+        await self.service.download("123456", 1001, 1001)
+        s3 = MagicMock(delete_manga_objects=AsyncMock(return_value=2))
+        await self.service.delete(GALLERY, 1001, s3_client=s3)
+        s3.delete_manga_objects.assert_awaited_once_with("exhentai-123456")
+        self.assertIsNone(self.store.get_manga("exhentai", "123456"))
+        self.assertIsNotNone(self.store.get_manga("jmcomic", "123456"))
+
+    async def test_eh_command_downloads_anonymously_with_separate_source_id(self):
+        public_http = MockExSession("e-hentai.org")
+        public_provider = EHentaiProvider(timeout=2, max_pages=10)
+        service = TaskService(
+            self.store, self.jm, allowed_user_ids=frozenset({1001}),
+            exhentai_provider=self.provider, ehentai_provider=public_provider,
+        )
+        telegraph = MagicMock()
+        telegraph.upload_image = AsyncMock(return_value="https://example.com/image")
+        telegraph.create_chapter_page = AsyncMock(return_value="https://telegra.ph/example")
+        publisher = MagicMock(publish=AsyncMock(return_value=99))
+        settings = Settings("token", frozenset({1001}), "@channel", storage_root=str(self.root))
+        worker = Worker(
+            self.store, self.jm, telegraph, publisher, settings,
+            ehentai_provider=public_provider, exhentai_provider=self.provider,
+        )
+
+        with patch.object(public_provider, "_session", return_value=public_http):
+            reply = await self.send_command(f"/eh {PUBLIC_GALLERY}?p=1", service)
+            self.assertIn("EH123456", reply.edit_text.call_args.args[0])
+            public_task, = self.store.tasks()
+            self.assertEqual(public_task["source"], "ehentai")
+            self.assertTrue(await worker.run_once())
+            self.assertEqual(self.store.get(public_task["id"])["status"], "COMPLETED")
+            with self.assertRaisesRegex(ValueError, "/eh .* force"):
+                await service.download_gallery(PUBLIC_GALLERY, 1001, 1001, source="ehentai")
+
+        self.assertIn(f"{PUBLIC_GALLERY}?p=1", [url for url, _, _ in public_http.requests])
+        self.assertEqual(telegraph.upload_image.await_count, 2)
+        self.assertTrue(all("Cookie" not in headers for _, headers, _ in public_http.requests))
+        self.assertEqual(self.http.requests, [])
+        self.assertEqual(publisher.publish.call_args.kwargs["manga"].source, "ehentai")
+        self.assertEqual([call.args[0] for call in telegraph.s3_client.build_key.call_args_list], [
+            "ehentai-123456", "ehentai-123456",
+        ])
+
+        await service.download_exhentai(GALLERY, 1001, 1001)
+        s3 = MagicMock(delete_manga_objects=AsyncMock(return_value=2))
+        await service.delete(PUBLIC_GALLERY, 1001, s3_client=s3)
+        s3.delete_manga_objects.assert_awaited_once_with("ehentai-123456")
+        self.assertIsNone(self.store.get_manga("ehentai", "123456"))
+        self.assertIsNotNone(self.store.get_manga("exhentai", "123456"))
+
+    def test_public_reference_rejects_other_sources_and_hosts(self):
+        self.assertEqual(parse_gallery_reference(f"{PUBLIC_GALLERY}?p=1", "ehentai"), ("123456", PUBLIC_GALLERY))
+        for url in (GALLERY, PUBLIC_GALLERY.replace("e-hentai.org", "e-hentai.org.example.com")):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                parse_gallery_reference(url, "ehentai")
+
+    async def test_missing_configuration_and_unauthorized_submission(self):
+        missing = ExHentaiProvider("", timeout=2, max_pages=10)
+        with self.assertRaises(JobError) as error:
+            await missing.get_manga(GALLERY)
+        self.assertEqual(error.exception.code, "EXHENTAI_CONFIG")
+        with self.assertRaises(ValueError):
+            await self.service.download_exhentai(GALLERY, 9999, 9999)
+        self.assertEqual(self.http.requests, [])
+        self.assertEqual(self.store.tasks(), [])
+
+    async def test_download_rejects_untrusted_media_and_removes_oversized_partial(self):
+        pages = (Page(1, PAGE_ONE),)
+        stage = self.root / "stage"
+        stage.mkdir()
+        with self.assertRaises(JobError) as error:
+            await self.provider.download_batch(pages, stage, 1000, 100, len(self.http.image) - 1)
+        self.assertEqual(error.exception.code, "SIZE_LIMIT")
+        self.assertEqual(list(stage.iterdir()), [])
+
+        self.http.requests.clear()
+        self.http.responses[PAGE_ONE] = (200, "text/html", b'<img id="img" src="https://example.com/1.png">')
+        with self.assertRaises(JobError) as error:
+            await self.provider.download_batch(pages, stage, 1000, 100, 1000)
+        self.assertEqual(error.exception.code, "EXHENTAI_IMAGE")
+        self.assertEqual([request[0] for request in self.http.requests], [PAGE_ONE])

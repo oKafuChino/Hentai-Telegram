@@ -114,14 +114,30 @@ class TestPipelineModules(unittest.TestCase):
         pub = TelegraphPublisher(self.settings, settle_delay=0)
         content_nodes = [{"tag": "p", "children": ["hello"]}]
 
-        with patch.object(pub, "_call_api_sync") as mock_call:
+        with (
+            patch.object(pub, "_call_api_sync") as mock_call,
+            patch("src.telegraph_pub.httpx.Client") as mock_client,
+        ):
             mock_call.side_effect = [
                 {"path": "random-uuid-path", "url": "https://telegra.ph/random-uuid-path"},
                 {"path": "random-uuid-path"},
             ]
+            mock_get = mock_client.return_value.__enter__.return_value.get
+            mock_get.side_effect = [
+                MagicMock(status_code=200, text='<h1>random-uuid-path</h1>'),
+                MagicMock(
+                    status_code=200,
+                    text=(
+                        '<meta property="og:title" content="真实漫画标题">'
+                        '<meta property="og:url" content="https://telegra.ph/random-uuid-path">'
+                        '<h1>真实漫画标题</h1>'
+                    ),
+                ),
+            ]
             result = pub._create_page_raw("真实漫画标题", content_nodes)
             self.assertEqual(result, {"path": "random-uuid-path", "url": "https://telegra.ph/random-uuid-path"})
             self.assertEqual(mock_call.call_count, 2)
+            self.assertEqual(mock_get.call_count, 2)
 
             # 1st call: createPage with UUID title
             first_call = mock_call.call_args_list[0]
@@ -135,6 +151,24 @@ class TestPipelineModules(unittest.TestCase):
             self.assertEqual(second_call[0][0], "editPage")
             self.assertEqual(second_call[0][1]["path"], "random-uuid-path")
             self.assertEqual(second_call[0][1]["title"], "真实漫画标题")
+
+    def test_telegraph_create_page_raw_rejects_unconfirmed_public_title(self):
+        pub = TelegraphPublisher(self.settings, settle_delay=0)
+        with (
+            patch.object(pub, "_call_api_sync") as mock_call,
+            patch("src.telegraph_pub.httpx.Client") as mock_client,
+        ):
+            mock_call.return_value = {"path": "old-uuid", "url": "https://telegra.ph/old-uuid"}
+            mock_get = mock_client.return_value.__enter__.return_value.get
+            mock_get.return_value = MagicMock(
+                status_code=200,
+                text='<meta property="og:title" content="old-uuid"><h1>old-uuid</h1>',
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "页面标题尚未生效"):
+                pub._create_page_raw("真实漫画标题", [])
+
+            self.assertEqual(mock_get.call_count, 3)
 
     def test_r2_storage_delete_sanitizes_id(self):
         with patch("boto3.client"):

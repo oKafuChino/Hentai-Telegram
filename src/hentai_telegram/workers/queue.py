@@ -12,7 +12,7 @@ import aiohttp
 
 from hentai_telegram.db.store import Store, decode_manga
 from hentai_telegram.domain.errors import Cancelled, DiskLow, JobError
-from hentai_telegram.domain.models import Manga, Page
+from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, Page, manga_storage_id
 from hentai_telegram.integrations.telegraph import TelegraphClient
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.storage.cbz import contained, staged_pages, validate_image
@@ -29,9 +29,13 @@ class Worker:
         telegraph: TelegraphClient,
         publisher: ChannelPublisher,
         settings,
+        *,
+        exhentai_provider=None,
+        ehentai_provider=None,
     ):
         self.store = store
         self.provider = provider
+        self.gallery_providers = {"exhentai": exhentai_provider, "ehentai": ehentai_provider}
         self.telegraph = telegraph
         self.publisher = publisher
         self.settings = settings
@@ -118,6 +122,9 @@ class Worker:
         task_id = task["id"]
         self.check(task_id)
         manga: Manga = decode_manga(task["snapshot"])
+        provider = self.gallery_providers.get(manga.source, self.provider)
+        if provider is None:
+            raise JobError(f"{manga.source.upper()}_CONFIG", f"{GALLERY_SOURCES[manga.source][0]} 下载模块未配置")
         manga_id = task["manga_id"]
         records = self.store.chapters(manga_id)
         chapter_map = {c.source_id: c for c in manga.chapters}
@@ -150,7 +157,7 @@ class Worker:
                         phase="download",
                         progress=f"章节 {chapter.ordinal}/{len(records)}: 正在获取分页信息",
                     )
-                    pages = await self.guarded(task_id, self.provider.get_pages(chapter.source_id))
+                    pages = await self.guarded(task_id, provider.get_pages(chapter.source_id))
                     if not pages or len(pages) > self.settings.max_chapter_pages:
                         raise JobError("PAGE_LIMIT", "章节为空或页数超出限制")
                     self.store.update_chapter(record["id"], pages=json.dumps([asdict(p) for p in pages]))
@@ -168,7 +175,7 @@ class Worker:
                     phase="download",
                     progress=f"章节 {chapter.ordinal}/{len(records)}: 正在下载图片 (0/{len(pages)})",
                 )
-                if hasattr(self.provider, "download_batch"):
+                if hasattr(provider, "download_batch"):
                     pending = []
                     for page in pages:
                         candidates = staged_pages(chapter_stage, page.number)
@@ -177,7 +184,7 @@ class Worker:
                     if pending:
                         await self.guarded(
                             task_id,
-                            self.provider.download_batch(
+                            provider.download_batch(
                                 pending,
                                 chapter_stage,
                                 self.settings.max_page_bytes,
@@ -197,7 +204,7 @@ class Worker:
                             partial = stage / f"{p.number:06d}.part"
                             await self.guarded(
                                 task_id,
-                                self.provider.download(p, partial, self.settings.max_page_bytes),
+                                provider.download(p, partial, self.settings.max_page_bytes),
                             )
                             ext = validate_image(partial, self.settings.max_page_bytes, self.settings.max_pixels)
                             partial.replace(stage / f"{p.number:06d}{ext}")
@@ -255,7 +262,7 @@ class Worker:
                     s3_key = None
                     if self.telegraph.s3_client and self.telegraph.s3_client.is_configured():
                         s3_key = self.telegraph.s3_client.build_key(
-                            manga.source_id,
+                            manga_storage_id(manga.source, manga.source_id),
                             chapter.ordinal,
                             p.number,
                             img_file.suffix,

@@ -1,0 +1,245 @@
+import re
+from contextlib import asynccontextmanager
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+import aiohttp
+
+from hentai_telegram.domain.errors import JobError
+from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page, normalize_tags
+from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_reference
+from hentai_telegram.storage.cbz import staged_pages, validate_image
+
+PAGE_PATH = re.compile(r"/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?", re.I)
+MEDIA_DOMAINS = (*GALLERY_HOSTS.values(), "ehgt.org", "hath.network")
+HTML_LIMIT = 4 * 1024 * 1024
+
+
+class GalleryHTML(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.titles: dict[str, str] = {}
+        self.page_count = 0
+        self.links: list[str] = []
+        self.tags: list[str] = []
+        self.artists: list[str] = []
+        self.image = ""
+        self._thumbnail_depth = 0
+        self._capture: tuple[str, str] | None = None
+        self._text: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        element_id = attrs.get("id") or ""
+        if tag == "div" and (self._thumbnail_depth or element_id == "gdt"):
+            self._thumbnail_depth += 1
+        elif tag == "h1" and element_id in {"gn", "gj"}:
+            self._capture = (tag, element_id)
+        elif tag == "td" and "gdt2" in (attrs.get("class") or "").split():
+            self._capture = (tag, "page_count")
+        elif tag == "a":
+            if element_id.startswith("ta_"):
+                self._capture = (tag, "artist" if element_id.startswith("ta_artist:") else "tag")
+            elif self._thumbnail_depth and attrs.get("href"):
+                self.links.append(attrs["href"])
+        elif tag == "img" and element_id == "img":
+            self.image = attrs.get("src") or ""
+
+    def handle_data(self, data):
+        if self._capture:
+            self._text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "div" and self._thumbnail_depth:
+            self._thumbnail_depth -= 1
+        if not self._capture or tag != self._capture[0]:
+            return
+        key = self._capture[1]
+        value = " ".join("".join(self._text).split())
+        self._capture = None
+        self._text.clear()
+        if key == "page_count":
+            match = re.fullmatch(r"([1-9][0-9]{0,6}) pages?", value, re.I)
+            if match:
+                self.page_count = int(match[1])
+        elif key in {"tag", "artist"}:
+            self.tags.append(value)
+            if key == "artist":
+                self.artists.append(value)
+        else:
+            self.titles[key] = value
+
+
+def _page_link(link: str, base: str, host: str) -> tuple[str, re.Match] | None:
+    try:
+        url = urlsplit(urljoin(base, link))
+    except ValueError:
+        return None
+    match = PAGE_PATH.fullmatch(url.path)
+    if url.scheme == "https" and url.netloc.lower() in (host, f"{host}:443") and match:
+        return f"https://{host}{url.path}", match
+    return None
+
+
+def _media_url(url: str) -> str | None:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or not any(host == domain or host.endswith(f".{domain}") for domain in MEDIA_DOMAINS)
+        or (port not in (None, 443) and not host.endswith(".hath.network"))
+    ):
+        return None
+    return url
+
+
+class EHentaiProvider:
+    source = "ehentai"
+    cookie_header = ""
+    access_hint = "请检查链接和画廊访问权限"
+
+    def __init__(self, timeout: int, max_pages: int):
+        self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self.max_pages = max_pages
+        self.host = GALLERY_HOSTS[self.source]
+        self.name, _ = GALLERY_SOURCES[self.source]
+
+    def _error(self, code, message):
+        return JobError(f"{self.source.upper()}_{code}", f"{self.name} {message}")
+
+    def _session(self) -> aiohttp.ClientSession:
+        return aiohttp.ClientSession(timeout=self.timeout, cookie_jar=aiohttp.DummyCookieJar())
+
+    @asynccontextmanager
+    async def _get(self, session, url, *, site=False, referer=None):
+        headers = {"Cookie": self.cookie_header} if site and self.cookie_header else {}
+        if referer:
+            headers["Referer"] = referer
+        try:
+            async with session.get(url, headers=headers, allow_redirects=False) as response:
+                status = response.status
+                if status == 429:
+                    raise JobError("RATE_LIMIT", f"{self.name} 请求被限流，请稍后重试", True)
+                if status >= 500:
+                    raise JobError("SERVER_ERROR", f"{self.name} 服务暂时不可用", True)
+                if site and (300 <= status < 400 or status in {401, 403}):
+                    raise self._error("ACCESS", f"拒绝访问，{self.access_hint}")
+                if site and status in {404, 410}:
+                    raise self._error("NOT_FOUND", "画廊或图片页面不存在")
+                if status != 200:
+                    raise self._error("HTTP", "返回了意外的 HTTP 状态")
+                yield response
+        except TimeoutError:
+            raise JobError("TIMEOUT", f"{self.name} 请求超时", True) from None
+        except aiohttp.ClientError:
+            raise JobError("NETWORK", f"{self.name} 网络连接失败", True) from None
+
+    async def _html(self, session, url) -> GalleryHTML:
+        async with self._get(session, url, site=True) as response:
+            if response.content_type not in {"text/html", "application/xhtml+xml"}:
+                raise self._error("ACCESS", f"页面不可读，{self.access_hint}")
+            data = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                data.extend(chunk)
+                if len(data) > HTML_LIMIT:
+                    raise JobError("SIZE_LIMIT", f"{self.name} 页面超出大小限制")
+        parser = GalleryHTML()
+        parser.feed(data.decode("utf-8", errors="replace"))
+        parser.close()
+        return parser
+
+    def _check_gallery(self, html: GalleryHTML):
+        if not html.page_count or not any(html.titles.values()):
+            raise self._error("GALLERY", f"画廊信息不可读，{self.access_hint}")
+        if html.page_count > self.max_pages:
+            raise JobError("PAGE_LIMIT", f"{self.name} 画廊页数超出限制")
+
+    async def get_manga(self, reference: str) -> Manga:
+        gallery_id, url = parse_gallery_reference(reference, self.source)
+        async with self._session() as session:
+            html = await self._html(session, url)
+        self._check_gallery(html)
+        title = html.titles.get("gn") or html.titles["gj"]
+        return Manga(
+            self.source, gallery_id, title, authors=normalize_tags(html.artists),
+            chapters=(Chapter(url, 1, "全本"),), tags=normalize_tags(html.tags),
+        )
+
+    async def get_pages(self, chapter_id: str) -> tuple[Page, ...]:
+        gallery_id, url = parse_gallery_reference(chapter_id, self.source)
+        pages: dict[int, Page] = {}
+        async with self._session() as session:
+            html = await self._html(session, url)
+            self._check_gallery(html)
+            count = html.page_count
+            for index in range(count):
+                if index:
+                    html = await self._html(session, f"{url}?p={index}")
+                before = len(pages)
+                for href in html.links:
+                    link = _page_link(href, url, self.host)
+                    if link and link[1][1] == gallery_id:
+                        number = int(link[1][2])
+                        if number <= count:
+                            pages.setdefault(number, Page(number, link[0]))
+                if len(pages) == count:
+                    return tuple(pages[number] for number in range(1, count + 1))
+                if len(pages) == before:
+                    break
+        raise self._error("PAGES", "画廊页清单不完整")
+
+    async def _download(self, session, page: Page, destination: Path, max_bytes: int) -> int:
+        link = _page_link(page.url, f"https://{self.host}/", self.host)
+        if not link or int(link[1][2]) != page.number:
+            raise self._error("IMAGE", "图片页面地址无效")
+        page_url = link[0]
+        html = await self._html(session, page_url)
+        if not html.image:
+            raise self._error("IMAGE", "页面未提供图片，请检查权限和图片配额")
+        try:
+            image_url = _media_url(urljoin(page_url, html.image))
+        except ValueError:
+            image_url = None
+        if image_url is None:
+            raise self._error("IMAGE", "返回的图片地址无效或域名不受支持")
+        if urlsplit(image_url).path.lower().endswith("/509.gif"):
+            raise self._error("QUOTA", "图片配额已用完")
+        async with self._get(session, image_url, referer=page_url) as response:
+            if response.content_length is not None and response.content_length > max_bytes:
+                raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
+            size = 0
+            with destination.open("wb") as file:
+                async for chunk in response.content.iter_chunked(65536):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
+                    file.write(chunk)
+        return size
+
+    async def download(self, page: Page, destination: Path, max_bytes: int):
+        async with self._session() as session:
+            await self._download(session, page, destination, max_bytes)
+
+    async def download_batch(self, pages, stage, max_bytes, max_pixels, budget):
+        total = sum(p.stat().st_size for p in stage.iterdir() if p.is_file() and p.suffix != ".part")
+        async with self._session() as session:
+            for page in pages:
+                for existing in staged_pages(stage, page.number):
+                    total -= existing.stat().st_size
+                    existing.unlink()
+                remaining = budget - total
+                if remaining <= 0:
+                    raise JobError("SIZE_LIMIT", f"{self.name} 任务超出下载大小限制")
+                partial = stage / f"{page.number:06d}.part"
+                try:
+                    total += await self._download(session, page, partial, min(max_bytes, remaining))
+                    ext = validate_image(partial, max_bytes, max_pixels)
+                    partial.replace(stage / f"{page.number:06d}{ext}")
+                finally:
+                    partial.unlink(missing_ok=True)
