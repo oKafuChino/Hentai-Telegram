@@ -1,7 +1,12 @@
 import logging
 
 from aiogram import Bot
-from aiogram.types import BotCommand, BotCommandScopeDefault
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeDefault,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -14,6 +19,8 @@ COMMANDS = (
     ("eh", "下载公开 E-Hentai 画廊：/eh 链接"),
     ("nh", "下载 nHentai 画廊：/nh 123456"),
     ("del", "删除指定漫画：/del 123456"),
+    ("list", "查看所有在库漫画信息（调试）"),
+    ("delall", "移除在库的所有内容（调试）"),
     ("tasks", "查看当前任务列表"),
     ("cancel", "取消任务：/cancel 任务ID"),
     ("retry", "重试任务：/retry 任务ID"),
@@ -25,7 +32,12 @@ COMMANDS = (
 
 async def configure_commands(bot: Bot):
     commands = [BotCommand(command=cmd, description=desc) for cmd, desc in COMMANDS]
+    for scope in (BotCommandScopeDefault(), BotCommandScopeAllGroupChats()):
+        try:
+            await bot.delete_my_commands(scope=scope)
+        except Exception as exc:
+            logger.warning("clear_commands_failed scope=%s error=%s", scope.type, exc)
     try:
-        await bot.set_my_commands(commands, scope=BotCommandScopeDefault())
+        await bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
     except Exception as exc:
         logger.warning("configure_commands_failed error=%s", exc)

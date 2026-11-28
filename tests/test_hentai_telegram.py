@@ -91,34 +91,143 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(channel_post_link("@my_channel", 99), "https://t.me/my_channel/99")
 
     def test_task_service_authorization(self):
+        from hentai_telegram.services.users import UserService
+
         svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
         with self.assertRaises(ValueError):
             svc.authorize(9999)
+        with self.assertRaises(ValueError):
+            svc.authorize(True)  # bool is subclass of int (True == 1)
         # Should not raise for authorized admin
         svc.authorize(1001)
 
-    async def test_admin_group_messages_only_dispatch_explicit_downloads(self):
+        users = UserService(frozenset({1}))
+        self.assertTrue(users.is_admin(1))
+        self.assertFalse(users.is_admin(True))
+        self.assertFalse(users.is_admin(9999))
+        with self.assertRaises(ValueError):
+            users.require_admin(9999)
+
+    async def test_group_chats_and_non_admins_are_completely_blocked(self):
+        from aiogram.types import CallbackQuery, Chat, Message, User
+
         middleware = AdminAuthorization(frozenset({1001}))
-        message = SimpleNamespace(
-            from_user=SimpleNamespace(id=1001, is_bot=False),
-            chat=SimpleNamespace(type="supergroup"),
+        handler = AsyncMock()
+        admin = User(id=1001, is_bot=False, first_name="Admin")
+        non_admin = User(id=9999, is_bot=False, first_name="Guest")
+        bot_user = User(id=8888, is_bot=True, first_name="Bot")
+
+        # 1. All group/supergroup/channel messages (even explicit downloads from admins) are ignored
+        for chat_type in ("group", "supergroup", "channel"):
+            for user in (admin, non_admin):
+                for text in (
+                    "12345",
+                    "https://example.org/album/12345",
+                    "/start",
+                    "/jm 12345",
+                    "/download 12345",
+                    "/ex https://exhentai.org/g/1/abc/",
+                    "/eh https://e-hentai.org/g/1/abc/",
+                    "/nh 12345",
+                    "/nhentai 12345",
+                    "/logs",
+                    "/status",
+                    "/del 12345",
+                    "/list",
+                    "/delall",
+                ):
+                    with self.subTest(chat_type=chat_type, user_id=user.id, text=text):
+                        msg = MagicMock(
+                            spec=Message,
+                            from_user=user,
+                            sender_chat=None,
+                            chat=SimpleNamespace(type=chat_type),
+                            text=text,
+                            answer=AsyncMock(),
+                        )
+                        await middleware(handler, msg, {})
+                        handler.assert_not_awaited()
+                        msg.answer.assert_not_awaited()
+
+        # 2. All group/supergroup callback queries are ignored (no alert, no handler)
+        for chat_type in ("group", "supergroup"):
+            for user in (admin, non_admin):
+                with self.subTest(chat_type=chat_type, user_id=user.id):
+                    cb = MagicMock(
+                        spec=CallbackQuery,
+                        from_user=user,
+                        data="cancel:task1",
+                        message=SimpleNamespace(chat=SimpleNamespace(type=chat_type)),
+                        answer=AsyncMock(),
+                    )
+                    await middleware(handler, cb, {})
+                    handler.assert_not_awaited()
+                    cb.answer.assert_not_awaited()
+
+        # 3. Non-admin in private chat is blocked with rejection notice; bots & sender_chat ignored
+        priv_non_admin_msg = MagicMock(
+            spec=Message,
+            from_user=non_admin,
+            sender_chat=None,
+            chat=SimpleNamespace(type="private"),
+            text="/jm 12345",
             answer=AsyncMock(),
         )
-        handler = AsyncMock()
-        for text in ("12345", "https://example.org/album/12345", "/logs", "/status", "/del 12345"):
-            with self.subTest(text=text):
-                message.text = text
-                await middleware(handler, message, {})
-                handler.assert_not_awaited()
+        await middleware(handler, priv_non_admin_msg, {})
+        handler.assert_not_awaited()
+        priv_non_admin_msg.answer.assert_awaited_once()
+        self.assertIn("仅管理员可用", priv_non_admin_msg.answer.call_args.args[0])
 
-        message.text = "/jm 12345"
-        await middleware(handler, message, {})
-        handler.assert_awaited_once()
+        priv_non_admin_cb = MagicMock(
+            spec=CallbackQuery,
+            from_user=non_admin,
+            data="cancel:task1",
+            message=SimpleNamespace(chat=SimpleNamespace(type="private")),
+            answer=AsyncMock(),
+        )
+        await middleware(handler, priv_non_admin_cb, {})
+        handler.assert_not_awaited()
+        priv_non_admin_cb.answer.assert_awaited_once_with("⚠️ 仅管理员可用", show_alert=True)
 
-        handler.reset_mock()
-        message.chat.type = "private"
-        message.text = "/logs"
-        await middleware(handler, message, {})
+        # Empty allowlist fails closed even for former admin ID
+        empty_middleware = AdminAuthorization(frozenset())
+        priv_admin_msg = MagicMock(
+            spec=Message,
+            from_user=admin,
+            sender_chat=None,
+            chat=SimpleNamespace(type="private"),
+            text="/logs",
+            answer=AsyncMock(),
+        )
+        await empty_middleware(handler, priv_admin_msg, {})
+        handler.assert_not_awaited()
+        priv_admin_msg.answer.assert_awaited_once()
+
+        # Bot users and sender_chat identities are ignored
+        bot_msg = MagicMock(
+            spec=Message,
+            from_user=bot_user,
+            sender_chat=None,
+            chat=SimpleNamespace(type="private"),
+            text="/logs",
+            answer=AsyncMock(),
+        )
+        await middleware(handler, bot_msg, {})
+        handler.assert_not_awaited()
+
+        sender_chat_msg = MagicMock(
+            spec=Message,
+            from_user=admin,
+            sender_chat=Chat(id=-1001, type="channel", title="Chan"),
+            chat=SimpleNamespace(type="private"),
+            text="/logs",
+            answer=AsyncMock(),
+        )
+        await middleware(handler, sender_chat_msg, {})
+        handler.assert_not_awaited()
+
+        # 4. Admin in private chat succeeds
+        await middleware(handler, priv_admin_msg, {})
         handler.assert_awaited_once()
 
     def test_provider_child_keeps_provider_settings_without_service_credentials(self):

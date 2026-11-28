@@ -233,6 +233,8 @@ python main.py --dir ./downloads/1001/01 --id 1001 --ch 1 --title "示例漫画 
 | `/cancel <任务ID>` | 取消正在进行或排队中的任务 |
 | `/retry <任务ID>` | 重试之前失败的任务 |
 | `/del <漫画ID/链接/Telegraph链接>` | 移除指定漫画或页面：全量清空Telegraph页面、撤回频道消息、清理R2存储文件、本地缓存与数据库记录（别名 `/delete`、`/rm`） |
+| `/list` | 调试指令：输出所有在库的漫画详细信息 |
+| `/delall` | 调试指令：移除在库的所有漫画、数据库记录、本地缓存、R2存储、Telegraph页面与频道消息 |
 | `/channel` | 检查并验证当前配置的 Telegram 频道连通性与 Bot 管理权限 |
 | `/status` | 查看服务运行时长、Worker 心跳、磁盘缓存与任务总量统计 |
 | `/logs` | 查看最近 100 条脱敏系统运行日志 |

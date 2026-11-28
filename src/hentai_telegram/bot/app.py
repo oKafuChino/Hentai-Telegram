@@ -5,11 +5,17 @@ from html import escape
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+)
 
 from hentai_telegram.bot.access import parse_command
 from hentai_telegram.bot.commands import configure_commands
-from hentai_telegram.bot.presentation import describe_manga, describe_task
+from hentai_telegram.bot.presentation import describe_manga, describe_task, format_library_list
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id
 from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_reference
@@ -24,7 +30,7 @@ GALLERY_COMMANDS["/nhentai"] = "nhentai"
 
 class AdminAuthorization(BaseMiddleware):
     def __init__(self, allowed_user_ids: frozenset[int]):
-        self.allowed_user_ids = allowed_user_ids
+        self.allowed_user_ids = frozenset(allowed_user_ids or ())
         self.bot_username: str | None = None
 
     async def __call__(self, handler, event, data):
@@ -35,25 +41,20 @@ class AdminAuthorization(BaseMiddleware):
 
         if not user or user.is_bot or not chat:
             return
+        if not callback and getattr(event, "sender_chat", None):
+            return
+        if chat.type != "private":
+            return
 
-        if user.id not in self.allowed_user_ids:
+        if not self.allowed_user_ids or user.id not in self.allowed_user_ids:
             if callback:
                 await event.answer("⚠️ 仅管理员可用", show_alert=True)
-            elif chat.type == "private":
+            else:
                 await message.answer("⚠️ 抱歉，本机器人为私有频道管理机器人，仅管理员可用。")
             return
 
         text = getattr(event, "text", "") or ""
         command, recipient, _ = parse_command(text)
-        if chat.type != "private":
-            if chat.type not in {"group", "supergroup"}:
-                return
-            if callback:
-                if not (event.data or "").startswith(("cancel:", "retry:")):
-                    return
-            elif command not in {"/jm", "/download", *GALLERY_COMMANDS}:
-                return
-
         if command.startswith("/") and recipient:
             if self.bot_username is None:
                 self.bot_username = (await data["bot"].get_me()).username or ""
@@ -95,6 +96,9 @@ def create_dispatcher(
             "• <code>/channel</code>：检查目标频道状态与发布权限\n"
             "• <code>/status</code>：查看系统运行状态与任务统计\n"
             "• <code>/logs</code>：查看最近系统日志\n\n"
+            "🛠 <b>调试指令</b>：\n"
+            "• <code>/list</code>：输出所有在库的漫画信息\n"
+            "• <code>/delall</code>：移除在库的所有内容\n\n"
             "💡 <b>提示</b>：在私聊中直接发送漫画数字 ID 或链接，机器人将自动为您入队！"
         )
         await message.answer(text, parse_mode="HTML")
@@ -241,6 +245,65 @@ def create_dispatcher(
         except Exception as exc:
             logger.exception("delete_manga_failed ref=%s", ref)
             await status_msg.edit_text(f"❌ <b>删除失败</b>\n原因：{escape(str(exc))}", parse_mode="HTML")
+
+    @router.message(Command("list"))
+    async def list_command_handler(message: Message):
+        try:
+            mangas = service.list_library(message.from_user.id)
+            chunks = format_library_list(mangas, channel_id=channel_id)
+            no_preview = LinkPreviewOptions(is_disabled=True)
+            for idx, chunk in enumerate(chunks):
+                if idx > 0:
+                    await asyncio.sleep(0.05)
+                try:
+                    await message.answer(chunk, parse_mode="HTML", link_preview_options=no_preview)
+                except TelegramRetryAfter as exc:
+                    await asyncio.sleep(min(exc.retry_after, 30))
+                    await message.answer(chunk, parse_mode="HTML", link_preview_options=no_preview)
+        except ValueError as exc:
+            await message.answer(f"❌ <b>查询失败</b>\n{escape(str(exc))}", parse_mode="HTML")
+        except Exception:
+            logger.exception("list_library_failed")
+            await message.answer("❌ <b>查询失败</b>\n系统暂时无法读取在库列表，请稍后重试。", parse_mode="HTML")
+
+    @router.message(Command("delall"))
+    async def delall_command_handler(message: Message):
+        status_msg = await message.answer(
+            "⏳ 正在移除在库的所有漫画、缓存、R2 存储、Telegraph 页面与频道消息...",
+            parse_mode="HTML",
+        )
+        try:
+            res = await service.delete_all(
+                user_id=message.from_user.id,
+                bot=message.bot,
+                channel_id=channel_id,
+                s3_client=s3_client,
+                storage_root=storage_root,
+                telegraph_client=telegraph,
+            )
+            if (
+                res["deleted_manga_count"] == 0
+                and res["deleted_local_files"] == 0
+                and res["deleted_tasks"] == 0
+            ):
+                await status_msg.edit_text("📭 当前在库暂无任何可移除的内容。", parse_mode="HTML")
+                return
+
+            lines = [
+                "🗑 <b>全部内容已移除</b>\n",
+                f"• <b>移除漫画</b>：{res['deleted_manga_count']} 本",
+                f"• <b>Telegraph 页面</b>：已清空删除 {res['deleted_telegraph_count']} 篇",
+                f"• <b>频道消息</b>：已删除 {res['deleted_channel_msgs']} 条",
+                f"• <b>R2 对象存储</b>：已清理 {res['deleted_r2_count']} 个文件",
+                f"• <b>本地缓存/临时文件</b>：已清理 {res['deleted_local_files']} 项",
+                f"• <b>数据库记录</b>：已清理 {res['deleted_chapters']} 个章节 / {res['deleted_tasks']} 个任务",
+            ]
+            await status_msg.edit_text("\n".join(lines), parse_mode="HTML")
+        except ValueError as exc:
+            await status_msg.edit_text(f"❌ <b>全部删除失败</b>\n原因：{escape(str(exc))}", parse_mode="HTML")
+        except Exception as exc:
+            logger.exception("delete_all_manga_failed")
+            await status_msg.edit_text(f"❌ <b>全部删除失败</b>\n原因：{escape(str(exc))}", parse_mode="HTML")
 
 
     @router.callback_query(F.data.startswith("cancel:"))

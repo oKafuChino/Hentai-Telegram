@@ -356,6 +356,41 @@ class Store:
 
         return manga_data
 
+    def list_manga_with_details(self) -> list[dict]:
+        """Fetch all manga records with their chapters and tasks, newest first."""
+        manga_rows = self.connection.execute(
+            "SELECT * FROM manga ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+        if not manga_rows:
+            return []
+
+        chapters_by_manga: dict[int, list[dict]] = {}
+        for row in self.connection.execute(
+            "SELECT * FROM chapters ORDER BY manga_id ASC, ordinal ASC, id ASC"
+        ).fetchall():
+            chapters_by_manga.setdefault(row["manga_id"], []).append(dict(row))
+
+        tasks_by_manga: dict[int, list[dict]] = {}
+        for row in self.connection.execute(
+            "SELECT * FROM tasks ORDER BY created_at DESC, id DESC"
+        ).fetchall():
+            tasks_by_manga.setdefault(row["manga_id"], []).append(dict(row))
+
+        result = []
+        for row in manga_rows:
+            manga_data = dict(row)
+            manga_id = manga_data["id"]
+            manga_data["tasks"] = tasks_by_manga.get(manga_id, [])
+            manga_data["chapters"] = chapters_by_manga.get(manga_id, [])
+            result.append(manga_data)
+        return result
+
+    def count_active_tasks(self) -> int:
+        row = self.connection.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')"
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def delete_manga(self, source: str, source_id: str) -> dict | None:
         """Delete a manga and its chapters and tasks from the database."""
         with self.transaction() as db:

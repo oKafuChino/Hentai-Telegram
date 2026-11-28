@@ -50,6 +50,24 @@ def _cache_directory(path: Path) -> bool:
     return not path.is_symlink() and not path.is_junction() and path.is_dir()
 
 
+def _remove_cache_items(candidates) -> int:
+    deleted = 0
+    for item in candidates:
+        try:
+            if item.is_symlink() or item.is_junction():
+                continue
+            if item.is_dir():
+                shutil.rmtree(item)
+            elif item.is_file():
+                item.unlink()
+            else:
+                continue
+            deleted += 1
+        except OSError as exc:
+            logger.warning("删除本地缓存文件失败 item=%s: %s", item, exc)
+    return deleted
+
+
 def _delete_cache(root: Path, source: str, source_id: str, tasks: list[dict]) -> int:
     if not root.is_dir():
         return 0
@@ -76,21 +94,19 @@ def _delete_cache(root: Path, source: str, source_id: str, tasks: list[dict]) ->
             if name in legacy_names or name.endswith(markers):
                 candidates.add(item)
 
-    deleted = 0
-    for item in candidates:
-        try:
-            if item.is_symlink() or item.is_junction():
-                continue
-            if item.is_dir():
-                shutil.rmtree(item)
-            elif item.is_file():
-                item.unlink()
-            else:
-                continue
-            deleted += 1
-        except OSError as exc:
-            logger.warning("删除本地缓存文件失败 item=%s: %s", item, exc)
-    return deleted
+    return _remove_cache_items(candidates)
+
+
+def _clear_storage_subdirs(root: Path) -> int:
+    """Remove leftover items inside managed cache/staging subdirectories without touching root files."""
+    if not root.is_dir():
+        return 0
+    candidates = []
+    for subdir_name in ("staging", "library", "download"):
+        subdir = root / subdir_name
+        if _cache_directory(subdir):
+            candidates.extend(subdir.iterdir())
+    return _remove_cache_items(candidates)
 
 
 class TaskService:
@@ -115,13 +131,21 @@ class TaskService:
         self.allowed_user_ids = allowed_user_ids or frozenset()
         self.telegraph = telegraph
         self._deleting: set[tuple[str, str]] = set()
+        self._deleting_all: bool = False
 
     def _ensure_not_deleting(self, source: str, source_id: str):
+        if self._deleting_all:
+            raise ValueError("正在清空漫画库，请稍后重试")
         if (source, source_id) in self._deleting:
             raise ValueError("该漫画正在删除，请稍后重试")
 
     def authorize(self, user_id: int):
-        if not self.allowed_user_ids or user_id not in self.allowed_user_ids:
+        if (
+            not self.allowed_user_ids
+            or not isinstance(user_id, int)
+            or isinstance(user_id, bool)
+            or user_id not in self.allowed_user_ids
+        ):
             raise ValueError("抱歉，本机器人为私有频道管理机器人，仅管理员可用。")
 
     async def check(self, reference: str, user_id: int) -> Manga:
@@ -221,6 +245,10 @@ class TaskService:
         self.authorize(user_id)
         return self.store.tasks(limit=limit, active_only=active_only)
 
+    def list_library(self, user_id: int) -> list[dict]:
+        self.authorize(user_id)
+        return self.store.list_manga_with_details()
+
     async def delete(
         self,
         reference: str,
@@ -270,9 +298,73 @@ class TaskService:
         finally:
             self._deleting.remove(key)
 
+    async def delete_all(
+        self,
+        user_id: int,
+        bot=None,
+        channel_id: str = "",
+        s3_client=None,
+        storage_root=None,
+        telegraph_client=None,
+    ) -> dict:
+        self.authorize(user_id)
+        if self._deleting_all or self._deleting:
+            raise ValueError("当前有删除操作正在进行，请稍后重试")
+        active_count = self.store.count_active_tasks()
+        if active_count:
+            raise ValueError(f"当前还有 {active_count} 个未结束的任务，请先取消或等待任务结束")
+
+        active_telegraph = telegraph_client or self.telegraph
+        self._deleting_all = True
+        totals = {
+            "deleted_manga_count": 0,
+            "deleted_channel_msgs": 0,
+            "deleted_telegraph_count": 0,
+            "deleted_r2_count": 0,
+            "deleted_chapters": 0,
+            "deleted_tasks": 0,
+            "deleted_local_files": 0,
+        }
+        try:
+            mangas = self.store.list_manga_with_details()
+            for manga_info in mangas:
+                res = await self._delete_manga_record(
+                    manga_info["source"],
+                    manga_info["source_id"],
+                    manga_info,
+                    bot,
+                    channel_id,
+                    s3_client,
+                    storage_root,
+                    active_telegraph,
+                )
+                totals["deleted_manga_count"] += 1
+                for key in (
+                    "deleted_channel_msgs",
+                    "deleted_telegraph_count",
+                    "deleted_r2_count",
+                    "deleted_chapters",
+                    "deleted_tasks",
+                    "deleted_local_files",
+                ):
+                    totals[key] += res[key]
+
+            if storage_root:
+                totals["deleted_local_files"] += _clear_storage_subdirs(Path(storage_root).resolve())
+            return totals
+        finally:
+            self._deleting_all = False
+
     async def _delete_manga(self, source, source_id, bot, channel_id, s3_client, storage_root, active_telegraph):
         # 1. Fetch details before database deletion
         manga_info = self.store.get_manga_with_details(source, source_id)
+        return await self._delete_manga_record(
+            source, source_id, manga_info, bot, channel_id, s3_client, storage_root, active_telegraph,
+        )
+
+    async def _delete_manga_record(
+        self, source, source_id, manga_info, bot, channel_id, s3_client, storage_root, active_telegraph,
+    ):
         title = manga_info["title"] if manga_info else manga_display_id(source, source_id)
         tasks = manga_info.get("tasks", []) if manga_info else []
         chapters = manga_info.get("chapters", []) if manga_info else []

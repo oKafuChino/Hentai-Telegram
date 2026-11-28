@@ -127,16 +127,25 @@ class TestNHentai(unittest.IsolatedAsyncioTestCase):
         dispatcher = create_dispatcher(service, MagicMock(), MagicMock(), admins)
         reply = SimpleNamespace(message_id=50, edit_text=AsyncMock())
 
-        async def send(text, chat_type):
+        async def send(text, chat_type="private", user_id=1001):
+            reply.edit_text.reset_mock()
             message = Message(
-                message_id=1, date=datetime.now(UTC), chat=Chat(id=1001, type=chat_type),
-                from_user=User(id=1001, is_bot=False, first_name="Admin"), text=text,
+                message_id=1, date=datetime.now(UTC),
+                chat=Chat(id=user_id if chat_type == "private" else -1001, type=chat_type),
+                from_user=User(id=user_id, is_bot=False, first_name="Admin"), text=text,
             )
-            with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply):
+            with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply) as answer:
                 await dispatcher.feed_update(bot, Update(update_id=1, message=message))
+            if not reply.edit_text.call_args:
+                return answer.call_args.args[0] if answer.call_args else None
             return reply.edit_text.call_args.args[0]
 
-        self.assertIn("NH123456", await send("/nh 123456", "supergroup"))
+        self.assertIsNone(await send("/nh 123456", "supergroup"))
+        self.assertEqual(store.tasks(), [])
+        self.assertIn("仅管理员", await send("/nh 123456", "private", user_id=9999))
+        self.assertEqual(store.tasks(), [])
+
+        self.assertIn("NH123456", await send("/nh 123456", "private"))
         task, = store.tasks()
         self.assertEqual(task["source"], "nhentai")
         telegraph = MagicMock(
@@ -152,7 +161,8 @@ class TestNHentai(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[1].suffix for call in telegraph.upload_image.await_args_list], [".png", ".gif"])
         self.assertEqual([call.args[0] for call in telegraph.s3_client.build_key.call_args_list], ["nhentai-123456"] * 2)
         self.assertIn("/nh 123456 force", await send(GALLERY, "private"))
-        self.assertIn("/nh 123456 force", await send(f"/nhentai {GALLERY}", "supergroup"))
+        self.assertIn("/nh 123456 force", await send(f"/nhentai {GALLERY}", "private"))
+        self.assertIsNone(await send(f"/nhentai {GALLERY}", "supergroup"))
         self.assertIn("NH123456", await send(f"{GALLERY} force", "private"))
         self.assertEqual((await service.check(GALLERY, 1001)).title, "Japanese title")
         jm.get_manga.assert_not_awaited()

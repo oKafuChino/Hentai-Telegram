@@ -118,21 +118,27 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 parse_exhentai_reference(url)
 
-    async def send_command(self, text, service):
+    async def send_command(self, text, service, *, chat_type="private", user_id=1001):
         bot = Bot("123456:TEST_TOKEN")
         self.addAsyncCleanup(bot.session.close)
         dispatcher = create_dispatcher(service, MagicMock(), MagicMock(), frozenset({1001}))
         reply = SimpleNamespace(message_id=50, edit_text=AsyncMock())
+        chat_id = user_id if chat_type == "private" else -1001
         message = Message(
-            message_id=1, date=datetime.now(UTC), chat=Chat(id=-1001, type="supergroup"),
-            from_user=User(id=1001, is_bot=False, first_name="Admin"), text=text,
+            message_id=1, date=datetime.now(UTC), chat=Chat(id=chat_id, type=chat_type),
+            from_user=User(id=user_id, is_bot=False, first_name="Admin"), text=text,
         )
-        with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply):
+        with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply) as answer:
             await dispatcher.feed_update(bot, Update(update_id=1, message=message))
-        return reply
+        return reply, answer
 
     async def test_submission_download_and_publish_use_exhentai(self):
-        reply = await self.send_command(f"/ex {GALLERY}?p=1", self.service)
+        group_reply, group_answer = await self.send_command(f"/ex {GALLERY}?p=1", self.service, chat_type="supergroup")
+        group_answer.assert_not_awaited()
+        group_reply.edit_text.assert_not_awaited()
+        self.assertEqual(self.store.tasks(), [])
+
+        reply, _ = await self.send_command(f"/ex {GALLERY}?p=1", self.service)
         task, = self.store.tasks()
         self.assertEqual(task["status"], "QUEUED")
         self.assertEqual(task["source"], "exhentai")
@@ -193,7 +199,7 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch.object(public_provider, "_session", return_value=public_http):
-            reply = await self.send_command(f"/eh {PUBLIC_GALLERY}?p=1", service)
+            reply, _ = await self.send_command(f"/eh {PUBLIC_GALLERY}?p=1", service)
             self.assertIn("EH123456", reply.edit_text.call_args.args[0])
             public_task, = self.store.tasks()
             self.assertEqual(public_task["source"], "ehentai")
