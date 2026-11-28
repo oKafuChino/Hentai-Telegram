@@ -3,7 +3,6 @@
 import math
 import re
 import time
-import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -11,11 +10,9 @@ import httpx
 
 try:
     from src.config import Settings
-    from src.hentai_telegram.integrations.telegraph_titles import telegraph_title_matches
     from src.utils import setup_logger
 except ImportError:
     from config import Settings
-    from hentai_telegram.integrations.telegraph_titles import telegraph_title_matches
     from utils import setup_logger
 
 logger = setup_logger("telegraph_pub")
@@ -26,13 +23,12 @@ TELEGRAPH_API_BASE = "https://api.telegra.ph"
 class TelegraphPublisher:
     """Publishes manga image sequences to Telegraph with automatic pagination."""
 
-    def __init__(self, settings: Settings, settle_delay: float = 2.0):
+    def __init__(self, settings: Settings):
         self.settings = settings
         self.access_token = settings.telegraph_access_token
         self.author_name = settings.telegraph_author_name
         self.short_name = settings.telegraph_short_name
         self.max_images_per_page = max(1, settings.telegraph_max_images_per_page)
-        self.settle_delay = settle_delay
 
     def _call_api_sync(self, endpoint: str, data: dict[str, Any], max_retries: int = 5) -> dict[str, Any]:
         """Call Telegraph API with exponential backoff on FLOOD_WAIT and network timeouts."""
@@ -91,52 +87,17 @@ class TelegraphPublisher:
         return self.access_token
 
     def _create_page_raw(self, title: str, content_nodes: list[dict[str, Any]]) -> dict[str, str]:
-        """Create a single Telegraph page returning {'path': ..., 'url': ...}.
-
-        Controls URL suffix by creating page with random UUID title, then immediately
-        renaming back to the actual title.
-        """
+        """Create a Telegraph page with its final title and return its path and URL."""
         token = self.ensure_account()
-        random_title = str(uuid.uuid4())
         payload = {
             "access_token": token,
-            "title": random_title,
+            "title": title[:64] or "Manga",
             "author_name": self.author_name,
             "content": content_nodes,
             "return_content": False,
         }
         res = self._call_api_sync("createPage", payload)
-        path = res["path"]
-        url = res["url"]
-
-        title = title[:64]
-        renamed = False
-        for attempt in range(1, 4):
-            try:
-                self._edit_page_raw(path, title, content_nodes)
-                renamed = True
-                break
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"更新 Telegraph 页面原标题失败 (尝试 {attempt}/3) path={path}: {exc}")
-                if self.settle_delay > 0:
-                    time.sleep(0.5 * attempt)
-
-        if not renamed:
-            logger.error(f"更新 Telegraph 页面真实标题失败: {path}")
-            raise RuntimeError(f"更新 Telegraph 页面真实标题失败: {path}")
-
-        with httpx.Client(timeout=10.0) as client:
-            for _ in range(3):
-                if self.settle_delay > 0:
-                    time.sleep(self.settle_delay)
-                try:
-                    resp = client.get(url)
-                    if resp.status_code == 200 and telegraph_title_matches(resp.text, title):
-                        return {"path": path, "url": url}
-                except (httpx.RequestError, UnicodeError) as exc:
-                    logger.debug("telegraph_web_title_check_error path=%s error=%s", path, exc)
-
-        raise RuntimeError(f"Telegraph 页面标题尚未生效: {path}")
+        return {"path": res["path"], "url": res["url"]}
 
     def _edit_page_raw(self, path: str, title: str, content_nodes: list[dict[str, Any]]) -> None:
         """Edit an existing Telegraph page."""
@@ -144,7 +105,7 @@ class TelegraphPublisher:
         payload = {
             "access_token": token,
             "path": path,
-            "title": title[:64],
+            "title": title[:64] or "Manga",
             "author_name": self.author_name,
             "content": content_nodes,
             "return_content": False,

@@ -3,15 +3,12 @@ import json
 import logging
 import os
 import tempfile
-import uuid
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 
 from hentai_telegram.domain.errors import JobError
-
-from .telegraph_titles import telegraph_title_matches
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +29,6 @@ class TelegraphClient:
         token_file: Path | None = None,
         catbox_userhash: str = "",
         s3_client: Any | None = None,
-        settle_delay: float = 2.0,
     ):
         self.api_url = api_url.rstrip("/")
         self.upload_url = upload_url.strip() or "https://catbox.moe/user/api.php"
@@ -42,7 +38,6 @@ class TelegraphClient:
         self.token_file = token_file
         self.catbox_userhash = catbox_userhash.strip()
         self.s3_client = s3_client
-        self.settle_delay = settle_delay
         self._token_lock = asyncio.Lock()
 
     async def ensure_token(self, session: aiohttp.ClientSession) -> str:
@@ -255,18 +250,15 @@ class TelegraphClient:
         author_url: str = "",
     ) -> str:
         token = await self.ensure_token(session)
-        # Use random UUID as temporary title to control telegraph page path/slug
-        random_title = str(uuid.uuid4())
         payload = {
             "access_token": token,
-            "title": random_title,
+            "title": title[:250] or "Manga",
             "author_name": (author_name or self.author_name)[:128],
             "author_url": (author_url or self.author_url)[:512],
             "content": json.dumps(content, ensure_ascii=False),
             "return_content": False,
         }
 
-        created_res = None
         for attempt in range(3):
             try:
                 async with session.post(
@@ -280,85 +272,13 @@ class TelegraphClient:
                     data = await resp.json()
                     if not data.get("ok"):
                         raise TelegraphError(f"发布页面失败: {data.get('error', '未知错误')}")
-                    created_res = data["result"]
-                    break
+                    return data["result"]["url"]
             except (TimeoutError, aiohttp.ClientError) as exc:
                 if attempt == 2:
                     raise TelegraphError(f"发布页面网络失败: {exc}") from exc
                 await asyncio.sleep(1 + attempt)
 
-        if not created_res:
-            raise TelegraphError("发布页面重试耗尽")
-
-        page_path = created_res.get("path") or created_res["url"].split("telegra.ph/")[-1]
-        page_url = created_res["url"]
-
-        await self._restore_and_verify_title(
-            session=session,
-            page_path=page_path,
-            page_url=page_url,
-            title=title[:250] or "已删除",
-            content=content,
-            author_name=author_name,
-            author_url=author_url,
-        )
-
-        return page_url
-
-    async def _restore_and_verify_title(
-        self,
-        session: aiohttp.ClientSession,
-        page_path: str,
-        page_url: str,
-        title: str,
-        content: list[dict[str, Any]],
-        author_name: str | None = None,
-        author_url: str | None = None,
-    ) -> None:
-        """Restore the title and confirm it on the public page before publication."""
-        clean_path = page_path.strip().split("telegra.ph/")[-1].split("?")[0].split("#")[0].strip("/")
-
-        # 1. Edit page with retries until Telegraph API confirms ok
-        renamed = False
-        for attempt in range(3):
-            try:
-                success = await self.edit_page(
-                    session=session,
-                    path=clean_path,
-                    title=title,
-                    content=content,
-                    author_name=author_name or self.author_name,
-                    author_url=author_url or self.author_url,
-                )
-                if success:
-                    renamed = True
-                    break
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("edit_page_attempt_failed attempt=%d path=%s error=%s", attempt + 1, clean_path, exc)
-            if attempt < 2 and self.settle_delay > 0:
-                await asyncio.sleep(0.5 * (attempt + 1))
-
-        if not renamed:
-            logger.error("telegraph_restore_title_failed_all_attempts path=%s", clean_path)
-            raise TelegraphError(f"更新 Telegraph 页面真实标题失败: {clean_path}")
-
-        for attempt in range(1, 4):
-            if self.settle_delay > 0:
-                await asyncio.sleep(self.settle_delay)
-            try:
-                async with session.get(page_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    if resp.status == 200 and telegraph_title_matches(await resp.text(), title):
-                        return
-                    logger.debug(
-                        "telegraph_web_title_unconfirmed path=%s attempt=%d status=%d",
-                        clean_path,
-                        attempt,
-                        resp.status,
-                    )
-            except (TimeoutError, aiohttp.ClientError, UnicodeError) as exc:
-                logger.debug("telegraph_web_title_check_error path=%s error=%s", clean_path, exc)
-
-        raise TelegraphError(f"Telegraph 页面标题尚未生效: {clean_path}")
+        raise TelegraphError("发布页面重试耗尽")
 
     async def edit_page(
         self,
