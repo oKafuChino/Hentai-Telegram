@@ -109,7 +109,7 @@ class NHentaiProvider:
         titles = gallery.get("title")
         if not isinstance(titles, dict):
             raise JobError("NHENTAI_GALLERY", "nHentai 画廊缺少标题")
-        title = next((text.strip() for key in ("english", "japanese", "pretty")
+        title = next((text.strip() for key in ("japanese", "english", "pretty")
                       if isinstance(text := titles.get(key), str) and text.strip()), None)
         if title is None:
             raise JobError("NHENTAI_GALLERY", "nHentai 画廊缺少标题")

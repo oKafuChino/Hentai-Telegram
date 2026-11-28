@@ -33,7 +33,7 @@ class TestNHentai(unittest.IsolatedAsyncioTestCase):
         self.provider = NHentaiProvider(timeout=2, max_pages=10, api_key="sample-key")
         self.gallery = {
             "id": 123456, "media_id": "abcdef", "num_pages": 2,
-            "title": {"english": "", "japanese": "Test gallery"},
+            "title": {"english": "English title", "japanese": "Japanese title", "pretty": "Short title"},
             "tags": [{"type": "artist", "name": "Artist"}, {"type": "language", "name": "Japanese"}],
             "pages": [{"number": 2, "path": f"/{PATHS[1]}"}, {"number": 1, "path": PATHS[0]}],
         }
@@ -93,6 +93,13 @@ class TestNHentai(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((error.exception.code, error.exception.retryable, error.exception.delay),
                          ("RATE_LIMIT", True, 60))
 
+    async def test_title_falls_back_when_japanese_is_blank(self):
+        titles = self.gallery["title"]
+        titles["japanese"] = "  "
+        self.assertEqual((await self.provider.get_manga(GALLERY)).title, "English title")
+        titles["english"] = None
+        self.assertEqual((await self.provider.get_manga(GALLERY)).title, "Short title")
+
     async def test_batch_budget_removes_partial_and_rejects_external_url(self):
         stage = Path(self.enterContext(TemporaryDirectory()))
         pages = await self.provider.get_pages(GALLERY)
@@ -147,7 +154,7 @@ class TestNHentai(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/nh 123456 force", await send(GALLERY, "private"))
         self.assertIn("/nh 123456 force", await send(f"/nhentai {GALLERY}", "supergroup"))
         self.assertIn("NH123456", await send(f"{GALLERY} force", "private"))
-        self.assertEqual((await service.check(GALLERY, 1001)).title, "Test gallery")
+        self.assertEqual((await service.check(GALLERY, 1001)).title, "Japanese title")
         jm.get_manga.assert_not_awaited()
         self.assertIn("JM123456", await send("123456", "private"))
         tasks = {item["source"]: item for item in store.tasks(active_only=True)}
