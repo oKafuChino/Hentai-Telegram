@@ -90,6 +90,7 @@ class Worker:
         except JobError as exc:
             attempts = task.get("attempts", 0) + 1
             message = str(exc)
+            logger.warning("task_error task=%s code=%s attempt=%s", task_id, exc.code, attempts)
             if exc.retryable and attempts < self.settings.retry_max_attempts:
                 delay = max(exc.delay, min(300, 2**attempts + random.random()))
                 self.store.update(

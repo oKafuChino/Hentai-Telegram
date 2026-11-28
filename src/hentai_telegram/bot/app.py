@@ -282,7 +282,10 @@ def create_dispatcher(
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=cancel_btn),
                 parse_mode="HTML",
             )
-        except (ValueError, JobError) as exc:
+        except JobError as exc:
+            logger.warning("submit_failed source=%s stage=metadata code=%s", gallery_source or "jmcomic", exc.code)
+            await reply.edit_text(f"❌ <b>提交失败</b>\n{escape(str(exc))}", parse_mode="HTML")
+        except ValueError as exc:
             await reply.edit_text(f"❌ <b>提交失败</b>\n{escape(str(exc))}", parse_mode="HTML")
         except Exception:
             logger.exception("submit_error gallery_source=%s", gallery_source)

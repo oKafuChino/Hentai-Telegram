@@ -1,8 +1,9 @@
+import logging
 import re
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
 
@@ -14,6 +15,8 @@ from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_ref
 PAGE_PATH = re.compile(r"/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?", re.I)
 MEDIA_DOMAINS = (GALLERY_HOSTS["ehentai"], GALLERY_HOSTS["exhentai"], "ehgt.org", "hath.network")
 HTML_LIMIT = 4 * 1024 * 1024
+RELOAD_TOKEN = re.compile(r"""\bnl\(\s*['"]([a-zA-Z0-9_-]{1,80})['"]\s*\)""")
+logger = logging.getLogger(__name__)
 
 
 class GalleryHTML(HTMLParser):
@@ -25,6 +28,7 @@ class GalleryHTML(HTMLParser):
         self.tags: list[str] = []
         self.artists: list[str] = []
         self.image = ""
+        self.reload_token = ""
         self._thumbnail_depth = 0
         self._capture: tuple[str, str] | None = None
         self._text: list[str] = []
@@ -39,12 +43,20 @@ class GalleryHTML(HTMLParser):
         elif tag == "td" and "gdt2" in (attrs.get("class") or "").split():
             self._capture = (tag, "page_count")
         elif tag == "a":
-            if element_id.startswith("ta_"):
+            if element_id == "loadfail":
+                self._read_reload_token(attrs.get("onclick"))
+            elif element_id.startswith("ta_"):
                 self._capture = (tag, "artist" if element_id.startswith("ta_artist:") else "tag")
             elif self._thumbnail_depth and attrs.get("href"):
                 self.links.append(attrs["href"])
         elif tag == "img" and element_id == "img":
             self.image = attrs.get("src") or ""
+            self._read_reload_token(attrs.get("onerror"))
+
+    def _read_reload_token(self, script):
+        match = RELOAD_TOKEN.search(script or "")
+        if match:
+            self.reload_token = match[1]
 
     def handle_data(self, data):
         if self._capture:
@@ -105,7 +117,9 @@ class EHentaiProvider:
     access_hint = "请检查链接和画廊访问权限"
 
     def __init__(self, timeout: int, max_pages: int):
-        self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self.timeout = aiohttp.ClientTimeout(
+            total=timeout, sock_connect=min(timeout, 15), sock_read=min(timeout, 45),
+        )
         self.max_pages = max_pages
         self.host = GALLERY_HOSTS[self.source]
         self.name, _ = GALLERY_SOURCES[self.source]
@@ -117,13 +131,19 @@ class EHentaiProvider:
         return aiohttp.ClientSession(timeout=self.timeout, cookie_jar=aiohttp.DummyCookieJar())
 
     @asynccontextmanager
-    async def _get(self, session, url, *, site=False, referer=None):
+    async def _get(self, session, url, *, stage, referer=None):
+        site = stage != "image"
         headers = {"Cookie": self.cookie_header} if site and self.cookie_header else {}
         if referer:
             headers["Referer"] = referer
         try:
             async with session.get(url, headers=headers, allow_redirects=False) as response:
                 status = response.status
+                if status != 200:
+                    logger.warning("gallery_http_error source=%s stage=%s host=%s status=%s",
+                                   self.source, stage, urlsplit(url).hostname, status)
+                if status == 509:
+                    raise self._error("QUOTA", "图片配额已用完")
                 if status == 429:
                     raise JobError("RATE_LIMIT", f"{self.name} 请求被限流，请稍后重试", True)
                 if status >= 500:
@@ -132,16 +152,21 @@ class EHentaiProvider:
                     raise self._error("ACCESS", f"拒绝访问，{self.access_hint}")
                 if site and status in {404, 410}:
                     raise self._error("NOT_FOUND", "画廊或图片页面不存在")
+                if not site and status in {403, 404, 410}:
+                    raise JobError("IMAGE_SERVER", f"{self.name} 图片服务器返回 HTTP {status}", True)
                 if status != 200:
                     raise self._error("HTTP", "返回了意外的 HTTP 状态")
                 yield response
-        except TimeoutError:
-            raise JobError("TIMEOUT", f"{self.name} 请求超时", True) from None
-        except aiohttp.ClientError:
-            raise JobError("NETWORK", f"{self.name} 网络连接失败", True) from None
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning("gallery_network_error source=%s stage=%s host=%s error=%s",
+                           self.source, stage, urlsplit(url).hostname, type(exc).__name__)
+            label = {"gallery": "画廊页", "reader": "阅读页", "image": "图片服务器"}[stage]
+            if isinstance(exc, TimeoutError):
+                raise JobError("TIMEOUT", f"{self.name} {label}请求超时", True) from None
+            raise JobError("NETWORK", f"{self.name} {label}连接失败", True) from None
 
-    async def _html(self, session, url) -> GalleryHTML:
-        async with self._get(session, url, site=True) as response:
+    async def _html(self, session, url, *, stage="gallery") -> GalleryHTML:
+        async with self._get(session, url, stage=stage) as response:
             if response.content_type not in {"text/html", "application/xhtml+xml"}:
                 raise self._error("ACCESS", f"页面不可读，{self.access_hint}")
             data = bytearray()
@@ -199,7 +224,23 @@ class EHentaiProvider:
         if not link or int(link[1][2]) != page.number:
             raise self._error("IMAGE", "图片页面地址无效")
         page_url = link[0]
-        html = await self._html(session, page_url)
+        html = await self._html(session, page_url, stage="reader")
+        try:
+            return await self._fetch_image(session, html, page_url, destination, max_bytes)
+        except JobError as exc:
+            recoverable = {"NETWORK", "TIMEOUT", "SERVER_ERROR", "IMAGE_SERVER"}
+            if not html.reload_token or exc.code not in recoverable:
+                raise
+            logger.info("gallery_image_reload source=%s page=%s code=%s", self.source, page.number, exc.code)
+
+        reload_url = f"{page_url}?{urlencode({'nl': html.reload_token})}"
+        try:
+            html = await self._html(session, reload_url, stage="reader")
+            return await self._fetch_image(session, html, page_url, destination, max_bytes)
+        except JobError as exc:
+            raise JobError(exc.code, f"第 {page.number} 页重载后仍失败，{exc}", exc.retryable, exc.delay) from None
+
+    async def _fetch_image(self, session, html, page_url, destination, max_bytes):
         if not html.image:
             raise self._error("IMAGE", "页面未提供图片，请检查权限和图片配额")
         try:
@@ -210,7 +251,7 @@ class EHentaiProvider:
             raise self._error("IMAGE", "返回的图片地址无效或域名不受支持")
         if urlsplit(image_url).path.lower().endswith("/509.gif"):
             raise self._error("QUOTA", "图片配额已用完")
-        async with self._get(session, image_url, referer=page_url) as response:
+        async with self._get(session, image_url, stage="image", referer=page_url) as response:
             return await stream_image(response, destination, max_bytes, self.name)
 
     async def download(self, page: Page, destination: Path, max_bytes: int):

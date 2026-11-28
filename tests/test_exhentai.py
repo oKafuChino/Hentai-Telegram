@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 from aiogram import Bot
 from aiogram.types import Chat, Message, Update, User
 from PIL import Image
@@ -67,7 +68,10 @@ class MockExSession:
     @asynccontextmanager
     async def get(self, url, *, headers, allow_redirects):
         self.requests.append((url, headers, allow_redirects))
-        status, content_type, data = self.responses[url]
+        payload = self.responses[url]
+        if isinstance(payload, Exception):
+            raise payload
+        status, content_type, data = payload
 
         async def iter_chunked(size):
             for offset in range(0, len(data), size):
@@ -215,6 +219,53 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
         for url in (GALLERY, PUBLIC_GALLERY.replace("e-hentai.org", "e-hentai.org.example.com")):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 parse_gallery_reference(url, "ehentai")
+
+    async def test_eh_reloads_failed_image_through_reader_page(self):
+        provider = EHentaiProvider(timeout=2, max_pages=10)
+        http = MockExSession("e-hentai.org")
+        reader = PAGE_ONE.replace("exhentai.org", "e-hentai.org")
+        reload_url = f"{reader}?nl=try-another-node"
+        http.responses.update({
+            reader: (200, "text/html", (
+                f'<img id="img" src="{IMAGE_ONE}">'
+                '<a id="loadfail" onclick="return nl(\'try-another-node\')">Reload</a>'
+            ).encode()),
+            IMAGE_ONE: aiohttp.ServerDisconnectedError(),
+            reload_url: (200, "text/html", f'<img id="img" src="{IMAGE_TWO}">'.encode()),
+        })
+        destination = self.root / "page.part"
+        with patch.object(provider, "_session", return_value=http):
+            await provider.download(Page(1, reader), destination, 1024)
+        self.assertEqual(destination.read_bytes(), http.image)
+        self.assertEqual([url for url, _, _ in http.requests], [reader, IMAGE_ONE, reload_url, IMAGE_TWO])
+        self.assertEqual(http.requests[-1][1], {"Referer": reader})
+
+    async def test_eh_reports_failed_reload_and_does_not_reload_quota_errors(self):
+        provider = EHentaiProvider(timeout=2, max_pages=10)
+        http = MockExSession("e-hentai.org")
+        reader = PAGE_ONE.replace("exhentai.org", "e-hentai.org")
+        reload_url = f"{reader}?nl=node-2"
+        http.responses.update({
+            reader: (200, "text/html", (
+                f'<img id="img" src="{IMAGE_ONE}" onerror="nl(\'node-2\')">'
+            ).encode()),
+            IMAGE_ONE: (403, "text/plain", b"forbidden"),
+            reload_url: (200, "text/html", f'<img id="img" src="{IMAGE_TWO}">'.encode()),
+            IMAGE_TWO: aiohttp.ServerDisconnectedError(),
+        })
+        destination = self.root / "page.part"
+        with patch.object(provider, "_session", return_value=http):
+            with self.assertRaisesRegex(JobError, "第 1 页重载后仍失败.*图片服务器连接失败") as error:
+                await provider.download(Page(1, reader), destination, 1024)
+            self.assertTrue(error.exception.retryable)
+            self.assertEqual(error.exception.code, "NETWORK")
+
+            http.requests.clear()
+            http.responses[IMAGE_ONE] = (509, "text/plain", b"bandwidth exceeded")
+            with self.assertRaises(JobError) as error:
+                await provider.download(Page(1, reader), destination, 1024)
+            self.assertEqual(error.exception.code, "EHENTAI_QUOTA")
+            self.assertEqual([request[0] for request in http.requests], [reader, IMAGE_ONE])
 
     async def test_missing_configuration_and_unauthorized_submission(self):
         missing = ExHentaiProvider("", timeout=2, max_pages=10)
