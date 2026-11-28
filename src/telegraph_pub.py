@@ -45,12 +45,15 @@ class TelegraphPublisher:
                     if res_json.get("ok"):
                         return res_json.get("result", {})
 
-                    error_msg = res_json.get("error", "Unknown Telegraph Error")
+                    error_msg = str(res_json.get("error", "Unknown Telegraph Error"))
                     logger.warning(f"Telegraph API 错误 [{endpoint}] (尝试 {attempt}/{max_retries}): {error_msg}")
+
+                    if "FLOOD_WAIT" not in error_msg.upper():
+                        raise RuntimeError(f"Telegraph API 错误 [{endpoint}]: {error_msg}")
 
                     # Check for FloodWait error
                     match = re.search(r"FLOOD_WAIT_?(\d+)?", error_msg, re.IGNORECASE)
-                    wait_seconds = int(match.group(1)) if match and match.group(1) else int(backoff)
+                    wait_seconds = min(max(int(match.group(1)) if match and match.group(1) else int(backoff), 1), 120)
                     logger.info(f"触发 Telegraph 限流，等待 {wait_seconds} 秒后重试...")
                     time.sleep(wait_seconds)
                     backoff *= 2.0

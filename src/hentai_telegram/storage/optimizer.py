@@ -80,11 +80,11 @@ def optimize_image(
                 return image_path
 
             # Transparency handling: composite onto solid white background
-            if raw_im.mode in ("RGBA", "LA") or (raw_im.mode == "P" and "transparency" in raw_im.info):
-                rgba = raw_im.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                bg.paste(rgba, mask=rgba.split()[3])
-                im = bg
+            if raw_im.mode in ("RGBA", "LA", "PA") or (raw_im.mode == "P" and "transparency" in raw_im.info):
+                with raw_im.convert("RGBA") as rgba:
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    im = bg
             else:
                 im = raw_im.copy()
 

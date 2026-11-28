@@ -68,10 +68,11 @@ def _utf16_len(text: str) -> int:
 
 def describe_manga(manga: Manga) -> str:
     """Render a bounded metadata preview with escaped provider text."""
+    display_id = manga_display_id(manga.source, manga.source_id)
     lines = [
         "📖 <b>漫画信息</b>",
         f"• 标题：<b>{_bound_field(manga.title, 200)}</b>",
-        f"• 漫画 ID：<code>JM{_bound_field(manga.source_id, 16)}</code>",
+        f"• 漫画 ID：<code>{_bound_field(display_id, 24)}</code>",
         f"• 作者：{_bound_field('、'.join(manga.authors), 200)}",
         f"• 标签：{_bound_field('、'.join(manga.tags) or '暂无', 300)}",
         f"• 章节数：{len(manga.chapters)}",
@@ -86,7 +87,7 @@ def describe_manga(manga: Manga) -> str:
     return "\n".join(lines)
 
 
-def describe_task(task: dict, channel_id: str = "") -> str:
+def describe_task(task: dict, channel_id: str | int = "") -> str:
     manga = json.loads(task["snapshot"]) if isinstance(task["snapshot"], str) else task["snapshot"]
     title = escape(str(manga.get("title", "未知标题"))[:200])
     source_id = escape(manga_display_id(manga.get("source", "jmcomic"), str(manga.get("source_id", ""))))
@@ -101,8 +102,9 @@ def describe_task(task: dict, channel_id: str = "") -> str:
     if task.get("progress"):
         lines.append(f"⚡ 进度：{escape(str(task['progress']))}")
 
-    if task.get("channel_message_id") and channel_id:
-        link = channel_post_link(channel_id, task["channel_message_id"])
+    channel_str = str(channel_id).strip() if channel_id is not None else ""
+    if task.get("channel_message_id") and channel_str:
+        link = channel_post_link(channel_str, task["channel_message_id"])
         lines.append(f'📢 频道消息：<a href="{escape(link, quote=True)}">点击查看频道推文</a>')
 
     if task.get("error"):

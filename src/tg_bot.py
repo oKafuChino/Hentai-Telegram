@@ -45,16 +45,17 @@ class TelegramNotifier:
             logger.info("未配置 TG_MAIN_CHAT_ID，跳过主频道推送")
             return
 
-        escaped_title = html.escape(title)
+        bounded_title = title.strip()[:200] or "未命名"
+        escaped_title = html.escape(bounded_title)
         lines = [
             f"📖 <b>{escaped_title}</b>",
-            f"🔢 <b>话数</b>: 第 {html.escape(str(chapter_num))} 话",
+            f"🔢 <b>话数</b>: 第 {html.escape(str(chapter_num)[:40])} 话",
         ]
 
         if tags:
-            valid_tags = [t.strip() for t in tags if t.strip()]
+            valid_tags = [t.strip() for t in tags if t and t.strip()][:15]
             if valid_tags:
-                tag_str = " ".join(f"#{html.escape(t)}" for t in valid_tags)
+                tag_str = " ".join(f"#{html.escape(t[:40])}" for t in valid_tags)
                 lines.append(f"🏷 <b>标签</b>: {tag_str}")
 
         lines.append("")
@@ -78,7 +79,7 @@ class TelegramNotifier:
         # Pin preview to the first Telegraph URL to generate native Instant View card
         primary_url = telegraph_urls[0] if telegraph_urls else None
         link_preview_options = LinkPreviewOptions(
-            is_disabled=False,
+            is_disabled=primary_url is None,
             url=primary_url,
             prefer_large_media=True,
             show_above_text=True,

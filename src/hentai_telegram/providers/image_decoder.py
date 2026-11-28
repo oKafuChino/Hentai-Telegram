@@ -31,7 +31,17 @@ def decode(request):
                 if original.width * original.height > max_pixels:
                     raise JobError('IMAGE_LIMIT', 'Image exceeds pixel limit')
                 if not segments:
-                    original.save(destination, 'JPEG')
+                    if original.mode in ('RGBA', 'LA', 'PA') or (
+                        original.mode == 'P' and 'transparency' in original.info
+                    ):
+                        with original.convert('RGBA') as rgba, Image.new('RGB', rgba.size, (255, 255, 255)) as bg:
+                            bg.paste(rgba, mask=rgba.split()[3])
+                            bg.save(destination, 'JPEG')
+                    elif original.mode not in ('RGB', 'L'):
+                        with original.convert('RGB') as rgb:
+                            rgb.save(destination, 'JPEG')
+                    else:
+                        original.save(destination, 'JPEG')
                 else:
                     # JM pages store horizontal strips in reverse order; the
                     # bottom strip also contains height % segments extra rows.

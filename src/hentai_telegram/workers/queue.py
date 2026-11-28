@@ -74,12 +74,19 @@ class Worker:
 
     async def run_once(self) -> bool:
         self.heartbeat = time.monotonic()
+        if (
+            self.settings.disk_space_check_enabled
+            and shutil.disk_usage(self.root).free >= self.settings.resume_free_space_gb * 1024**3
+        ):
+            self.store.resume_paused_disk()
+
         task = self.store.next_task()
         if task is None:
             return False
 
         task_id = task["id"]
         self.current_task = task_id
+        preserve_staging = False
         try:
             await self.execute(task)
             self.store.finish(task_id, "COMPLETED")
@@ -92,6 +99,7 @@ class Worker:
             message = str(exc)
             logger.warning("task_error task=%s code=%s attempt=%s", task_id, exc.code, attempts)
             if exc.retryable and attempts < self.settings.retry_max_attempts:
+                preserve_staging = True
                 delay = max(exc.delay, min(300, 2**attempts + random.random()))
                 self.store.update(
                     task_id,
@@ -116,9 +124,10 @@ class Worker:
             self.store.finish(task_id, "FAILED", "INTERNAL", f"内部错误: {exc}")
         finally:
             self.current_task = None
-            task_stage = contained(self.staging, task_id)
-            if task_stage.exists():
-                shutil.rmtree(task_stage, ignore_errors=True)
+            if not preserve_staging:
+                task_stage = contained(self.staging, task_id)
+                if task_stage.exists():
+                    shutil.rmtree(task_stage, ignore_errors=True)
 
         return True
 
@@ -128,14 +137,15 @@ class Worker:
         manga: Manga = decode_manga(task["snapshot"])
         provider = self.gallery_providers.get(manga.source, self.provider)
         if provider is None:
-            raise JobError(f"{manga.source.upper()}_CONFIG", f"{GALLERY_SOURCES[manga.source][0]} 下载模块未配置")
+            source_name = GALLERY_SOURCES.get(manga.source, (manga.source,))[0]
+            raise JobError(f"{manga.source.upper()}_CONFIG", f"{source_name} 下载模块未配置")
         manga_id = task["manga_id"]
-        records = self.store.chapters(manga_id)
         chapter_map = {c.source_id: c for c in manga.chapters}
+        records = [r for r in self.store.chapters(manga_id) if r["source_id"] in chapter_map]
 
         task_stage = contained(self.staging, task_id)
         task_stage.mkdir(parents=True, exist_ok=True)
-        cover_path = task_stage / f"cover.{self.settings.image_format.lower()}"
+        cover_path: Path | None = None
 
         channel_url = ""
         if self.settings.telegram_channel_id:
@@ -143,7 +153,7 @@ class Worker:
             if ch_id.startswith("@"):
                 channel_url = f"https://t.me/{ch_id[1:]}"
 
-        async with aiohttp.ClientSession() as http_session:
+        async with aiohttp.ClientSession(trust_env=True) as http_session:
             # 1. Process each chapter
             for idx, record in enumerate(records, 1):
                 self.check(task_id)
@@ -206,33 +216,17 @@ class Worker:
                             if candidates:
                                 return
                             partial = stage / f"{p.number:06d}.part"
-                            await self.guarded(
-                                task_id,
-                                provider.download(p, partial, self.settings.max_page_bytes),
-                            )
-                            ext = validate_image(partial, self.settings.max_page_bytes, self.settings.max_pixels)
-                            partial.replace(stage / f"{p.number:06d}{ext}")
+                            try:
+                                await self.guarded(
+                                    task_id,
+                                    provider.download(p, partial, self.settings.max_page_bytes),
+                                )
+                                ext = validate_image(partial, self.settings.max_page_bytes, self.settings.max_pixels)
+                                partial.replace(stage / f"{p.number:06d}{ext}")
+                            finally:
+                                partial.unlink(missing_ok=True)
 
                     await asyncio.gather(*(download_one(p) for p in pages))
-
-                # Save cover from the first available page 1
-                if not cover_path.exists():
-                    p1_candidates = staged_pages(chapter_stage, 1)
-                    if p1_candidates:
-                        p1 = p1_candidates[0]
-                        if self.settings.image_optimize_enabled:
-                            p1 = optimize_image(
-                                p1,
-                                max_width_bw=self.settings.max_width_bw,
-                                max_width_color=self.settings.max_width_color,
-                                quality_bw=self.settings.quality_bw,
-                                quality_color=self.settings.quality_color,
-                                grayscale_threshold=self.settings.grayscale_threshold,
-                                min_bytes=self.settings.image_min_compress_bytes,
-                                image_format=self.settings.image_format,
-                            )
-                        cover_path = task_stage / f"cover{p1.suffix}"
-                        shutil.copy2(p1, cover_path)
 
                 # Upload chapter images
                 self.store.update(
@@ -250,7 +244,7 @@ class Worker:
                         raise JobError("BAD_IMAGE", f"缺少图片 {p.number}")
                     img_file = candidates[0]
 
-                    # Optimize image before upload if enabled
+                    # Optimize image once before upload if enabled
                     if self.settings.image_optimize_enabled:
                         img_file = optimize_image(
                             img_file,
@@ -263,6 +257,12 @@ class Worker:
                             image_format=self.settings.image_format,
                         )
 
+                    # Save cover from the first available optimized page 1
+                    if cover_path is None and p.number == 1:
+                        candidate_cover = task_stage / f"cover{img_file.suffix}"
+                        shutil.copy2(img_file, candidate_cover)
+                        cover_path = candidate_cover
+
                     s3_key = None
                     if self.telegraph.s3_client and self.telegraph.s3_client.is_configured():
                         s3_key = self.telegraph.s3_client.build_key(
@@ -272,7 +272,10 @@ class Worker:
                             img_file.suffix,
                         )
 
-                    img_url = await self.telegraph.upload_image(http_session, img_file, key=s3_key)
+                    img_url = await self.guarded(
+                        task_id,
+                        self.telegraph.upload_image(http_session, img_file, key=s3_key),
+                    )
                     image_urls.append(img_url)
                     # Clean up local image file right after upload
                     img_file.unlink(missing_ok=True)
@@ -282,19 +285,22 @@ class Worker:
                     )
 
                 # Create Telegraph page for this chapter
-                page_url = await self.telegraph.create_chapter_page(
-                    http_session,
-                    manga_title=manga.title,
-                    chapter_title=chapter.title,
-                    ordinal=chapter.ordinal,
-                    image_urls=image_urls,
-                    channel_url=channel_url,
+                page_url = await self.guarded(
+                    task_id,
+                    self.telegraph.create_chapter_page(
+                        http_session,
+                        manga_title=manga.title,
+                        chapter_title=chapter.title,
+                        ordinal=chapter.ordinal,
+                        image_urls=image_urls,
+                        channel_url=channel_url,
+                    ),
                 )
                 self.store.update_chapter(record["id"], telegraph_url=page_url, status="COMPLETED")
                 shutil.rmtree(chapter_stage, ignore_errors=True)
 
             # 2. Reload chapters with telegraph_url
-            updated_chapters = self.store.chapters(manga_id)
+            updated_chapters = [r for r in self.store.chapters(manga_id) if r["source_id"] in chapter_map]
 
             # 3. If multiple chapters, create an Index page
             index_url = None
@@ -305,14 +311,18 @@ class Worker:
                     phase="upload",
                     progress="正在生成全本目录页面",
                 )
-                index_url = await self.telegraph.create_index_page(
-                    http_session,
-                    manga_title=manga.title,
-                    authors=manga.authors,
-                    tags=manga.tags,
-                    source_id=manga.source_id,
-                    chapters=updated_chapters,
-                    channel_url=channel_url,
+                index_url = await self.guarded(
+                    task_id,
+                    self.telegraph.create_index_page(
+                        http_session,
+                        manga_title=manga.title,
+                        authors=manga.authors,
+                        tags=manga.tags,
+                        source_id=manga.source_id,
+                        chapters=updated_chapters,
+                        channel_url=channel_url,
+                        source=manga.source,
+                    ),
                 )
                 self.store.update_manga(manga_id, index_url=index_url)
                 manga = replace(manga, index_url=index_url)
@@ -328,16 +338,28 @@ class Worker:
             channel_msg_id = await self.publisher.publish(
                 manga=manga,
                 chapters=updated_chapters,
-                cover_path=cover_path if cover_path.exists() else None,
+                cover_path=cover_path if cover_path and cover_path.exists() else None,
             )
+            self.heartbeat = time.monotonic()
             self.store.update(
                 task_id,
                 channel_message_id=channel_msg_id,
                 progress="已成功发布到频道",
             )
 
+    def _cleanup_orphaned_staging(self):
+        if not self.staging.is_dir():
+            return
+        for item in self.staging.iterdir():
+            if item.is_symlink() or not item.is_dir():
+                continue
+            task = self.store.get(item.name)
+            if not task or task["status"] in {"COMPLETED", "FAILED", "CANCELLED", "PAUSED_DISK"}:
+                shutil.rmtree(item, ignore_errors=True)
+
     async def run(self):
         self.store.recover()
+        self._cleanup_orphaned_staging()
         while True:
             if not await self.run_once():
                 await asyncio.sleep(2)

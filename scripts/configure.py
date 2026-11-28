@@ -10,6 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 ENV = ROOT / ".env"
 
 
+def _strip_inline_comment(raw: str) -> str:
+    if raw.startswith("#"):
+        return ""
+    match = re.search(r"\s+#", raw)
+    return raw[:match.start()].strip() if match else raw
+
+
 def parse(text):
     result = {}
     for line in text.splitlines():
@@ -18,9 +25,11 @@ def parse(text):
         key, value = line.split("=", 1)
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] == "'":
-            value = value[1:-1].replace("\\'", "'").replace("\\\\", "\\")
+            value = re.sub(r"\\([\\'])", r"\1", value[1:-1])
         elif len(value) >= 2 and value[0] == value[-1] == '"':
-            raise ValueError("安装脚本仅支持未加引号或单引号 .env 值，请转换后重试")
+            value = re.sub(r'\\([\\"])', r"\1", value[1:-1])
+        else:
+            value = _strip_inline_comment(value)
         result[key.strip()] = value
     return result
 
@@ -76,7 +85,16 @@ def main():
         if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", values["TELEGRAM_ALLOWED_USER_IDS"]):
             raise ValueError("用户 ID 格式无效，必须为纯数字")
         values["TELEGRAM_CHANNEL_ID"] = ask("发布目标 Telegram 频道 ID 或 @用户名（例如 -1001234567890）")
+        values["TG_BOT_TOKEN"] = values["TELEGRAM_BOT_TOKEN"]
+        values["TG_MAIN_CHAT_ID"] = values["TELEGRAM_CHANNEL_ID"]
         values["TELEGRAPH_AUTHOR_NAME"] = ask("Telegraph 文章作者名", "Hentai-Telegram")
+
+        # Clear placeholder R2/S3 credentials from .env.example unless explicitly configured
+        for k in (
+            "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME", "R2_CUSTOM_DOMAIN",
+            "S3_ENDPOINT_URL", "S3_BUCKET_NAME", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_PUBLIC_URL",
+        ):
+            values.pop(k, None)
 
         use_s3 = ask("是否配置 Cloudflare R2 / Backblaze B2 等 S3 兼容对象存储？(y/n)", "y").lower() in {"y", "yes"}
         if use_s3:

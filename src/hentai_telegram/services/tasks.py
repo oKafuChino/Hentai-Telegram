@@ -76,8 +76,8 @@ def _delete_cache(root: Path, source: str, source_id: str, tasks: list[dict]) ->
     staging = root / "staging"
     if _cache_directory(staging):
         for task in tasks:
-            task_id = task["id"]
-            if re.fullmatch(r"[a-f0-9]{32}", task_id):
+            task_id = str(task["id"])
+            if re.fullmatch(r"[a-f0-9]{16,64}", task_id):
                 candidates.update((staging / task_id, staging / f"task_{task_id}"))
 
     id_comp = id_component(source_id)
@@ -151,16 +151,22 @@ class TaskService:
     async def check(self, reference: str, user_id: int) -> Manga:
         """Fetch current manga metadata without creating a download task."""
         self.authorize(user_id)
-        try:
-            _, gallery_url = parse_gallery_reference(reference, "nhentai", allow_id=False)
-        except ValueError:
+        for source in GALLERY_SOURCES:
+            try:
+                _, gallery_url = parse_gallery_reference(reference, source, allow_id=False)
+                break
+            except ValueError:
+                continue
+        else:
             source_id = parse_reference(reference, self.domains)
             manga = await self.provider.get_manga(source_id)
-        else:
-            provider = self.gallery_providers["nhentai"]
-            if provider is None:
-                raise ValueError("nHentai 下载模块未配置")
-            manga = await provider.get_manga(gallery_url)
+            self.authorize(user_id)
+            return manga
+
+        provider = self.gallery_providers[source]
+        if provider is None:
+            raise ValueError(f"{GALLERY_SOURCES[source][0]} 下载模块未配置")
+        manga = await provider.get_manga(gallery_url)
         self.authorize(user_id)
         return manga
 
@@ -217,7 +223,7 @@ class TaskService:
 
     def get(self, task_id: str, user_id: int) -> dict:
         self.authorize(user_id)
-        task = self.store.get(task_id)
+        task = self.store.resolve_task(task_id)
         if not task:
             raise ValueError("任务不存在")
         return task
@@ -233,12 +239,13 @@ class TaskService:
             raise ValueError("只能重试失败的任务")
         manga = decode_manga(task["snapshot"])
         self._ensure_not_deleting(manga.source, manga.source_id)
+        self.store.check_submission(manga.source, manga.source_id, user_id)
         return self.store.submit(
             manga,
             user_id,
             task["chat_id"],
             message_id=task.get("message_id"),
-            retry_of=task_id,
+            retry_of=task["id"],
         )
 
     def list_tasks(self, user_id: int, limit: int = 20, active_only: bool = False) -> list[dict]:
@@ -288,8 +295,14 @@ class TaskService:
             except ValueError:
                 continue
         else:
-            source_id = parse_reference(reference, self.domains)
-            source = getattr(self.provider, "source", "jmcomic")
+            prefix_match = re.fullmatch(r"(eh|ex|nh)([1-9][0-9]{0,15})", reference.strip(), re.IGNORECASE)
+            if prefix_match:
+                prefix_map = {"eh": "ehentai", "ex": "exhentai", "nh": "nhentai"}
+                source = prefix_map[prefix_match[1].lower()]
+                source_id = prefix_match[2]
+            else:
+                source_id = parse_reference(reference, self.domains)
+                source = getattr(self.provider, "source", "jmcomic")
         self._ensure_not_deleting(source, source_id)
         key = (source, source_id)
         self._deleting.add(key)
@@ -393,8 +406,8 @@ class TaskService:
         # 3. Channel message deletion
         deleted_channel_msgs = 0
         if bot and channel_id:
-            channel_str = str(channel_id)
-            target_chat = int(channel_str) if channel_str.lstrip("-").isdigit() else channel_str
+            channel_str = str(channel_id).strip()
+            target_chat = int(channel_str) if channel_str.lstrip("-").isdigit() and channel_str != "-" else channel_str
             for t in tasks:
                 c_msg_id = t.get("channel_message_id")
                 if c_msg_id:

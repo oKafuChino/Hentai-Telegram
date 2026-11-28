@@ -169,7 +169,7 @@ def download_raw(client, image, destination, limit):
         if response.status_code != 200:
             raise JobError('NETWORK', 'Unexpected image response', True)
         length = response.headers.get('Content-Length')
-        if length is not None and int(length) > limit:
+        if length is not None and length.strip().isdigit() and int(length.strip()) > limit:
             raise JobError('SIZE_LIMIT', 'Encoded page exceeds byte limit')
         received = 0
         with destination.open('xb') as output:
@@ -210,21 +210,30 @@ def handle(request, client):
                 return client.download_by_image_detail(image, path)
 
         cached = ChapterClient()
-        budget = int(request["budget"])
+        stage_dir = Path(request["directory"])
+        existing_bytes = sum(
+            p.stat().st_size for p in stage_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.suffix != ".part"
+        )
+        budget = int(request["budget"]) - existing_bytes
+        if budget < 0:
+            return {"error": {"code": "SIZE_LIMIT"}}
         for entry in entries:
             number = entry["number"]
-            destination = Path(request["directory"]) / f"{number:06d}.part"
-            result = handle({"operation": "download", "url": entry["url"],
-                             "destination": str(destination), "max_bytes": request["max_bytes"],
-                             "max_pixels": request['max_pixels']}, cached)
-            if "error" in result:
-                return result
-            extension = validate_image(destination, request["max_bytes"], request["max_pixels"])
-            budget -= destination.stat().st_size
-            if budget < 0:
+            destination = stage_dir / f"{number:06d}.part"
+            try:
+                result = handle({"operation": "download", "url": entry["url"],
+                                 "destination": str(destination), "max_bytes": request["max_bytes"],
+                                 "max_pixels": request['max_pixels']}, cached)
+                if "error" in result:
+                    return result
+                extension = validate_image(destination, request["max_bytes"], request["max_pixels"])
+                budget -= destination.stat().st_size
+                if budget < 0:
+                    return {"error": {"code": "SIZE_LIMIT"}}
+                destination.replace(destination.with_suffix(extension))
+            finally:
                 destination.unlink(missing_ok=True)
-                return {"error": {"code": "SIZE_LIMIT"}}
-            destination.replace(destination.with_suffix(extension))
         return {}
     if operation == "metadata":
         album = at_stage("album_metadata", client.get_album_detail, request["id"])

@@ -52,7 +52,13 @@ class R2StorageClient:
 
     def build_key(self, manga_id: str, chapter_num: str, slice_filename: str) -> str:
         """Generate canonical S3 storage key."""
-        return f"manga_{manga_id}/ch_{chapter_num}/{slice_filename}"
+        clean_manga = str(manga_id).strip()
+        clean_ch = str(chapter_num).strip()
+        clean_fn = Path(str(slice_filename).strip()).name
+        for part in (clean_manga, clean_ch, clean_fn):
+            if not part or any(c in part for c in ("/", "\\", "*", "?", "..")):
+                raise ValueError("Invalid key component for R2 upload")
+        return f"manga_{clean_manga}/ch_{clean_ch}/{clean_fn}"
 
     def build_public_url(self, key: str) -> str:
         """Construct full public URL using custom domain or R2 direct link."""
@@ -71,7 +77,13 @@ class R2StorageClient:
         """Upload one slice to Cloudflare R2 with mandatory caching headers."""
         key = self.build_key(manga_id, chapter_num, slice_filename)
         ext = Path(slice_filename).suffix.lower()
-        content_type = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/webp"
+        content_type = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }.get(ext, "image/webp")
         self.s3.put_object(
             Bucket=self.bucket,
             Key=key,
@@ -124,6 +136,8 @@ class R2StorageClient:
                     if uploaded_count % 10 == 0 or uploaded_count == total_count:
                         logger.info(f"R2 上传进度: {uploaded_count}/{total_count} ({uploaded_count/total_count*100:.1f}%)")
                 except Exception as exc:
+                    for pending in future_to_fn:
+                        pending.cancel()
                     logger.error(f"切片 {fn} 上传失败: {exc}")
                     raise
 

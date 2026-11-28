@@ -30,8 +30,17 @@ def _original_work_url(manga: Manga, source: str) -> str | None:
     return None
 
 
-def channel_post_link(channel_id: str, message_id: int) -> str:
-    target = channel_id.strip()
+def _bound_text(value: str, limit: int, default: str = "未知") -> str:
+    clean = " ".join(str(value or "").split())
+    if not clean:
+        return default
+    if len(clean) > limit:
+        return clean[: limit - 1] + "…"
+    return clean
+
+
+def channel_post_link(channel_id: str | int, message_id: int) -> str:
+    target = str(channel_id or "").strip()
     if target.startswith("@"):
         return f"https://t.me/{target[1:]}/{message_id}"
     try:
@@ -94,12 +103,12 @@ class ChannelPublisher:
             source_text = f'<a href="{escape(source_url, quote=True)}">{source_text}</a>'
         source_line = f"📖 来源:{source_text}"
 
-        authors_text = escape(", ".join(manga.authors) if manga.authors else "未知")
-        tags_text = escape(", ".join(manga.tags[:15]) if manga.tags else "无")
-        title_text = escape(manga.title)
+        authors_text = escape(_bound_text(", ".join(manga.authors), 150, default="未知"))
+        tags_text = escape(_bound_text(", ".join(manga.tags[:15]), 250, default="无"))
+        title_text = escape(_bound_text(manga.title, 200, default="未知标题"))
         source_id_text = escape(manga_display_id(source, str(manga.source_id).strip()))
 
-        caption_lines = [
+        metadata_lines = [
             f"📚 <b>{title_text}</b>",
             f"📝 作者：{authors_text}",
             f"🏷 标签：{tags_text}",
@@ -107,41 +116,40 @@ class ChannelPublisher:
             source_line,
         ]
 
+        chapter_lines: list[str] = []
         # Chapter links in text (for multi-chapter manga)
         if len(chapters) > 1:
-            caption_lines.append("")
-            caption_lines.append("📑 <b>章节列表</b>：")
+            chapter_lines.append("")
+            chapter_lines.append("📑 <b>章节列表</b>：")
             if len(chapters) <= 12:
                 for ch in chapters:
                     url = escape(ch.get("telegraph_url") or "#", quote=True)
                     ordinal = escape(str(ch.get("ordinal", 1)))
-                    title = escape(ch.get("title", f"第 {ordinal} 话"))
-                    caption_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
+                    title = escape(_bound_text(str(ch.get("title", f"第 {ordinal} 话")), 80))
+                    chapter_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
             else:
                 if manga.index_url:
                     idx_url = escape(manga.index_url, quote=True)
-                    caption_lines.append(f'• <a href="{idx_url}">📑 查看全本完整目录（共 {len(chapters)} 话）</a>')
+                    chapter_lines.append(f'• <a href="{idx_url}">📑 查看全本完整目录（共 {len(chapters)} 话）</a>')
                 for ch in chapters[:5]:
                     url = escape(ch.get("telegraph_url") or "#", quote=True)
                     ordinal = escape(str(ch.get("ordinal", 1)))
-                    title = escape(ch.get("title", f"第 {ordinal} 话"))
-                    caption_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
-                caption_lines.append("• ... （更多章节请查看完整目录）")
+                    title = escape(_bound_text(str(ch.get("title", f"第 {ordinal} 话")), 80))
+                    chapter_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
+                chapter_lines.append("• ... （更多章节请查看完整目录）")
                 for ch in chapters[-3:]:
                     url = escape(ch.get("telegraph_url") or "#", quote=True)
                     ordinal = escape(str(ch.get("ordinal", 1)))
-                    title = escape(ch.get("title", f"第 {ordinal} 话"))
-                    caption_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
+                    title = escape(_bound_text(str(ch.get("title", f"第 {ordinal} 话")), 80))
+                    chapter_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
 
-        # Safely constrain caption length to avoid breaking HTML tags or exceeding Telegram's 1024 limit
-        safe_lines = []
-        current_len = 0
-        limit = 950
-        for line in caption_lines:
+        # Safely constrain message length without dropping metadata lines or breaking HTML tags
+        safe_lines = list(metadata_lines)
+        current_len = sum(len(line) + 1 for line in safe_lines)
+        limit = 3500
+        for line in chapter_lines:
             line_len = len(line) + 1
             if current_len + line_len > limit:
-                if source_line not in safe_lines:
-                    safe_lines.append(source_line)
                 if manga.index_url:
                     idx_url = escape(manga.index_url, quote=True)
                     safe_lines.append(f'• <a href="{idx_url}">📑 更多章节详见全本目录...</a>')
@@ -160,7 +168,11 @@ class ChannelPublisher:
         elif manga.index_url:
             preview_url = manga.index_url
 
+        import asyncio
+
+        from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
         from aiogram.types import LinkPreviewOptions
+
         link_preview_options = LinkPreviewOptions(
             is_disabled=preview_url is None,
             url=preview_url,
@@ -178,11 +190,18 @@ class ChannelPublisher:
                 )
                 logger.info("manga_published_to_channel manga=%s message_id=%s", manga.source_id, msg.message_id)
                 return msg.message_id
-            except Exception as exc:
+            except TelegramRetryAfter as exc:
+                if attempt == 2:
+                    raise
+                wait_sec = min(max(int(exc.retry_after), 1) + 1, 60)
+                logger.warning("publish_channel_rate_limited wait=%s attempt=%s", wait_sec, attempt)
+                await asyncio.sleep(wait_sec)
+            except (TelegramBadRequest, TelegramForbiddenError):
+                raise
+            except Exception as exc:  # noqa: BLE001
                 if attempt == 2:
                     raise
                 logger.warning("publish_channel_attempt_failed error=%s attempt=%s", exc, attempt)
-                import asyncio
                 await asyncio.sleep(2)
 
         raise RuntimeError("发布到频道失败")

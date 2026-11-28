@@ -46,15 +46,22 @@ def parse_reference(reference: str, domains: tuple[str, ...] = ()) -> str:
     if re.fullmatch(r"[1-9][0-9]{0,15}", value):
         return value
 
-    parsed = urlparse(value)
+    error_msg = "只支持数字漫画 ID（如 123456 或 JM123456）或 HTTPS 漫画链接"
+    if re.search(r"[\s\x00-\x1f\x7f]", value):
+        raise ValueError(error_msg)
+    try:
+        parsed = urlparse(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(error_msg) from exc
     if (
         parsed.scheme != "https"
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.port not in (None, 443)
+        or port not in (None, 443)
     ):
-        raise ValueError("只支持数字漫画 ID（如 123456 或 JM123456）或 HTTPS 漫画链接")
+        raise ValueError(error_msg)
 
     if domains and parsed.hostname.lower() not in domains:
         raise ValueError(f"链接域名 {parsed.hostname} 不在白名单配置中")

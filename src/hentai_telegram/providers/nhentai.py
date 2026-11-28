@@ -15,8 +15,8 @@ SITE = f"https://{GALLERY_HOSTS['nhentai']}"
 API = f"{SITE}/api/v2"
 USER_AGENT = "Hentai-Telegram/1.0 (https://github.com/oKafuChino/Hentai-Telegram)"
 JSON_LIMIT = 4 * 1024 * 1024
-IMAGE_PATH = re.compile(r"/?(?:[a-z0-9_-]+/)*[a-z0-9_.-]+\.(?:jpe?g|png|webp|gif)", re.ASCII | re.I)
-IMAGE_SERVER = re.compile(r"i[0-9]*\.nhentai\.net(?::443)?", re.ASCII | re.I)
+IMAGE_PATH = re.compile(r"/?(?:[a-z0-9_-]+/)*[a-z0-9_.-]+\.(?:jpe?g|png|webp|gif)", re.ASCII | re.IGNORECASE)
+IMAGE_SERVER = re.compile(r"i[0-9]*\.nhentai\.net(?::443)?", re.ASCII | re.IGNORECASE)
 
 
 def _cdn_origin(server: str) -> str | None:
@@ -38,12 +38,16 @@ class NHentaiProvider:
     source = "nhentai"
 
     def __init__(self, timeout: int, max_pages: int, *, api_key: str = ""):
-        self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self.timeout = aiohttp.ClientTimeout(
+            total=timeout, sock_connect=min(timeout, 15), sock_read=min(timeout, 45),
+        )
         self.max_pages = max_pages
         self.api_key = api_key
 
     def _session(self) -> aiohttp.ClientSession:
-        return aiohttp.ClientSession(timeout=self.timeout, cookie_jar=aiohttp.DummyCookieJar())
+        return aiohttp.ClientSession(
+            timeout=self.timeout, cookie_jar=aiohttp.DummyCookieJar(), trust_env=True,
+        )
 
     @asynccontextmanager
     async def _get(self, session, url: str, *, api: bool):
@@ -58,8 +62,8 @@ class NHentaiProvider:
             async with session.get(url, headers=headers, allow_redirects=False) as response:
                 status = response.status
                 if status == 429:
-                    retry_after = response.headers.get("Retry-After", "")
-                    delay = int(retry_after) if re.fullmatch(r"[0-9]{1,8}", retry_after) else 0
+                    retry_after = response.headers.get("Retry-After", "").strip()
+                    delay = min(int(retry_after), 86400) if re.fullmatch(r"[0-9]{1,8}", retry_after) else 0
                     raise JobError("RATE_LIMIT", "nHentai 请求被限流，请稍后重试", True, delay)
                 if status >= 500:
                     raise JobError("SERVER_ERROR", "nHentai 服务暂时不可用", True)
@@ -145,7 +149,11 @@ class NHentaiProvider:
             if type(number) is not int or not 1 <= number <= count or number in pages:
                 raise JobError("NHENTAI_PAGES", "nHentai 图片页码无效或重复")
             path = entry.get("path")
-            if not isinstance(path, str) or not IMAGE_PATH.fullmatch(path):
+            if (
+                not isinstance(path, str)
+                or not IMAGE_PATH.fullmatch(path)
+                or any(part in {".", ".."} for part in path.split("/"))
+            ):
                 raise JobError("NHENTAI_PAGES", "nHentai 返回的图片路径无效")
             pages[number] = Page(number, f"{origin}/{path.lstrip('/')}")
         return tuple(pages[number] for number in range(1, count + 1))

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from html import escape
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
@@ -26,6 +27,23 @@ from hentai_telegram.services.tasks import TaskService
 logger = logging.getLogger(__name__)
 GALLERY_COMMANDS = {f"/{prefix.lower()}": source for source, (_, prefix) in GALLERY_SOURCES.items()}
 GALLERY_COMMANDS["/nhentai"] = "nhentai"
+
+
+def _safe_error(exc: BaseException) -> str:
+    return re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", str(exc))
+
+
+def _tail_logs_html(logs: str, max_utf16: int = 3800, max_html: int = 3900) -> str:
+    text = logs or ""
+    if len(text.encode("utf-16-le")) // 2 > max_utf16:
+        encoded = text.encode("utf-16-le")
+        text = encoded[-(max_utf16 * 2):].decode("utf-16-le", errors="ignore")
+    escaped = escape(text)
+    while len(escaped) > max_html and text:
+        cut = max(1, len(text) // 10)
+        text = text[cut:]
+        escaped = escape(text)
+    return escaped
 
 
 class AdminAuthorization(BaseMiddleware):
@@ -139,8 +157,8 @@ def create_dispatcher(
                 f"• 发布权限：已具备管理员发帖权限",
                 parse_mode="HTML",
             )
-        except Exception as exc:
-            await msg.edit_text(f"❌ <b>频道检查失败</b>\n\n原因：{escape(str(exc))}", parse_mode="HTML")
+        except Exception as exc:  # noqa: BLE001
+            await msg.edit_text(f"❌ <b>频道检查失败</b>\n\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
 
     @router.message(Command("status"))
     async def status_handler(message: Message):
@@ -150,9 +168,7 @@ def create_dispatcher(
     @router.message(Command("logs"))
     async def logs_handler(message: Message):
         logs = diagnostics.recent_logs(message.from_user.id)
-        if len(logs) > 3800:
-            logs = logs[-3800:]
-        await message.answer(f"<pre>{escape(logs)}</pre>", parse_mode="HTML")
+        await message.answer(f"<pre>{_tail_logs_html(logs)}</pre>", parse_mode="HTML")
 
     @router.message(Command("tasks"))
     async def tasks_handler(message: Message):
@@ -182,9 +198,9 @@ def create_dispatcher(
         task_id = arg.strip()
         try:
             service.cancel(task_id, message.from_user.id)
-            await message.answer(f"⏳ 已提交取消请求：<code>{task_id}</code>", parse_mode="HTML")
-        except Exception as exc:
-            await message.answer(f"❌ 取消失败: {escape(str(exc))}")
+            await message.answer(f"⏳ 已提交取消请求：<code>{escape(task_id)}</code>", parse_mode="HTML")
+        except Exception as exc:  # noqa: BLE001
+            await message.answer(f"❌ 取消失败: {escape(_safe_error(exc))}", parse_mode="HTML")
 
     @router.message(Command("retry"))
     async def retry_command_handler(message: Message):
@@ -195,9 +211,9 @@ def create_dispatcher(
         task_id = arg.strip()
         try:
             new_task = service.retry(task_id, message.from_user.id)
-            await message.answer(f"🔄 任务已重新入队：<code>{new_task['id']}</code>", parse_mode="HTML")
-        except Exception as exc:
-            await message.answer(f"❌ 重试失败: {escape(str(exc))}")
+            await message.answer(f"🔄 任务已重新入队：<code>{escape(new_task['id'])}</code>", parse_mode="HTML")
+        except Exception as exc:  # noqa: BLE001
+            await message.answer(f"❌ 重试失败: {escape(_safe_error(exc))}", parse_mode="HTML")
 
     @router.message(Command("del", "delete", "rm"))
     async def del_command_handler(message: Message):
@@ -312,8 +328,8 @@ def create_dispatcher(
         try:
             service.cancel(task_id, query.from_user.id)
             await query.answer("已请求取消任务", show_alert=True)
-        except Exception as exc:
-            await query.answer(f"取消失败: {exc}", show_alert=True)
+        except Exception as exc:  # noqa: BLE001
+            await query.answer(f"取消失败: {_safe_error(exc)}"[:200], show_alert=True)
 
     @router.callback_query(F.data.startswith("retry:"))
     async def retry_callback(query: CallbackQuery):
@@ -321,9 +337,10 @@ def create_dispatcher(
         try:
             new_task = service.retry(task_id, query.from_user.id)
             await query.answer("任务已重新入队", show_alert=True)
-            await query.message.answer(f"🔄 任务已重新入队：<code>{new_task['id']}</code>", parse_mode="HTML")
-        except Exception as exc:
-            await query.answer(f"重试失败: {exc}", show_alert=True)
+            if query.message:
+                await query.message.answer(f"🔄 任务已重新入队：<code>{escape(new_task['id'])}</code>", parse_mode="HTML")
+        except Exception as exc:  # noqa: BLE001
+            await query.answer(f"重试失败: {_safe_error(exc)}"[:200], show_alert=True)
 
     async def handle_submission(message: Message, reference: str, force: bool = False, *, gallery_source: str | None = None):
         ref_clean = reference.strip()
@@ -332,8 +349,13 @@ def create_dispatcher(
             f"⏳ 正在查询漫画 <code>{escape(ref_clean)}</code> 元数据..."
         )
         reply = await message.answer(text, parse_mode="HTML")
-        submission = dict(reference=ref_clean, user_id=message.from_user.id, chat_id=message.chat.id,
-                          message_id=reply.message_id, force=force)
+        submission = {
+            "reference": ref_clean,
+            "user_id": message.from_user.id,
+            "chat_id": message.chat.id,
+            "message_id": reply.message_id,
+            "force": force,
+        }
         try:
             if gallery_source:
                 task = await service.download_gallery(**submission, source=gallery_source)
@@ -395,12 +417,12 @@ def create_dispatcher(
             else:
                 ref_tokens.append(p)
         ref = " ".join(ref_tokens) if ref_tokens else text
-        try:
-            parse_gallery_reference(ref, "nhentai", allow_id=False)
-        except ValueError:
-            pass
-        else:
-            await handle_submission(message, ref, force=force, gallery_source="nhentai")
+        for gallery_source in GALLERY_SOURCES:
+            try:
+                parse_gallery_reference(ref, gallery_source, allow_id=False)
+            except ValueError:
+                continue
+            await handle_submission(message, ref, force=force, gallery_source=gallery_source)
             return
         lower = ref.lower()
         if ref.isdigit() or lower.startswith("jm") or "comic" in lower or "album" in lower or "photo" in lower or "http" in lower:

@@ -56,9 +56,11 @@ def backup_database(source, destination):
     destination = Path(destination)
     if destination.exists():
         raise ValueError("Backup destination must not exist")
-    with closing(sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True)) as src:
-        with closing(sqlite3.connect(destination)) as dst:
-            src.backup(dst)
+    with (
+        closing(sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True)) as src,
+        closing(sqlite3.connect(destination)) as dst,
+    ):
+        src.backup(dst)
 
 
 class JsonFormatter(logging.Formatter):

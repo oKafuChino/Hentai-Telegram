@@ -2,15 +2,45 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
 from hentai_telegram.domain.errors import JobError
+from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_telegraph_path(path_or_url: str) -> str:
+    raw = str(path_or_url or "").strip()
+    if not raw or re.search(r"[\s\x00-\x1f\x7f]", raw):
+        return ""
+    if "://" in raw:
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return ""
+        if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != "telegra.ph":
+            return ""
+        clean = parsed.path.strip("/")
+    else:
+        clean = raw.split("?", 1)[0].split("#", 1)[0].strip("/")
+    if not clean or "/" in clean or clean in {".", ".."}:
+        return ""
+    return clean
+
+
+def _flood_wait_seconds(error_msg: str, attempt: int) -> int | None:
+    if "FLOOD_WAIT" not in error_msg.upper():
+        return None
+    match = re.search(r"FLOOD_WAIT_?(\d+)?", error_msg, re.IGNORECASE)
+    raw = int(match.group(1)) if match and match.group(1) else (attempt + 1) * 2
+    return min(max(raw, 1), 120)
 
 
 class TelegraphError(JobError):
@@ -65,11 +95,25 @@ class TelegraphClient:
             "author_name": (self.author_name[:128] or "Hentai-Telegram"),
             "author_url": self.author_url[:512],
         }
-        async with session.post(f"{self.api_url}/createAccount", json=payload) as resp:
-            data = await resp.json()
-            if not data.get("ok"):
-                raise TelegraphError(f"创建 Telegraph 账号失败: {data.get('error', '未知错误')}")
-            token = data["result"]["access_token"]
+        try:
+            async with session.post(
+                f"{self.api_url}/createAccount",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as resp:
+                if isinstance(resp.status, int) and resp.status != 200:
+                    text = await resp.text()
+                    raise TelegraphError(f"创建 Telegraph 账号失败 HTTP {resp.status}: {text[:200]}")
+                try:
+                    data = await resp.json(content_type=None)
+                except (ValueError, aiohttp.ClientError) as exc:
+                    raise TelegraphError(f"创建 Telegraph 账号响应无效: {exc}") from exc
+                if not isinstance(data, dict) or not data.get("ok"):
+                    err = data.get("error", "未知错误") if isinstance(data, dict) else "响应格式无效"
+                    raise TelegraphError(f"创建 Telegraph 账号失败: {err}")
+                token = data["result"]["access_token"]
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            raise TelegraphError(f"创建 Telegraph 账号网络失败: {exc}") from exc
 
         if self.token_file:
             try:
@@ -166,8 +210,11 @@ class TelegraphClient:
                     }
                     async with session.post(endpoint, data=form, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as resp:
                         text = (await resp.text()).strip()
-                        if resp.status == 200 and text.startswith("http"):
+                        if resp.status == 200 and text.startswith(("https://", "http://")) and not any(c.isspace() for c in text):
                             return text
+                        if (resp.status == 429 or resp.status >= 500) and attempt < 2:
+                            await asyncio.sleep(1 + attempt)
+                            continue
                         raise TelegraphError(f"Catbox 上传失败 HTTP {resp.status}: {text[:200]}")
             except (TimeoutError, aiohttp.ClientError) as exc:
                 if attempt == 2:
@@ -207,16 +254,19 @@ class TelegraphClient:
                     async with session.post(url, data=form, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as resp:
                         if resp.status != 200:
                             text = await resp.text()
+                            if (resp.status == 429 or resp.status >= 500) and attempt < 2:
+                                await asyncio.sleep(1 + attempt)
+                                continue
                             raise TelegraphError(f"HTTP {resp.status}: {text[:200]}")
                         try:
                             body = await resp.json(content_type=None)
                         except Exception:  # noqa: BLE001
                             text = (await resp.text()).strip()
-                            if text.startswith("http"):
+                            if text.startswith(("https://", "http://")) and not any(c.isspace() for c in text):
                                 return text
                             raise TelegraphError(f"代理上传响应格式错误: {text[:200]}")
 
-                        if isinstance(body, list) and len(body) > 0 and "src" in body[0]:
+                        if isinstance(body, list) and len(body) > 0 and isinstance(body[0], dict) and isinstance(body[0].get("src"), str):
                             src = body[0]["src"]
                             if src.startswith(("http://", "https://")):
                                 return src
@@ -227,9 +277,9 @@ class TelegraphClient:
                                 base = f"{parts[0]}://{domain}"
                             return f"{base}{src}"
                         if isinstance(body, dict):
-                            if "url" in body:
+                            if isinstance(body.get("url"), str):
                                 return body["url"]
-                            if "src" in body:
+                            if isinstance(body.get("src"), str):
                                 return body["src"]
                             if "error" in body:
                                 raise TelegraphError(f"代理上传响应错误: {body['error']}")
@@ -268,10 +318,22 @@ class TelegraphClient:
                 ) as resp:
                     if resp.status != 200:
                         text = await resp.text()
+                        if (resp.status == 429 or resp.status >= 500) and attempt < 2:
+                            await asyncio.sleep(1 + attempt)
+                            continue
                         raise TelegraphError(f"HTTP {resp.status}: {text[:200]}")
-                    data = await resp.json()
-                    if not data.get("ok"):
-                        raise TelegraphError(f"发布页面失败: {data.get('error', '未知错误')}")
+                    try:
+                        data = await resp.json(content_type=None)
+                    except (ValueError, aiohttp.ClientError) as exc:
+                        raise TelegraphError(f"发布页面响应无效: {exc}") from exc
+                    if not isinstance(data, dict) or not data.get("ok"):
+                        error_msg = str(data.get("error", "未知错误")) if isinstance(data, dict) else "响应格式无效"
+                        wait_sec = _flood_wait_seconds(error_msg, attempt)
+                        if wait_sec is not None and attempt < 2:
+                            logger.info("telegraph_create_flood_wait wait=%s", wait_sec)
+                            await asyncio.sleep(wait_sec)
+                            continue
+                        raise TelegraphError(f"发布页面失败: {error_msg}", retryable="FLOOD_WAIT" in error_msg.upper())
                     return data["result"]["url"]
             except (TimeoutError, aiohttp.ClientError) as exc:
                 if attempt == 2:
@@ -290,11 +352,10 @@ class TelegraphClient:
         author_url: str | None = None,
     ) -> bool:
         """Edit an existing Telegraph page."""
+        clean_path = _extract_telegraph_path(path)
+        if not clean_path:
+            return False
         token = await self.ensure_token(session)
-        clean_path = path.strip()
-        if "telegra.ph/" in clean_path:
-            clean_path = clean_path.split("telegra.ph/", 1)[1]
-        clean_path = clean_path.split("?")[0].split("#")[0].strip("/")
 
         eff_author = self.author_name if author_name is None else author_name
         eff_author_url = self.author_url if author_url is None else author_url
@@ -318,18 +379,21 @@ class TelegraphClient:
                 ) as resp:
                     if resp.status != 200:
                         text = await resp.text()
+                        if (resp.status == 429 or resp.status >= 500) and attempt < 2:
+                            await asyncio.sleep(1 + attempt)
+                            continue
                         raise TelegraphError(f"HTTP {resp.status}: {text[:200]}")
-                    data = await resp.json()
-                    if not data.get("ok"):
-                        error_msg = str(data.get("error", "未知错误"))
+                    try:
+                        data = await resp.json(content_type=None)
+                    except (ValueError, aiohttp.ClientError) as exc:
+                        raise TelegraphError(f"编辑页面响应无效: {exc}") from exc
+                    if not isinstance(data, dict) or not data.get("ok"):
+                        error_msg = str(data.get("error", "未知错误")) if isinstance(data, dict) else "响应格式无效"
                         if any(err in error_msg for err in ("PAGE_NOT_FOUND", "ACCESS_DENIED", "PAGE_SAVE_FAILED")):
                             logger.warning("edit_telegraph_page_skipped path=%s error=%s", clean_path, error_msg)
                             return False
-                        if "FLOOD_WAIT" in error_msg.upper():
-                            import re
-
-                            match = re.search(r"FLOOD_WAIT_?(\d+)?", error_msg, re.IGNORECASE)
-                            wait_sec = int(match.group(1)) if match and match.group(1) else (attempt + 1) * 2
+                        wait_sec = _flood_wait_seconds(error_msg, attempt)
+                        if wait_sec is not None and attempt < 2:
                             logger.info("telegraph_flood_wait path=%s wait=%s", clean_path, wait_sec)
                             await asyncio.sleep(wait_sec)
                             continue
@@ -348,10 +412,7 @@ class TelegraphClient:
         session: aiohttp.ClientSession | None = None,
     ) -> bool:
         """Overwrite a Telegraph page to clear all comic images and mark as deleted."""
-        clean_path = str(path_or_url).strip()
-        if "telegra.ph/" in clean_path:
-            clean_path = clean_path.split("telegra.ph/", 1)[1]
-        clean_path = clean_path.split("?")[0].split("#")[0].strip("/")
+        clean_path = _extract_telegraph_path(path_or_url)
         if not clean_path:
             return False
 
@@ -369,7 +430,7 @@ class TelegraphClient:
                 author_url="",
             )
 
-        async with aiohttp.ClientSession() as new_session:
+        async with aiohttp.ClientSession(trust_env=True) as new_session:
             return await self.edit_page(
                 session=new_session,
                 path=clean_path,
@@ -397,7 +458,7 @@ class TelegraphClient:
                     logger.warning("delete_telegraph_page_failed item=%s error=%s", item, exc)
             return deleted_count
 
-        async with aiohttp.ClientSession() as new_session:
+        async with aiohttp.ClientSession(trust_env=True) as new_session:
             for item in urls_or_paths:
                 try:
                     if await self.delete_page(item, session=new_session):
@@ -435,17 +496,20 @@ class TelegraphClient:
         source_id: str,
         chapters: list[dict[str, Any]],
         channel_url: str = "",
+        source: str = "jmcomic",
     ) -> str:
         """Create a table of contents / index page for multi-chapter manga."""
         page_title = f"{manga_title} - 目录".strip()
         raw_sid = str(source_id).strip()
-        clean_sid = raw_sid[2:] if raw_sid.upper().startswith("JM") else raw_sid
+        display_id = manga_display_id(source, raw_sid)
+        source_lower = (source or "jmcomic").lower()
+        source_label = GALLERY_SOURCES[source_lower][0] if source_lower in GALLERY_SOURCES else "JMComic"
         nodes: list[dict[str, Any]] = [
             {"tag": "h3", "children": [manga_title]},
             {"tag": "p", "children": [f"📝 作者: {', '.join(authors) if authors else '未知'}"]},
             {"tag": "p", "children": [f"🏷 标签: {', '.join(tags) if tags else '无'}"]},
-            {"tag": "p", "children": [f"🆔 漫画ID: JM{clean_sid}"]},
-            {"tag": "p", "children": ["📖 来源: JMComic"]},
+            {"tag": "p", "children": [f"🆔 漫画ID: {display_id}"]},
+            {"tag": "p", "children": [f"📖 来源: {source_label}"]},
         ]
         nodes.append({"tag": "hr"})
         nodes.append({"tag": "h4", "children": ["📖 章节列表"]})

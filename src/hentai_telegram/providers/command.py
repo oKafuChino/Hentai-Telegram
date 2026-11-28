@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -18,6 +19,7 @@ class CommandProvider:
         private_prefixes = (
             "TELEGRAM_", "TG_", "TELEGRAPH_", "CATBOX_", "S3_", "R2_", "B2_", "AWS_",
             "KOMGA_", "AGENT_", "DOWNLOAD_AGENT_", "DISTRIBUTED_", "EXHENTAI_",
+            "NHENTAI_", "DATABASE_",
         )
         return {key: value for key, value in os.environ.items()
                 if not key.upper().startswith(private_prefixes)}
@@ -55,9 +57,12 @@ class CommandProvider:
         )
         try:
             async with asyncio.timeout(self.timeout if timeout is None else timeout):
-                process.stdin.write(json.dumps(request).encode() + b"\n")
-                await process.stdin.drain()
-                process.stdin.close()
+                try:
+                    process.stdin.write(json.dumps(request).encode() + b"\n")
+                    await process.stdin.drain()
+                    process.stdin.close()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 chunks, total = [], 0
                 while data := await process.stdout.read(65536):
                     total += len(data)
@@ -72,11 +77,11 @@ class CommandProvider:
                 raise JobError("PROVIDER_FAILED", "数据源进程执行失败", True)
             result = json.loads(b"".join(chunks))
             if not isinstance(result, dict):
-                raise ValueError("object expected")
+                raise TypeError("object expected")
             if "error" in result:
                 error = result["error"]
                 if not isinstance(error, dict):
-                    raise ValueError("error must be an object")
+                    raise TypeError("error must be an object")
                 code = error.get("code", "PROVIDER_FAILED")
                 if not isinstance(code, str) or not re.fullmatch(r"[A-Z_]{1,64}", code):
                     code = "PROVIDER_FAILED"
@@ -90,8 +95,9 @@ class CommandProvider:
                                      if v is not None and re.fullmatch(r"[\w.:-]{1,120}", str(v))]
                 logging.getLogger(__name__).warning("provider_error code=%s diagnostic=%s", code, json.dumps(safe))
                 retryable = code in {"TIMEOUT", "RATE_LIMIT", "NETWORK", "SERVER_ERROR", "JM_RESPONSE_UNEXPECTED"}
-                raise JobError(code, f"[{code}] {self.error_message(code)}", retryable,
-                               min(max(float(error.get("retry_after", 0)), 0), 86400))
+                raw_delay = float(error.get("retry_after", 0))
+                delay = min(max(raw_delay, 0.0), 86400.0) if math.isfinite(raw_delay) else 0.0
+                raise JobError(code, f"[{code}] {self.error_message(code)}", retryable, delay)
             return result
         except TimeoutError as exc:
             raise JobError("TIMEOUT", "数据源请求超时", True) from exc
@@ -102,10 +108,16 @@ class CommandProvider:
                 if os.name != "nt":
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                else:
+                    try:
+                        process.kill()
                     except ProcessLookupError:
                         pass
-                else:
-                    process.kill()
                 await process.wait()
 
     async def get_manga(self, source_id: str) -> Manga:

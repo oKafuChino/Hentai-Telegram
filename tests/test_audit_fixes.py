@@ -1,0 +1,495 @@
+import io
+import json
+import logging
+import os
+import sys
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from html import unescape
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.methods import SendMessage
+from aiogram.types import Chat, Message, Update, User
+from PIL import Image
+
+from hentai_telegram.bot.app import create_dispatcher
+from hentai_telegram.bot.completion import cover_bytes
+from hentai_telegram.bot.presentation import describe_manga, describe_task
+from hentai_telegram.config import Settings
+from hentai_telegram.db.store import Store
+from hentai_telegram.domain.errors import JobError
+from hentai_telegram.domain.models import Chapter, Manga, Page
+from hentai_telegram.integrations.telegraph import TelegraphClient
+from hentai_telegram.providers.command import CommandProvider
+from hentai_telegram.providers.exhentai import ExHentaiProvider
+from hentai_telegram.providers.image_decoder import decode as decode_jm_page
+from hentai_telegram.providers.jm_adapter import handle as jm_handle
+from hentai_telegram.providers.nhentai import NHentaiProvider
+from hentai_telegram.providers.reference import parse_reference
+from hentai_telegram.services.channel_push import ChannelPublisher, channel_post_link
+from hentai_telegram.services.diagnostics import RecentLogs
+from hentai_telegram.services.tasks import TaskService
+from hentai_telegram.storage.cbz import validate_image
+from hentai_telegram.storage.s3 import S3StorageClient
+from hentai_telegram.workers.queue import Worker
+
+
+class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.store = Store(self.root / "test.db")
+        self.provider = MagicMock(source="jmcomic")
+        self.provider.get_manga = AsyncMock(
+            return_value=Manga(
+                source="jmcomic",
+                source_id="12345",
+                title="测试漫画",
+                authors=("作者A",),
+                chapters=(Chapter("c1", 1, "第一话"),),
+            )
+        )
+        self.service = TaskService(
+            self.store,
+            self.provider,
+            allowed_user_ids=frozenset({1001}),
+        )
+
+    async def asyncTearDown(self):
+        self.store.close()
+        self.temp_dir.cleanup()
+
+    def test_store_rejects_invalid_update_columns(self):
+        task = self.store.submit(
+            Manga("jmcomic", "12345", "测试", chapters=(Chapter("c1", 1, "一"),)),
+            1001,
+            1001,
+        )
+        with self.assertRaises(ValueError):
+            self.store.update(task["id"], snapshot="evil")
+        with self.assertRaises(ValueError):
+            self.store.update_chapter(1, manga_id=999)
+        with self.assertRaises(ValueError):
+            self.store.update_manga(task["manga_id"], source="evil")
+
+    def test_store_prefix_resolution_and_paused_disk_cancel_recover(self):
+        m1 = Manga("jmcomic", "1001", "漫画1", chapters=(Chapter("c1", 1, "一"),))
+        t1 = self.store.submit(m1, 1001, 1001)
+        prefix = t1["id"][:8]
+        self.assertEqual(self.store.resolve_task(prefix)["id"], t1["id"])
+
+        # Simulate PAUSED_DISK -> cancel should immediately mark CANCELLED
+        self.store.update(t1["id"], status="PAUSED_DISK", error_code="DISK_LOW", error="low")
+        self.store.request_cancel(prefix, 1001)
+        self.assertEqual(self.store.get(t1["id"])["status"], "CANCELLED")
+
+        # Simulate CANCEL_REQUESTED across restart -> recover finalizes as CANCELLED
+        m2 = Manga("jmcomic", "1002", "漫画2", chapters=(Chapter("c2", 1, "一"),))
+        t2 = self.store.submit(m2, 1001, 1001)
+        self.store.update(t2["id"], status="DOWNLOADING")
+        self.store.request_cancel(t2["id"], 1001)
+        self.assertEqual(self.store.get(t2["id"])["status"], "CANCEL_REQUESTED")
+        self.store.recover()
+        self.assertEqual(self.store.get(t2["id"])["status"], "CANCELLED")
+
+        # Simulate PAUSED_DISK recovery when space frees up
+        m3 = Manga("jmcomic", "1003", "漫画3", chapters=(Chapter("c3", 1, "一"),))
+        t3 = self.store.submit(m3, 1001, 1001)
+        self.store.update(t3["id"], status="PAUSED_DISK", error_code="DISK_LOW", error="low")
+        resumed = self.store.resume_paused_disk()
+        self.assertEqual(resumed, 1)
+        self.assertEqual(self.store.get(t3["id"])["status"], "QUEUED")
+
+    def test_store_force_resubmit_clears_index_pages_and_obsolete_chapters(self):
+        m_old = Manga(
+            "jmcomic",
+            "500",
+            "旧标题",
+            chapters=(Chapter("c1", 1, "一"), Chapter("c2", 2, "二")),
+        )
+        t1 = self.store.submit(m_old, 1001, 1001)
+        manga_id = t1["manga_id"]
+        self.store.update_manga(manga_id, index_url="https://telegra.ph/old-index")
+        for ch in self.store.chapters(manga_id):
+            self.store.update_chapter(
+                ch["id"],
+                telegraph_url=f"https://telegra.ph/{ch['source_id']}",
+                pages=json.dumps([{"number": 1, "url": "jm:1:0"}]),
+                status="COMPLETED",
+            )
+        self.store.finish(t1["id"], "COMPLETED")
+
+        # Resubmit with force=True and a different chapter list
+        m_new = Manga("jmcomic", "500", "新标题", chapters=(Chapter("c3", 1, "新章"),))
+        self.store.submit(m_new, 1001, 1001, force=True)
+        manga_row = self.store.get_manga("jmcomic", "500")
+        self.assertIsNone(manga_row["index_url"])
+        chapters = self.store.chapters(manga_id)
+        self.assertEqual([c["source_id"] for c in chapters], ["c3"])
+        self.assertIsNone(chapters[0]["telegraph_url"])
+        self.assertIsNone(chapters[0]["pages"])
+
+    async def test_retry_respects_active_and_completed_tasks(self):
+        t_failed = self.store.submit(
+            Manga("jmcomic", "12345", "漫画", chapters=(Chapter("c1", 1, "一"),)),
+            1001,
+            1001,
+        )
+        self.store.finish(t_failed["id"], "FAILED", "NETWORK", "timeout")
+
+        # Resubmitting creates an active task; retrying old failed task must raise ValueError, not IntegrityError
+        t_active = await self.service.download("12345", 1001, 1001)
+        with self.assertRaisesRegex(ValueError, "正在处理"):
+            self.service.retry(t_failed["id"], 1001)
+
+        # Completing active task also prevents unforced retry of old failed task
+        self.store.finish(t_active["id"], "COMPLETED")
+        with self.assertRaisesRegex(ValueError, "已完成并发布"):
+            self.service.retry(t_failed["id"], 1001)
+
+    async def test_check_and_delete_gallery_references_and_presentation(self):
+        nh = MagicMock(
+            source="nhentai",
+            get_manga=AsyncMock(
+                return_value=Manga("nhentai", "42", "NH Title", chapters=(Chapter("https://nhentai.net/g/42/", 1, "全本"),))
+            ),
+        )
+        eh = MagicMock(
+            source="ehentai",
+            get_manga=AsyncMock(
+                return_value=Manga("ehentai", "77", "EH Title", chapters=(Chapter("https://e-hentai.org/g/77/0123456789/", 1, "全本"),))
+            ),
+        )
+        svc = TaskService(
+            self.store,
+            self.provider,
+            allowed_user_ids=frozenset({1001}),
+            nhentai_provider=nh,
+            ehentai_provider=eh,
+        )
+
+        nh_manga = await svc.check("https://nhentai.net/g/42/", 1001)
+        self.assertIn("<code>NH42</code>", describe_manga(nh_manga))
+        eh_manga = await svc.check("https://e-hentai.org/g/77/0123456789/", 1001)
+        self.assertIn("<code>EH77</code>", describe_manga(eh_manga))
+
+        t_nh = self.store.submit(nh_manga, 1001, 1001)
+        self.store.finish(t_nh["id"], "COMPLETED")
+        res = await svc.delete("NH42", 1001)
+        self.assertTrue(res["found_in_db"])
+        self.assertIsNone(self.store.get_manga("nhentai", "42"))
+
+    async def test_bot_cancel_retry_prefix_logs_escaping_and_eh_autodetect(self):
+        eh = MagicMock(
+            source="ehentai",
+            get_manga=AsyncMock(
+                return_value=Manga("ehentai", "88", "EH <Title>", chapters=(Chapter("https://e-hentai.org/g/88/0123456789/", 1, "全本"),))
+            ),
+        )
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}), ehentai_provider=eh)
+        logs = RecentLogs()
+        with patch.dict(
+            os.environ,
+            {
+                "B2_APPLICATION_KEY": "secret-b2-key-123",
+                "CATBOX_USERHASH": "secret-catbox-456",
+                "NHENTAI_API_KEY": "secret-nh-key-789",
+            },
+        ):
+            logs = RecentLogs()
+            record = logging.LogRecord(
+                "test",
+                logging.INFO,
+                __file__,
+                1,
+                "Authorization: Key secret-nh-key-789 b2=secret-b2-key-123 hash=secret-catbox-456 <tag>",
+                (),
+                None,
+            )
+            logs.emit(record)
+        snap = logs.snapshot()
+        self.assertNotIn("secret-b2-key-123", snap)
+        self.assertNotIn("secret-catbox-456", snap)
+        self.assertNotIn("secret-nh-key-789", snap)
+
+        diag = MagicMock()
+        diag.recent_logs.return_value = "<script>&" * 800
+        bot = Bot("123456:TEST_TOKEN")
+        self.addAsyncCleanup(bot.session.close)
+        dispatcher = create_dispatcher(svc, diag, MagicMock(), frozenset({1001}))
+        reply = SimpleNamespace(message_id=10, edit_text=AsyncMock())
+
+        async def send(text):
+            reply.edit_text.reset_mock()
+            msg = Message(
+                message_id=1,
+                date=datetime.now(UTC),
+                chat=Chat(id=1001, type="private"),
+                from_user=User(id=1001, is_bot=False, first_name="Admin"),
+                text=text,
+            )
+            with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply) as ans:
+                await dispatcher.feed_update(bot, Update(update_id=1, message=msg))
+            return ans, reply
+
+        # Pasting E-Hentai link directly in private chat uses E-Hentai provider
+        await send("https://e-hentai.org/g/88/0123456789/")
+        eh.get_manga.assert_awaited_once()
+        task, = self.store.tasks()
+        self.assertEqual(task["source"], "ehentai")
+
+        # /cancel with 8-char prefix succeeds
+        ans, _ = await send(f"/cancel {task['id'][:8]}")
+        self.assertIn("已提交取消请求", ans.call_args.args[0])
+        self.assertEqual(self.store.get(task["id"])["status"], "CANCELLED")
+
+        # /cancel with HTML characters in error uses parse_mode="HTML" and escapes tags
+        with patch.object(svc, "cancel", side_effect=ValueError("bad <task>")):
+            ans, _ = await send("/cancel <bad>")
+        self.assertEqual(ans.call_args.kwargs.get("parse_mode"), "HTML")
+        self.assertIn("&lt;task&gt;", ans.call_args.args[0])
+
+        # /logs bounds length safely even with many escaped characters
+        ans, _ = await send("/logs")
+        logs_text = ans.call_args.args[0]
+        self.assertEqual(ans.call_args.kwargs.get("parse_mode"), "HTML")
+        self.assertLessEqual(len(logs_text), 4000)
+        self.assertLessEqual(len(unescape(logs_text).encode("utf-16-le")) // 2, 4096)
+
+    async def test_channel_publisher_long_metadata_and_flood_wait(self):
+        bot = AsyncMock()
+        mock_msg = MagicMock(message_id=42)
+        bot.send_message.side_effect = [
+            TelegramRetryAfter(method=SendMessage(chat_id=1, text="x"), message="flood", retry_after=1),
+            mock_msg,
+        ]
+        pub = ChannelPublisher(bot, "-1001234567890")
+        manga = Manga("jmcomic", "12345", "&" * 300, authors=("作者<&" * 50,), tags=("&" * 200,))
+        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+            msg_id = await pub.publish(manga, [])
+        self.assertEqual(msg_id, 42)
+        sleep_mock.assert_awaited_once()
+        caption = bot.send_message.call_args.kwargs["text"]
+        self.assertIn("🆔 漫画 ID：<code>JM12345</code>", caption)
+        self.assertIn("📖 来源:", caption)
+        self.assertNotIn("更多章节请在线阅读", caption)
+        self.assertEqual(channel_post_link(-1001234567890, 42), "https://t.me/c/1234567890/42")
+        self.assertIn("https://t.me/c/1234567890/42", describe_task(
+            {"id": "1234", "snapshot": json.dumps({"title": "t", "source_id": "1"}), "status": "COMPLETED", "channel_message_id": 42},
+            channel_id=-1001234567890,
+        ))
+
+    async def test_telegraph_create_page_flood_wait_and_sync_fast_fail(self):
+        client = TelegraphClient(access_token="tok")
+        session = MagicMock()
+        flood_resp = AsyncMock(status=200)
+        flood_resp.json.return_value = {"ok": False, "error": "FLOOD_WAIT_1"}
+        ok_resp = AsyncMock(status=200)
+        ok_resp.json.return_value = {"ok": True, "result": {"url": "https://telegra.ph/ok"}}
+        session.post.return_value.__aenter__.side_effect = [flood_resp, ok_resp]
+        with patch("hentai_telegram.integrations.telegraph.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+            url = await client.create_page(session, "Title", [{"tag": "p", "children": ["hi"]}])
+        self.assertEqual(url, "https://telegra.ph/ok")
+        sleep_mock.assert_awaited_once_with(1)
+        self.assertFalse(await client.delete_page("https://evil.com/telegra.ph/victim", session=session))
+
+        from src.config import Settings as LegacySettings
+        from src.telegraph_pub import TelegraphPublisher
+
+        pub = TelegraphPublisher(LegacySettings(telegraph_access_token="tok"))
+        mock_http_resp = MagicMock()
+        mock_http_resp.json.return_value = {"ok": False, "error": "ACCESS_TOKEN_INVALID"}
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value.post.return_value = mock_http_resp
+        with (
+            patch("src.telegraph_pub.httpx.Client", return_value=mock_client),
+            patch("src.telegraph_pub.time.sleep") as sync_sleep,
+            self.assertRaisesRegex(RuntimeError, "ACCESS_TOKEN_INVALID"),
+        ):
+            pub._call_api_sync("createPage", {"title": "x"})
+        sync_sleep.assert_not_called()
+
+    async def test_command_provider_isolation_broken_pipe_and_nan_retry(self):
+        cp = CommandProvider(json.dumps([sys.executable, "-c", "import sys; sys.exit(1)"]))
+        with patch.dict(os.environ, {"NHENTAI_API_KEY": "secret", "JM_API_DOMAINS": "jm.test"}, clear=True):
+            self.assertEqual(cp.child_environment(), {"JM_API_DOMAINS": "jm.test"})
+
+        with self.assertRaises(JobError) as ctx:
+            await cp.request({"operation": "metadata", "id": "1"})
+        self.assertEqual(ctx.exception.code, "PROVIDER_FAILED")
+
+        nan_cp = CommandProvider(json.dumps([
+            sys.executable, "-c",
+            "import json; print(json.dumps({'error': {'code': 'RATE_LIMIT', 'retry_after': float('nan')}}))",
+        ]))
+        with self.assertRaises(JobError) as nan_ctx:
+            await nan_cp.request({"operation": "metadata", "id": "1"})
+        self.assertEqual(nan_ctx.exception.delay, 0.0)
+
+    def test_image_decoder_rgba_and_validate_image_limit_and_compressor(self):
+        rgba_png = self.root / "rgba.png"
+        Image.new("RGBA", (20, 20), (10, 20, 30, 0)).save(rgba_png, "PNG")
+        out_jpg = self.root / "out.jpg"
+        decode_jm_page({
+            "source": str(rgba_png),
+            "destination": str(out_jpg),
+            "max_bytes": 100000,
+            "max_pixels": 100000,
+            "budget": 100000,
+            "segments": 0,
+        })
+        self.assertTrue(out_jpg.is_file())
+        with Image.open(out_jpg) as img:
+            self.assertEqual(img.format, "JPEG")
+
+        with self.assertRaises(JobError) as limit_err:
+            validate_image(rgba_png, max_bytes=100000, max_pixels=100)
+        self.assertEqual(limit_err.exception.code, "IMAGE_LIMIT")
+        self.assertFalse(limit_err.exception.retryable)
+
+        from src.compressor import compress_single_image
+        from src.config import CompressConfig
+
+        cfg = CompressConfig(max_width_bw=0, max_width_color=0, max_slice_height=0, image_format="JPEG")
+        slices = compress_single_image((1, str(rgba_png), cfg))
+        self.assertEqual(len(slices), 1)
+        self.assertEqual(slices[0][0], "001.jpg")
+
+    def test_exhentai_cookie_parsing_reference_s3_and_configure(self):
+        ex = ExHentaiProvider(
+            "ipb_member_id=123; ipb_pass_hash=abc; igneous=xyz; path=/; bad:key=1; extra=ok",
+            timeout=5,
+            max_pages=10,
+        )
+        self.assertTrue(ex.configured)
+        self.assertEqual(ex.cookie_header, "ipb_member_id=123; ipb_pass_hash=abc; igneous=xyz")
+
+        for bad_ref in ("https://example.test:99999/album/1", "https://[::1/album/1", "https://example.test/al\nbum/1"):
+            with self.subTest(bad_ref=bad_ref), self.assertRaises(ValueError):
+                parse_reference(bad_ref, ("example.test",))
+
+        s3 = S3StorageClient("https://r2.example.com", "b", "k", "s")
+        with self.assertRaises(ValueError):
+            s3.build_key("../evil", 1, 1, ".jpg")
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from configure import encode, parse
+
+        parsed = parse(
+            "TELEGRAPH_ACCESS_TOKEN=       # 留空则首次运行自动生成\n"
+            'EXHENTAI_COOKIE="ipb_member_id=1; igneous=2"\n'
+            f"QUOTED={encode('a\\b\'c')}\n"
+        )
+        self.assertEqual(parsed["TELEGRAPH_ACCESS_TOKEN"], "")
+        self.assertEqual(parsed["EXHENTAI_COOKIE"], "ipb_member_id=1; igneous=2")
+        self.assertEqual(parsed["QUOTED"], "a\\b'c")
+
+    async def test_worker_retry_preserves_staging_and_resumes_paused_disk(self):
+        task = self.store.submit(
+            Manga("jmcomic", "900", "测试", chapters=(Chapter("c1", 1, "一"),)),
+            1001,
+            1001,
+        )
+        png = io.BytesIO()
+        Image.new("RGB", (8, 8), "white").save(png, "PNG")
+        png_bytes = png.getvalue()
+        calls = 0
+
+        async def flaky_download(page, dest, max_bytes):
+            nonlocal calls
+            calls += 1
+            if page.number == 2 and calls == 2:
+                raise JobError("NETWORK", "transient", retryable=True)
+            dest.write_bytes(png_bytes)
+
+        provider = SimpleNamespace(
+            source="jmcomic",
+            get_pages=AsyncMock(return_value=(Page(1, "jm:c1:1"), Page(2, "jm:c1:2"))),
+            download=flaky_download,
+        )
+        telegraph = MagicMock(
+            upload_image=AsyncMock(return_value="https://telegra.ph/file/1.webp"),
+            create_chapter_page=AsyncMock(return_value="https://telegra.ph/ch1"),
+        )
+        publisher = MagicMock(publish=AsyncMock(return_value=11))
+        settings = Settings(
+            "tok",
+            frozenset({1001}),
+            "@ch",
+            storage_root=str(self.root / "storage"),
+            disk_space_check_enabled=True,
+            min_free_space_gb=1,
+            resume_free_space_gb=2,
+        )
+        worker = Worker(self.store, provider, telegraph, publisher, settings)
+
+        # First attempt fails on page 2 -> RETRY_WAIT and preserves page 1 in staging
+        with patch("hentai_telegram.workers.queue.shutil.disk_usage", return_value=SimpleNamespace(free=10 * 1024**3)):
+            await worker.run_once()
+        st = self.store.get(task["id"])
+        self.assertEqual(st["status"], "RETRY_WAIT")
+        ch_id = self.store.chapters(task["manga_id"])[0]["id"]
+        self.assertTrue((worker.staging / task["id"] / str(ch_id) / "000001.png").is_file())
+
+        # Force next_at ready -> simulate disk low -> PAUSED_DISK -> then recover space -> COMPLETED
+        self.store.update(task["id"], next_at=0)
+        with patch("hentai_telegram.workers.queue.shutil.disk_usage", return_value=SimpleNamespace(free=100)):
+            await worker.run_once()
+        self.assertEqual(self.store.get(task["id"])["status"], "PAUSED_DISK")
+
+        with patch("hentai_telegram.workers.queue.shutil.disk_usage", return_value=SimpleNamespace(free=10 * 1024**3)):
+            await worker.run_once()
+        self.assertEqual(self.store.get(task["id"])["status"], "COMPLETED")
+        self.assertEqual(calls, 4)
+
+    def test_completion_cover_bytes_uses_manga_id_safely(self):
+        task = self.store.submit(
+            Manga("jmcomic", "901", "封面", chapters=(Chapter("c1", 1, "一"),)),
+            1001,
+            1001,
+        )
+        self.assertIsNone(cover_bytes(self.store, task, self.root))
+
+    def test_jm_adapter_download_batch_cleans_part_on_error(self):
+        client = MagicMock()
+        client.get_photo_detail.return_value = ["img0"]
+        client.download_by_image_detail.side_effect = lambda img, path: Path(path).write_bytes(b"not-an-image")
+        with tempfile.TemporaryDirectory() as d:
+            req = {
+                "operation": "download_batch",
+                "pages": [{"url": "jm:1:0", "number": 1}],
+                "directory": d,
+                "max_bytes": 10000,
+                "max_pixels": 10000,
+                "budget": 10000,
+            }
+            with self.assertRaises(JobError):
+                jm_handle(req, client)
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    async def test_nhentai_caps_retry_after(self):
+        from contextlib import asynccontextmanager
+
+        nh = NHentaiProvider(timeout=2, max_pages=10)
+        self.assertEqual(nh.timeout.sock_connect, 2)
+
+        @asynccontextmanager
+        async def fake_session():
+            @asynccontextmanager
+            async def fake_get(url, *, headers, allow_redirects):
+                yield SimpleNamespace(status=429, headers={"Retry-After": "99999999"})
+
+            yield SimpleNamespace(get=fake_get)
+
+        with patch.object(nh, "_session", fake_session), self.assertRaises(JobError) as err:
+            await nh.get_manga("12345")
+        self.assertEqual(err.exception.delay, 86400)
+
+
+if __name__ == "__main__":
+    unittest.main()

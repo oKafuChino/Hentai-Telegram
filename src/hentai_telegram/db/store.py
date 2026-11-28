@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -9,6 +10,12 @@ from pathlib import Path
 from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page, normalize_tags
 
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
+_TASK_COLUMNS = frozenset({
+    "status", "phase", "attempts", "next_at", "cancel_requested",
+    "error_code", "error", "progress", "channel_message_id", "message_id", "updated_at",
+})
+_CHAPTER_COLUMNS = frozenset({"ordinal", "title", "pages", "telegraph_url", "status"})
+_MANGA_COLUMNS = frozenset({"title", "authors", "tags", "cover_url", "index_url"})
 
 
 def decode_manga(raw) -> Manga:
@@ -160,6 +167,25 @@ class Store:
         row = self.connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return dict(row) if row else None
 
+    def resolve_task(self, task_id: str) -> dict | None:
+        clean = str(task_id or "").strip()
+        if not clean:
+            return None
+        exact = self.get(clean)
+        if exact is not None:
+            return exact
+        if re.fullmatch(r"[0-9a-f]{6,31}", clean.lower()):
+            prefix = clean.lower()
+            rows = self.connection.execute(
+                "SELECT * FROM tasks WHERE id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 2",
+                (prefix + "%",),
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError("任务 ID 前缀匹配多个任务，请输入更完整的任务 ID")
+            if len(rows) == 1:
+                return dict(rows[0])
+        return None
+
     def check_submission(self, source: str, source_id: str, user_id: int, force: bool = False):
         row = self.connection.execute(
             """SELECT t.id, t.status, t.user_id FROM tasks t
@@ -198,20 +224,35 @@ class Store:
             ).fetchone()
             if manga_row:
                 manga_id = manga_row["id"]
-                db.execute(
-                    "UPDATE manga SET title=?, authors=?, tags=?, cover_url=? WHERE id=?",
-                    (
-                        manga.title,
-                        json.dumps(list(manga.authors), ensure_ascii=False),
-                        json.dumps(list(manga.tags), ensure_ascii=False),
-                        manga.cover_url,
-                        manga_id,
-                    ),
-                )
+                active = db.execute(
+                    "SELECT status FROM tasks WHERE manga_id=? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') LIMIT 1",
+                    (manga_id,),
+                ).fetchone()
+                if active:
+                    raise ValueError(f"该漫画已有正在处理的任务 (状态: {active['status']})")
                 if force:
-                    db.execute("UPDATE chapters SET telegraph_url=NULL, status='PENDING' WHERE manga_id=?", (manga_id,))
-                    if manga.source in GALLERY_SOURCES:
-                        db.execute("UPDATE chapters SET pages=NULL WHERE manga_id=?", (manga_id,))
+                    db.execute(
+                        "UPDATE manga SET title=?, authors=?, tags=?, cover_url=?, index_url=NULL WHERE id=?",
+                        (
+                            manga.title,
+                            json.dumps(list(manga.authors), ensure_ascii=False),
+                            json.dumps(list(manga.tags), ensure_ascii=False),
+                            manga.cover_url,
+                            manga_id,
+                        ),
+                    )
+                    db.execute("UPDATE chapters SET telegraph_url=NULL, pages=NULL, status='PENDING' WHERE manga_id=?", (manga_id,))
+                else:
+                    db.execute(
+                        "UPDATE manga SET title=?, authors=?, tags=?, cover_url=? WHERE id=?",
+                        (
+                            manga.title,
+                            json.dumps(list(manga.authors), ensure_ascii=False),
+                            json.dumps(list(manga.tags), ensure_ascii=False),
+                            manga.cover_url,
+                            manga_id,
+                        ),
+                    )
             else:
                 cursor = db.execute(
                     "INSERT INTO manga(source, source_id, title, authors, tags, cover_url, created_at) "
@@ -228,6 +269,13 @@ class Store:
                 )
                 manga_id = cursor.lastrowid
 
+            if manga.chapters:
+                chapter_ids = [ch.source_id for ch in manga.chapters]
+                placeholders = ",".join("?" for _ in chapter_ids)
+                db.execute(
+                    f"DELETE FROM chapters WHERE manga_id=? AND source_id NOT IN ({placeholders})",
+                    [manga_id, *chapter_ids],
+                )
             for ch in manga.chapters:
                 db.execute(
                     "INSERT INTO chapters(manga_id, source_id, ordinal, title) VALUES (?, ?, ?, ?) "
@@ -243,10 +291,17 @@ class Store:
             )
             return dict(db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
 
+    @staticmethod
+    def _validate_columns(kwargs: dict, allowed: frozenset[str]):
+        invalid = set(kwargs) - allowed
+        if invalid:
+            raise ValueError(f"Unsupported columns: {sorted(invalid)}")
+
     def update(self, task_id: str, **kwargs):
         if not kwargs:
             return
         kwargs["updated_at"] = time.time()
+        self._validate_columns(kwargs, _TASK_COLUMNS)
         clause = ", ".join(f"{k}=?" for k in kwargs)
         values = list(kwargs.values()) + [task_id]
         with self.transaction() as db:
@@ -256,15 +311,15 @@ class Store:
         self.update(task_id, status=status, error_code=error_code, error=error)
 
     def request_cancel(self, task_id: str, user_id: int):
-        task = self.get(task_id)
+        task = self.resolve_task(task_id)
         if not task:
             raise ValueError("任务不存在")
         if task["status"] in TERMINAL:
             raise ValueError("任务已经结束，无法取消")
-        if task["status"] in ("QUEUED", "RETRY_WAIT"):
-            self.update(task_id, cancel_requested=1, status="CANCELLED", error_code="CANCELLED", error="任务已取消")
+        if task["status"] in ("QUEUED", "RETRY_WAIT", "PAUSED_DISK"):
+            self.update(task["id"], cancel_requested=1, status="CANCELLED", error_code="CANCELLED", error="任务已取消")
         else:
-            self.update(task_id, cancel_requested=1, status="CANCEL_REQUESTED")
+            self.update(task["id"], cancel_requested=1, status="CANCEL_REQUESTED")
 
     def next_task(self) -> dict | None:
         now = time.time()
@@ -276,6 +331,17 @@ class Store:
         ).fetchone()
         return dict(row) if row else None
 
+    def resume_paused_disk(self) -> int:
+        now = time.time()
+        with self.transaction() as db:
+            cur = db.execute(
+                "UPDATE tasks SET status='QUEUED', error_code=NULL, error=NULL, "
+                "progress='磁盘空间已恢复，重新排队', updated_at=? "
+                "WHERE status='PAUSED_DISK' AND cancel_requested=0",
+                (now,),
+            )
+            return cur.rowcount
+
     def chapters(self, manga_id: int) -> list[dict]:
         rows = self.connection.execute(
             "SELECT * FROM chapters WHERE manga_id=? ORDER BY ordinal ASC, id ASC",
@@ -286,6 +352,7 @@ class Store:
     def update_chapter(self, chapter_id: int, **kwargs):
         if not kwargs:
             return
+        self._validate_columns(kwargs, _CHAPTER_COLUMNS)
         clause = ", ".join(f"{k}=?" for k in kwargs)
         values = list(kwargs.values()) + [chapter_id]
         with self.transaction() as db:
@@ -294,17 +361,26 @@ class Store:
     def update_manga(self, manga_id: int, **kwargs):
         if not kwargs:
             return
+        self._validate_columns(kwargs, _MANGA_COLUMNS)
         clause = ", ".join(f"{k}=?" for k in kwargs)
         values = list(kwargs.values()) + [manga_id]
         with self.transaction() as db:
             db.execute(f"UPDATE manga SET {clause} WHERE id=?", values)
 
     def recover(self):
-        """Reset in-flight tasks back to QUEUED on worker restart."""
+        """Finalize cancelled tasks and reset in-flight tasks back to QUEUED on worker restart."""
+        now = time.time()
         with self.transaction() as db:
             db.execute(
-                "UPDATE tasks SET status='QUEUED', progress='正在准备重新处理' "
-                "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'PUBLISHING', 'CANCEL_REQUESTED')"
+                "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', "
+                "error='任务已取消；已发布的文件保留', updated_at=? "
+                "WHERE cancel_requested=1 AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')",
+                (now,),
+            )
+            db.execute(
+                "UPDATE tasks SET status='QUEUED', progress='正在准备重新处理', updated_at=? "
+                "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'PUBLISHING', 'CANCEL_REQUESTED')",
+                (now,),
             )
 
     def tasks(self, limit: int = 20, active_only: bool = False) -> list[dict]:

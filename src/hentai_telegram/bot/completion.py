@@ -31,8 +31,8 @@ def completion_text(task):
 
 
 def cover_bytes(store, task, storage_root):
-    chapters = store.chapters(task["id"])
-    if not chapters:
+    chapters = store.chapters(task["manga_id"])
+    if not chapters or not chapters[0].get("path"):
         return None
     return read_cover(storage_root, chapters[0]["path"])
 

@@ -60,7 +60,7 @@ def validate_image(path: Path, max_bytes=30 * 1024 * 1024, max_pixels=50_000_000
     try:
         with Image.open(path) as picture:
             if picture.width * picture.height > max_pixels:
-                raise ValueError("too many pixels")
+                raise JobError("IMAGE_LIMIT", "图片尺寸超出像素限制")
             extension = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}.get(picture.format)
             if not extension:
                 raise ValueError("unsupported format")
@@ -68,6 +68,10 @@ def validate_image(path: Path, max_bytes=30 * 1024 * 1024, max_pixels=50_000_000
         with Image.open(path) as picture:
             picture.load()
         return extension
+    except JobError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise JobError("IMAGE_LIMIT", "图片尺寸超出像素限制") from exc
     except Exception as exc:
         raise JobError("BAD_IMAGE", "图片无法解码或格式不支持", True) from exc
 

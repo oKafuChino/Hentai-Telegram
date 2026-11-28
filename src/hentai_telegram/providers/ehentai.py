@@ -18,7 +18,7 @@ from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page,
 from hentai_telegram.providers.http_download import stage_downloads, stream_image
 from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_reference
 
-PAGE_PATH = re.compile(r"/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?", re.I)
+PAGE_PATH = re.compile(r"/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?", re.IGNORECASE)
 MEDIA_DOMAINS = (GALLERY_HOSTS["ehentai"], GALLERY_HOSTS["exhentai"], "ehgt.org", "hath.network")
 HTML_LIMIT = 4 * 1024 * 1024
 IMAGE_READ_BUFSIZE = 4 * 1024 * 1024
@@ -152,7 +152,7 @@ class GalleryHTML(HTMLParser):
         self._capture = None
         self._text.clear()
         if key == "page_count":
-            match = re.fullmatch(r"([1-9][0-9]{0,6}) pages?", value, re.I)
+            match = re.fullmatch(r"([1-9][0-9]{0,6}) pages?", value, re.IGNORECASE)
             if match:
                 self.page_count = int(match[1])
         elif key in {"tag", "artist"}:
@@ -450,8 +450,8 @@ class EHentaiProvider:
                         received = 0
                         before = 0
                         raw_length = response.headers.get("Content-Length")
-                        if raw_length is not None and raw_length.isdigit():
-                            expected_total = int(raw_length)
+                        if raw_length is not None and raw_length.strip().isdigit():
+                            expected_total = int(raw_length.strip())
                             if expected_total > max_bytes:
                                 raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
 

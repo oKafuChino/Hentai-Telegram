@@ -12,7 +12,13 @@ class LowMemoryJmProvider(JmProvider):
     async def download_batch(self, pages, stage, max_bytes, max_pixels, budget):
         decoder = CommandProvider(json.dumps([
             sys.executable, '-m', 'hentai_telegram.providers.image_decoder']), self.timeout)
+        remaining = budget - sum(
+            p.stat().st_size for p in stage.iterdir()
+            if p.is_file() and not p.name.startswith('.') and p.suffix != '.part'
+        )
         for page in pages:
+            if remaining <= 0:
+                raise JobError('SIZE_LIMIT', '任务超出下载大小限制')
             source = stage / f'.source-{page.number}'
             destination = stage / f'{page.number:06d}.jpg'
             phase = 'transfer'
@@ -30,9 +36,9 @@ class LowMemoryJmProvider(JmProvider):
                 await decoder.request({
                     'source': str(source.resolve()), 'destination': str(destination.resolve()),
                     'segments': segments, 'max_bytes': max_bytes, 'max_pixels': max_pixels,
-                    'budget': budget,
+                    'budget': remaining,
                 })
-                budget -= destination.stat().st_size
+                remaining -= destination.stat().st_size
             except BaseException:
                 destination.unlink(missing_ok=True)
                 # No source URLs, SDK response bodies or credentials in logs.

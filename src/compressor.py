@@ -65,13 +65,13 @@ def compress_single_image(
 
     with Image.open(p) as raw_img:
         # Handle transparency: composite RGBA or transparent palette onto white background
-        if raw_img.mode in ("RGBA", "LA") or (
+        if raw_img.mode in ("RGBA", "LA", "PA") or (
             raw_img.mode == "P" and "transparency" in raw_img.info
         ):
-            rgba = raw_img.convert("RGBA")
-            bg = Image.new("RGB", rgba.size, (255, 255, 255))
-            bg.paste(rgba, mask=rgba.split()[3])
-            img = bg
+            with raw_img.convert("RGBA") as rgba:
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                img = bg
         else:
             img = raw_img.copy()
 
@@ -90,8 +90,10 @@ def compress_single_image(
         target_max_w = config.max_width_color
         target_quality = config.quality_color
 
+    target_quality = max(1, min(int(target_quality), 95))
+
     # Viewport alignment: Lanczos downscaling
-    if orig_w > target_max_w:
+    if target_max_w > 0 and orig_w > target_max_w:
         scale = target_max_w / float(orig_w)
         new_h = max(1, round(orig_h * scale))
         img = img.resize((target_max_w, new_h), Image.Resampling.LANCZOS)
@@ -121,7 +123,7 @@ def compress_single_image(
         return buf.getvalue()
 
     # Strip cutting / slicing
-    if h <= config.max_slice_height:
+    if config.max_slice_height <= 0 or h <= config.max_slice_height:
         filename = f"{idx:03d}{ext}"
         slices.append((filename, _encode_to_bytes(img)))
     else:

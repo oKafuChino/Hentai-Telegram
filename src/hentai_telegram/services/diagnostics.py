@@ -13,8 +13,16 @@ class RecentLogs(logging.Handler):
     def __init__(self):
         super().__init__(logging.INFO)
         self.lines = deque(maxlen=100)
-        self.secrets = tuple(v for k, v in os.environ.items() if v and
-                             any(s in k.upper() for s in ("TOKEN", "PASSWORD", "SECRET", "COOKIE", "API_KEY")))
+        self.secrets = tuple(
+            v for k, v in os.environ.items()
+            if len(v) >= 4 and any(
+                s in k.upper()
+                for s in (
+                    "TOKEN", "PASSWORD", "SECRET", "COOKIE", "API_KEY",
+                    "ACCESS_KEY", "KEY_ID", "APPLICATION_KEY", "USERHASH",
+                )
+            )
+        )
         self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
 
     def emit(self, record):
@@ -24,8 +32,11 @@ class RecentLogs(logging.Handler):
                 text = text.replace(secret, "[REDACTED]")
             text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", text)
             text = re.sub(r"https?://\S+", "[URL REDACTED]", text)
-            text = re.sub(r"(?i)(password|token|secret|cookie|authorization)([\"']?\s*[:=]\s*)([^\s,}]+)",
-                          r"\1\2[REDACTED]", text)
+            text = re.sub(
+                r"(?i)(password|token|secret|cookie|authorization)([\"']?\s*[:=]\s*)(?:(?:Bearer|Key|Basic)\s+)?([^\s,}]+)",
+                r"\1\2[REDACTED]",
+                text,
+            )
             self.lines.append(text.replace("\r", "\\r").replace("\n", "\\n")[:4000])
         except Exception:
             self.handleError(record)
@@ -64,8 +75,9 @@ class Diagnostics:
             try:
                 info = await self.publisher.verify_channel()
                 channel_status = escape(f"正常 ({info.get('title', self.publisher.channel_id)})")
-            except Exception as exc:
-                channel_status = escape(f"异常 ({exc})")
+            except Exception as exc:  # noqa: BLE001
+                safe_err = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", str(exc))
+                channel_status = escape(f"异常 ({safe_err})")
 
         task_lines = "\n".join(f"• {r[0]}: {r[1]}" for r in rows) or "• 暂无任务"
 
