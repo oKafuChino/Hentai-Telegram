@@ -1,3 +1,4 @@
+import asyncio
 import ipaddress
 import logging
 import re
@@ -9,6 +10,8 @@ from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
+import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page, normalize_tags
@@ -18,6 +21,8 @@ from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_ref
 PAGE_PATH = re.compile(r"/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?", re.I)
 MEDIA_DOMAINS = (GALLERY_HOSTS["ehentai"], GALLERY_HOSTS["exhentai"], "ehgt.org", "hath.network")
 HTML_LIMIT = 4 * 1024 * 1024
+IMAGE_READ_BUFSIZE = 4 * 1024 * 1024
+CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
 RELOAD_TOKEN = re.compile(r"""\bnl\(\s*['"]([a-zA-Z0-9_-]{1,80})['"]\s*\)""")
 MAX_RELOADS = 3
 RECOVERABLE_IMAGE_ERRORS = frozenset({"NETWORK", "TIMEOUT", "SERVER_ERROR", "IMAGE_SERVER"})
@@ -71,6 +76,17 @@ def _fallback_family() -> int:
     return socket.AF_INET if _has_ipv4_route() else 0
 
 
+def _iter_requests_chunks(response):
+    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    if encoding in {"", "identity"}:
+        while chunk := response.raw.read(65536, decode_content=False):
+            yield chunk
+    else:
+        for chunk in response.iter_content(chunk_size=65536):
+            if chunk:
+                yield chunk
+
+
 def _describe_network_error(exc: BaseException) -> str:
     """Format a concise, URL-free diagnostic summary for network failures."""
     name = type(exc).__name__
@@ -80,7 +96,7 @@ def _describe_network_error(exc: BaseException) -> str:
     detail = " ".join(detail.split())
     if not detail or detail == name:
         return name
-    return f"{name}: {detail[:120]}"
+    return f"{name}: {detail[:240]}"
 
 
 class GalleryHTML(HTMLParser):
@@ -203,10 +219,31 @@ class EHentaiProvider:
             connector=connector,
             headers=DEFAULT_HEADERS,
             trust_env=True,
+            read_bufsize=IMAGE_READ_BUFSIZE,
         )
 
     def _session(self) -> aiohttp.ClientSession:
         return self._build_session()
+
+    def _check_http_status(self, status: int, *, stage: str, host: str | None) -> None:
+        site = stage in {"gallery", "reader"}
+        if status != 200:
+            logger.warning("gallery_http_error source=%s stage=%s host=%s status=%s",
+                           self.source, stage, host, status)
+        if status == 509:
+            raise self._error("QUOTA", "图片配额已用完")
+        if status == 429:
+            raise JobError("RATE_LIMIT", f"{self.name} 请求被限流，请稍后重试", True)
+        if status >= 500:
+            raise JobError("SERVER_ERROR", f"{self.name} 服务暂时不可用", True)
+        if site and (300 <= status < 400 or status in {401, 403}):
+            raise self._error("ACCESS", f"拒绝访问，{self.access_hint}")
+        if site and status in {404, 410}:
+            raise self._error("NOT_FOUND", "画廊或图片页面不存在")
+        if not site and status in {403, 404, 410}:
+            raise JobError("IMAGE_SERVER", f"{self.name} 图片服务器返回 HTTP {status}", True)
+        if status != 200:
+            raise self._error("HTTP", "返回了意外的 HTTP 状态")
 
     async def _with_fallback(self, session, operation):
         """Retry transient network/timeout failures once on a fresh IPv4 connection."""
@@ -231,24 +268,7 @@ class EHentaiProvider:
             headers["Referer"] = referer
         try:
             async with session.get(url, headers=headers, allow_redirects=False) as response:
-                status = response.status
-                if status != 200:
-                    logger.warning("gallery_http_error source=%s stage=%s host=%s status=%s",
-                                   self.source, stage, urlsplit(url).hostname, status)
-                if status == 509:
-                    raise self._error("QUOTA", "图片配额已用完")
-                if status == 429:
-                    raise JobError("RATE_LIMIT", f"{self.name} 请求被限流，请稍后重试", True)
-                if status >= 500:
-                    raise JobError("SERVER_ERROR", f"{self.name} 服务暂时不可用", True)
-                if site and (300 <= status < 400 or status in {401, 403}):
-                    raise self._error("ACCESS", f"拒绝访问，{self.access_hint}")
-                if site and status in {404, 410}:
-                    raise self._error("NOT_FOUND", "画廊或图片页面不存在")
-                if not site and status in {403, 404, 410}:
-                    raise JobError("IMAGE_SERVER", f"{self.name} 图片服务器返回 HTTP {status}", True)
-                if status != 200:
-                    raise self._error("HTTP", "返回了意外的 HTTP 状态")
+                self._check_http_status(response.status, stage=stage, host=urlsplit(url).hostname)
                 yield response
         except (TimeoutError, aiohttp.ClientError) as exc:
             detail = _describe_network_error(exc)
@@ -379,7 +399,89 @@ class EHentaiProvider:
                 destination.unlink(missing_ok=True)
                 raise
 
-        return await self._with_fallback(session, _stream)
+        try:
+            return await self._with_fallback(session, _stream)
+        except JobError as exc:
+            if exc.code not in {"NETWORK", "TIMEOUT"} or not isinstance(session, aiohttp.ClientSession):
+                raise
+            logger.info(
+                "gallery_requests_fallback source=%s host=%s code=%s",
+                self.source, urlsplit(image_url).hostname, exc.code,
+            )
+            return await asyncio.to_thread(
+                self._download_image_requests, image_url, page_url, destination, max_bytes,
+            )
+
+    def _download_image_requests(self, image_url: str, page_url: str, destination: Path, max_bytes: int) -> int:
+        """Download an image with requests/urllib3, resuming partial Range transfers when supported."""
+        connect_timeout = self.timeout.sock_connect or 15
+        read_timeout = self.timeout.sock_read or 45
+        headers = {**DEFAULT_HEADERS, "Referer": page_url, "Accept-Encoding": "identity"}
+        host = urlsplit(image_url).hostname
+        received = 0
+        for attempt in range(3):
+            before = received
+            req_headers = dict(headers)
+            mode = "wb"
+            expected_total: int | None = None
+            if received > 0:
+                req_headers["Range"] = f"bytes={received}-"
+            try:
+                with requests.get(
+                    image_url,
+                    headers=req_headers,
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=(connect_timeout, read_timeout),
+                ) as response:
+                    status = response.status_code
+                    if received > 0 and status == 206:
+                        content_range = response.headers.get("Content-Range", "").strip()
+                        match = CONTENT_RANGE.fullmatch(content_range)
+                        if not match or int(match[1]) != received or int(match[2]) < received:
+                            raise JobError("NETWORK", f"{self.name} 图片服务器返回了无效的断点续传范围", True)
+                        if match[3] != "*":
+                            expected_total = int(match[3])
+                            if expected_total > max_bytes:
+                                raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
+                        mode = "ab"
+                    else:
+                        self._check_http_status(status, stage="image_fallback", host=host)
+                        received = 0
+                        before = 0
+                        raw_length = response.headers.get("Content-Length")
+                        if raw_length is not None and raw_length.isdigit():
+                            expected_total = int(raw_length)
+                            if expected_total > max_bytes:
+                                raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
+
+                    with destination.open(mode) as file:
+                        for chunk in _iter_requests_chunks(response):
+                            received += len(chunk)
+                            if received > max_bytes:
+                                raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
+                            file.write(chunk)
+                    if expected_total is not None and received < expected_total:
+                        raise requests.exceptions.ChunkedEncodingError(
+                            f"IncompleteRead({received} bytes read, {expected_total - received} more expected)"
+                        )
+                    return received
+            except JobError:
+                destination.unlink(missing_ok=True)
+                raise
+            except (requests.RequestException, Urllib3HTTPError) as exc:
+                detail = _describe_network_error(exc)
+                logger.warning(
+                    "gallery_network_error source=%s stage=image_fallback host=%s error=%s detail=%s",
+                    self.source, host, type(exc).__name__, detail,
+                )
+                if attempt == 2 or received <= before:
+                    destination.unlink(missing_ok=True)
+                    if isinstance(exc, requests.Timeout) or "timeout" in type(exc).__name__.lower():
+                        raise JobError("TIMEOUT", f"{self.name} 图片服务器请求超时 ({detail})", True) from None
+                    raise JobError("NETWORK", f"{self.name} 图片服务器连接失败 ({detail})", True) from None
+        destination.unlink(missing_ok=True)
+        raise JobError("NETWORK", f"{self.name} 图片服务器连接失败", True)
 
     async def download(self, page: Page, destination: Path, max_bytes: int):
         async with self._session() as session:

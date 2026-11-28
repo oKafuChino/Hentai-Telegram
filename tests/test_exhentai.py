@@ -347,6 +347,7 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(session.trust_env)
             self.assertIn("Mozilla/5.0", session.headers["User-Agent"])
             self.assertIsInstance(session.cookie_jar, aiohttp.DummyCookieJar)
+            self.assertGreaterEqual(session._read_bufsize, 4 * 1024 * 1024)
             self.assertEqual(session.connector._ssl.verify_mode, ssl.CERT_REQUIRED)
             eof_flag = getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
             if eof_flag:
@@ -415,3 +416,73 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
         summary = _describe_network_error(cert_err)
         self.assertIn("ClientConnectorCertificateError", summary)
         self.assertNotIn("secret.example", summary)
+
+        payload_err = aiohttp.ClientPayloadError(
+            "Response payload is not completed: <ContentLengthError: 400, "
+            "message='Not enough data to satisfy content length header (received 123 of 456 bytes).'>"
+        )
+        self.assertIn("(received 123 of 456 bytes)", _describe_network_error(payload_err))
+
+    async def test_eh_requests_fallback_resumes_truncated_payload_with_range(self):
+        payload = self.http.image
+        split = len(payload) // 2
+        seen_headers: list[str] = []
+        calls = 0
+
+        async def handle_client(reader, writer):
+            nonlocal calls
+            calls += 1
+            raw = await reader.readuntil(b"\r\n\r\n")
+            text = raw.decode("latin1")
+            seen_headers.append(text)
+            if calls <= 2:
+                # Truncate both primary and aiohttp-fallback transfers before Content-Length completes.
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {len(payload)}\r\n"
+                    "Connection: close\r\n\r\n".encode("ascii") + payload[:split]
+                )
+            elif "Range: bytes=" in text:
+                writer.write(
+                    f"HTTP/1.1 206 Partial Content\r\nContent-Type: image/png\r\n"
+                    f"Content-Range: bytes {split}-{len(payload) - 1}/{len(payload)}\r\n"
+                    f"Content-Length: {len(payload) - split}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + payload[split:]
+                )
+            else:
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {len(payload)}\r\n"
+                    "Connection: close\r\n\r\n".encode("ascii") + payload[:split]
+                )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async def close_server():
+            server.close()
+            await server.wait_closed()
+
+        self.addAsyncCleanup(close_server)
+
+        image_url = f"https://images.hath.network:{port}/h/test.png"
+        local_url = f"http://127.0.0.1:{port}/h/test.png"
+        reader = PAGE_ONE.replace("exhentai.org", "e-hentai.org")
+        destination = self.root / "resumed.part"
+        ex_provider = ExHentaiProvider(COOKIES, timeout=5, max_pages=10)
+        html = SimpleNamespace(image=image_url, reload_token="")
+
+        with (
+            patch("hentai_telegram.providers.ehentai._media_url", return_value=local_url),
+            patch("hentai_telegram.providers.ehentai._fallback_family", return_value=socket.AF_INET),
+        ):
+            async with ex_provider._session() as real_session:
+                written = await ex_provider._fetch_image(real_session, html, reader, destination, 1024)
+
+        self.assertEqual(written, len(payload))
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertEqual(calls, 4)
+        self.assertIn(f"Range: bytes={split}-", seen_headers[3])
+        self.assertIn(f"Referer: {reader}", seen_headers[3])
+        self.assertNotIn("Cookie:", seen_headers[3])
