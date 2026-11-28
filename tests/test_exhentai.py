@@ -1,4 +1,7 @@
+import asyncio
 import io
+import socket
+import ssl
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
@@ -10,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 from aiogram import Bot
 from aiogram.types import Chat, Message, Update, User
+from aiohttp.client_reqrep import ConnectionKey
 from PIL import Image
 
 from hentai_telegram.bot.app import create_dispatcher
@@ -17,7 +21,7 @@ from hentai_telegram.config import Settings
 from hentai_telegram.db.store import Store
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.domain.models import Chapter, Manga, Page
-from hentai_telegram.providers.ehentai import EHentaiProvider
+from hentai_telegram.providers.ehentai import EHentaiProvider, _describe_network_error
 from hentai_telegram.providers.exhentai import ExHentaiProvider
 from hentai_telegram.providers.reference import parse_exhentai_reference, parse_gallery_reference
 from hentai_telegram.services.tasks import TaskService
@@ -292,3 +296,122 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
             await self.provider.download_batch(pages, stage, 1000, 100, 1000)
         self.assertEqual(error.exception.code, "EXHENTAI_IMAGE")
         self.assertEqual([request[0] for request in self.http.requests], [PAGE_ONE])
+
+    async def test_eh_chains_multiple_nl_reloads_and_stops_on_repeated_token(self):
+        provider = EHentaiProvider(timeout=2, max_pages=10)
+        http = MockExSession("e-hentai.org")
+        reader = PAGE_ONE.replace("exhentai.org", "e-hentai.org")
+        reload_one = f"{reader}?nl=node-1"
+        reload_two = f"{reader}?nl=node-2"
+        image_three = "https://images.hath.network:34567/h/third.png"
+        http.responses.update({
+            reader: (200, "text/html", (
+                f'<img id="img" src="{IMAGE_ONE}" onerror="nl(\'node-1\')">'
+            ).encode()),
+            IMAGE_ONE: aiohttp.ServerDisconnectedError(),
+            reload_one: (200, "text/html", (
+                f'<img id="img" src="{IMAGE_TWO}" onerror="nl(\'node-2\')">'
+            ).encode()),
+            IMAGE_TWO: (503, "text/plain", b"busy"),
+            reload_two: (200, "text/html", f'<img id="img" src="{image_three}">'.encode()),
+            image_three: (200, "image/png", http.image),
+        })
+        destination = self.root / "page.part"
+        with patch.object(provider, "_session", return_value=http):
+            await provider.download(Page(1, reader), destination, 1024)
+        self.assertEqual(destination.read_bytes(), http.image)
+        self.assertEqual(
+            [url for url, _, _ in http.requests],
+            [reader, IMAGE_ONE, reload_one, IMAGE_TWO, reload_two, image_three],
+        )
+
+        # Repeated reload token must stop immediately rather than looping infinitely.
+        http.requests.clear()
+        http.responses[reload_two] = (
+            200, "text/html", f'<img id="img" src="{image_three}" onerror="nl(\'node-1\')">'.encode(),
+        )
+        http.responses[image_three] = aiohttp.ServerDisconnectedError()
+        with patch.object(provider, "_session", return_value=http), self.assertRaisesRegex(
+            JobError, "第 1 页重载后仍失败.*图片服务器连接失败.*ServerDisconnectedError",
+        ):
+            await provider.download(Page(1, reader), destination, 1024)
+        self.assertEqual(
+            [url for url, _, _ in http.requests],
+            [reader, IMAGE_ONE, reload_one, IMAGE_TWO, reload_two, image_three],
+        )
+
+    async def test_eh_session_defaults_and_real_fallback_connection_recovery(self):
+        provider = EHentaiProvider(timeout=5, max_pages=10)
+        session = provider._session()
+        try:
+            self.assertTrue(session.trust_env)
+            self.assertIn("Mozilla/5.0", session.headers["User-Agent"])
+            self.assertIsInstance(session.cookie_jar, aiohttp.DummyCookieJar)
+            self.assertEqual(session.connector._ssl.verify_mode, ssl.CERT_REQUIRED)
+            eof_flag = getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+            if eof_flag:
+                self.assertTrue(session.connector._ssl.options & eof_flag)
+        finally:
+            await session.close()
+
+        captured_headers: list[str] = []
+        attempts = 0
+        payload = self.http.image
+
+        async def handle_client(reader, writer):
+            nonlocal attempts
+            attempts += 1
+            raw = await reader.readuntil(b"\r\n\r\n")
+            captured_headers.append(raw.decode("latin1"))
+            if attempts == 1:
+                writer.close()
+                await writer.wait_closed()
+                return
+            writer.write(
+                f"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {len(payload)}\r\n"
+                "Connection: close\r\n\r\n".encode("ascii") + payload
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        async def close_server():
+            server.close()
+            await server.wait_closed()
+
+        self.addAsyncCleanup(close_server)
+
+        image_url = f"http://127.0.0.1:{port}/h/test.png"
+        referer = PAGE_ONE.replace("exhentai.org", "e-hentai.org")
+        destination = self.root / "fallback.part"
+        ex_provider = ExHentaiProvider(COOKIES, timeout=5, max_pages=10)
+
+        async def run_stream(active_session):
+            async with ex_provider._get(active_session, image_url, stage="image", referer=referer) as resp:
+                from hentai_telegram.providers.http_download import stream_image
+                return await stream_image(resp, destination, 1024, ex_provider.name)
+
+        async with ex_provider._session() as real_session:
+            with patch("hentai_telegram.providers.ehentai._fallback_family", return_value=socket.AF_INET):
+                written = await ex_provider._with_fallback(real_session, run_stream)
+
+        self.assertEqual(written, len(payload))
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertEqual(attempts, 2)
+        self.assertIn("User-Agent: Mozilla/5.0", captured_headers[1])
+        self.assertIn(f"Referer: {referer}", captured_headers[1])
+        self.assertNotIn("Cookie:", captured_headers[1])
+
+    def test_describe_network_error_strips_urls(self):
+        key = ConnectionKey("node.hath.network", 443, True, True, None, None, None)
+        conn_err = aiohttp.ClientConnectorError(key, OSError(111, "Connection refused"))
+        self.assertEqual(_describe_network_error(conn_err), "ClientConnectorError: [Errno 111] Connection refused")
+        cert_err = aiohttp.ClientConnectorCertificateError(
+            key, ssl.SSLCertVerificationError(1, "certificate verify failed: https://secret.example/token"),
+        )
+        summary = _describe_network_error(cert_err)
+        self.assertIn("ClientConnectorCertificateError", summary)
+        self.assertNotIn("secret.example", summary)

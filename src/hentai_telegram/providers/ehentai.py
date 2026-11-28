@@ -1,5 +1,8 @@
+import ipaddress
 import logging
 import re
+import socket
+import ssl
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 from pathlib import Path
@@ -16,7 +19,68 @@ PAGE_PATH = re.compile(r"/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?"
 MEDIA_DOMAINS = (GALLERY_HOSTS["ehentai"], GALLERY_HOSTS["exhentai"], "ehgt.org", "hath.network")
 HTML_LIMIT = 4 * 1024 * 1024
 RELOAD_TOKEN = re.compile(r"""\bnl\(\s*['"]([a-zA-Z0-9_-]{1,80})['"]\s*\)""")
+MAX_RELOADS = 3
+RECOVERABLE_IMAGE_ERRORS = frozenset({"NETWORK", "TIMEOUT", "SERVER_ERROR", "IMAGE_SERVER"})
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 logger = logging.getLogger(__name__)
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """Build a verifying SSL context tolerant of missing TLS close_notify."""
+    context = ssl.create_default_context()
+    try:
+        import certifi
+        context.load_verify_locations(cafile=certifi.where())
+    except (ImportError, OSError, ssl.SSLError):
+        pass
+    context.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    return context
+
+
+def _has_ipv4_route() -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("1.1.1.1", 80))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _fallback_family() -> int:
+    """Prefer IPv4 fallback unless an IPv6 proxy endpoint or IPv6-only route is used."""
+    try:
+        for proxy_info in aiohttp.helpers.proxies_from_env().values():
+            host = proxy_info.proxy.host or ""
+            try:
+                if isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address):
+                    return 0
+            except ValueError:
+                continue
+    except (AttributeError, OSError, ValueError):
+        pass
+    return socket.AF_INET if _has_ipv4_route() else 0
+
+
+def _describe_network_error(exc: BaseException) -> str:
+    """Format a concise, URL-free diagnostic summary for network failures."""
+    name = type(exc).__name__
+    cause = getattr(exc, "certificate_error", None) or getattr(exc, "os_error", None)
+    detail = str(cause) if cause is not None else str(exc)
+    detail = re.sub(r"https?://\S+", "[URL]", detail)
+    detail = " ".join(detail.split())
+    if not detail or detail == name:
+        return name
+    return f"{name}: {detail[:120]}"
 
 
 class GalleryHTML(HTMLParser):
@@ -127,8 +191,37 @@ class EHentaiProvider:
     def _error(self, code, message):
         return JobError(f"{self.source.upper()}_{code}", f"{self.name} {message}")
 
+    def _build_session(self, *, family: int = 0, force_close: bool = False) -> aiohttp.ClientSession:
+        connector = aiohttp.TCPConnector(
+            ssl=_ssl_context(),
+            family=family,
+            force_close=force_close,
+        )
+        return aiohttp.ClientSession(
+            timeout=self.timeout,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            connector=connector,
+            headers=DEFAULT_HEADERS,
+            trust_env=True,
+        )
+
     def _session(self) -> aiohttp.ClientSession:
-        return aiohttp.ClientSession(timeout=self.timeout, cookie_jar=aiohttp.DummyCookieJar())
+        return self._build_session()
+
+    async def _with_fallback(self, session, operation):
+        """Retry transient network/timeout failures once on a fresh IPv4 connection."""
+        try:
+            return await operation(session)
+        except JobError as exc:
+            if exc.code not in {"NETWORK", "TIMEOUT"} or not isinstance(session, aiohttp.ClientSession):
+                raise
+            family = _fallback_family()
+            logger.info(
+                "gallery_connection_fallback source=%s family=%s code=%s",
+                self.source, family, exc.code,
+            )
+            async with self._build_session(family=family, force_close=True) as fb_session:
+                return await operation(fb_session)
 
     @asynccontextmanager
     async def _get(self, session, url, *, stage, referer=None):
@@ -158,26 +251,30 @@ class EHentaiProvider:
                     raise self._error("HTTP", "返回了意外的 HTTP 状态")
                 yield response
         except (TimeoutError, aiohttp.ClientError) as exc:
-            logger.warning("gallery_network_error source=%s stage=%s host=%s error=%s",
-                           self.source, stage, urlsplit(url).hostname, type(exc).__name__)
+            detail = _describe_network_error(exc)
+            logger.warning("gallery_network_error source=%s stage=%s host=%s error=%s detail=%s",
+                           self.source, stage, urlsplit(url).hostname, type(exc).__name__, detail)
             label = {"gallery": "画廊页", "reader": "阅读页", "image": "图片服务器"}[stage]
             if isinstance(exc, TimeoutError):
-                raise JobError("TIMEOUT", f"{self.name} {label}请求超时", True) from None
-            raise JobError("NETWORK", f"{self.name} {label}连接失败", True) from None
+                raise JobError("TIMEOUT", f"{self.name} {label}请求超时 ({detail})", True) from None
+            raise JobError("NETWORK", f"{self.name} {label}连接失败 ({detail})", True) from None
 
     async def _html(self, session, url, *, stage="gallery") -> GalleryHTML:
-        async with self._get(session, url, stage=stage) as response:
-            if response.content_type not in {"text/html", "application/xhtml+xml"}:
-                raise self._error("ACCESS", f"页面不可读，{self.access_hint}")
-            data = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                data.extend(chunk)
-                if len(data) > HTML_LIMIT:
-                    raise JobError("SIZE_LIMIT", f"{self.name} 页面超出大小限制")
-        parser = GalleryHTML()
-        parser.feed(data.decode("utf-8", errors="replace"))
-        parser.close()
-        return parser
+        async def _read_html(active_session) -> GalleryHTML:
+            async with self._get(active_session, url, stage=stage) as response:
+                if response.content_type not in {"text/html", "application/xhtml+xml"}:
+                    raise self._error("ACCESS", f"页面不可读，{self.access_hint}")
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    data.extend(chunk)
+                    if len(data) > HTML_LIMIT:
+                        raise JobError("SIZE_LIMIT", f"{self.name} 页面超出大小限制")
+            parser = GalleryHTML()
+            parser.feed(data.decode("utf-8", errors="replace"))
+            parser.close()
+            return parser
+
+        return await self._with_fallback(session, _read_html)
 
     def _check_gallery(self, html: GalleryHTML):
         if not html.page_count or not any(html.titles.values()):
@@ -225,20 +322,42 @@ class EHentaiProvider:
             raise self._error("IMAGE", "图片页面地址无效")
         page_url = link[0]
         html = await self._html(session, page_url, stage="reader")
-        try:
-            return await self._fetch_image(session, html, page_url, destination, max_bytes)
-        except JobError as exc:
-            recoverable = {"NETWORK", "TIMEOUT", "SERVER_ERROR", "IMAGE_SERVER"}
-            if not html.reload_token or exc.code not in recoverable:
-                raise
-            logger.info("gallery_image_reload source=%s page=%s code=%s", self.source, page.number, exc.code)
-
-        reload_url = f"{page_url}?{urlencode({'nl': html.reload_token})}"
-        try:
-            html = await self._html(session, reload_url, stage="reader")
-            return await self._fetch_image(session, html, page_url, destination, max_bytes)
-        except JobError as exc:
-            raise JobError(exc.code, f"第 {page.number} 页重载后仍失败，{exc}", exc.retryable, exc.delay) from None
+        seen_tokens: set[str] = set()
+        reloads = 0
+        while True:
+            try:
+                return await self._fetch_image(session, html, page_url, destination, max_bytes)
+            except JobError as exc:
+                if (
+                    exc.code not in RECOVERABLE_IMAGE_ERRORS
+                    or not html.reload_token
+                    or html.reload_token in seen_tokens
+                    or reloads >= MAX_RELOADS
+                ):
+                    if reloads:
+                        raise JobError(
+                            exc.code,
+                            f"第 {page.number} 页重载后仍失败，{exc}",
+                            exc.retryable,
+                            exc.delay,
+                        ) from None
+                    raise
+                seen_tokens.add(html.reload_token)
+                reloads += 1
+                logger.info(
+                    "gallery_image_reload source=%s page=%s attempt=%s code=%s",
+                    self.source, page.number, reloads, exc.code,
+                )
+                reload_url = f"{page_url}?{urlencode({'nl': html.reload_token})}"
+                try:
+                    html = await self._html(session, reload_url, stage="reader")
+                except JobError as reload_exc:
+                    raise JobError(
+                        reload_exc.code,
+                        f"第 {page.number} 页重载后仍失败，{reload_exc}",
+                        reload_exc.retryable,
+                        reload_exc.delay,
+                    ) from None
 
     async def _fetch_image(self, session, html, page_url, destination, max_bytes):
         if not html.image:
@@ -251,8 +370,16 @@ class EHentaiProvider:
             raise self._error("IMAGE", "返回的图片地址无效或域名不受支持")
         if urlsplit(image_url).path.lower().endswith("/509.gif"):
             raise self._error("QUOTA", "图片配额已用完")
-        async with self._get(session, image_url, stage="image", referer=page_url) as response:
-            return await stream_image(response, destination, max_bytes, self.name)
+
+        async def _stream(active_session) -> int:
+            try:
+                async with self._get(active_session, image_url, stage="image", referer=page_url) as response:
+                    return await stream_image(response, destination, max_bytes, self.name)
+            except BaseException:
+                destination.unlink(missing_ok=True)
+                raise
+
+        return await self._with_fallback(session, _stream)
 
     async def download(self, page: Page, destination: Path, max_bytes: int):
         async with self._session() as session:
