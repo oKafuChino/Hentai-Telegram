@@ -61,7 +61,7 @@ def validate_image(path: Path, max_bytes=30 * 1024 * 1024, max_pixels=50_000_000
         with Image.open(path) as picture:
             if picture.width * picture.height > max_pixels:
                 raise ValueError("too many pixels")
-            extension = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}.get(picture.format)
+            extension = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}.get(picture.format)
             if not extension:
                 raise ValueError("unsupported format")
             picture.verify()
@@ -90,7 +90,7 @@ def validate_cbz(path, manga, chapter, max_bytes=30 * 1024 * 1024, max_pixels=50
             if not images or len(images) != len(chapter.pages) or len(set(names)) != len(names):
                 raise ValueError("page mismatch")
             for number, name in enumerate(images, 1):
-                if not re.fullmatch(rf"{number:06d}\.(jpg|png|webp)", name):
+                if not re.fullmatch(rf"{number:06d}\.(jpg|png|webp|gif)", name):
                     raise ValueError("page order mismatch")
                 if archive.getinfo(name).file_size > max_bytes:
                     raise ValueError("page too large")
@@ -132,7 +132,7 @@ def comic_info(manga: Manga, chapter: Chapter) -> bytes:
 
 def staged_pages(staging: Path, number: int):
     """Only exact canonical page filenames; never include SDK scratch files."""
-    return [p for extension in (".jpg", ".jpeg", ".png", ".webp")
+    return [p for extension in (".jpg", ".jpeg", ".png", ".webp", ".gif")
             if (p := staging / f"{number:06d}{extension}").exists() or p.is_symlink()]
 
 

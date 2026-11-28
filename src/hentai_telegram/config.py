@@ -54,6 +54,7 @@ class Settings:
     quality_bw: int = 75
     quality_color: int = 80
     grayscale_threshold: float = 3.5
+    nhentai_api_key: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -155,6 +156,7 @@ class Settings:
             provider_command=os.getenv("PROVIDER_COMMAND") or json.dumps([sys.executable, "-m", "hentai_telegram.providers.jm_adapter"]),
             provider_domains=tuple(x.strip().lower() for x in os.getenv("PROVIDER_DOMAINS", "").split(",") if x.strip()),
             exhentai_cookie=os.getenv("EXHENTAI_COOKIE", "").strip(),
+            nhentai_api_key=os.getenv("NHENTAI_API_KEY", "").strip(),
             operation_timeout=_int("OPERATION_TIMEOUT", 300),
             max_page_bytes=_int("MAX_PAGE_BYTES", 30 * 1024 * 1024),
             max_pixels=_int("MAX_PIXELS", 50_000_000),

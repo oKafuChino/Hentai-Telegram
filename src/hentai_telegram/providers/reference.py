@@ -4,25 +4,35 @@ from urllib.parse import urlparse, urlsplit
 
 from hentai_telegram.domain.models import GALLERY_SOURCES
 
-GALLERY_HOSTS = {"ehentai": "e-hentai.org", "exhentai": "exhentai.org"}
+GALLERY_HOSTS = {"ehentai": "e-hentai.org", "exhentai": "exhentai.org", "nhentai": "nhentai.net"}
+GALLERY_ID = r"[1-9][0-9]{0,15}"
 
 
-def parse_gallery_reference(reference: str, source: str) -> tuple[str, str]:
+def parse_gallery_reference(reference: str, source: str, *, allow_id: bool = True) -> tuple[str, str]:
     host = GALLERY_HOSTS[source]
     name, _ = GALLERY_SOURCES[source]
     value = reference.strip()
-    message = f"请输入 HTTPS {name} 画廊链接，例如 https://{host}/g/123456/0123456789/"
+    if source == "nhentai":
+        pattern = rf"/g/({GALLERY_ID})/?"
+        example = f"https://{host}/g/123456/"
+        if allow_id and re.fullmatch(GALLERY_ID, value):
+            return value, f"https://{host}/g/{value}/"
+        reference_type = "数字画廊 ID 或 HTTPS" if allow_id else "HTTPS"
+    else:
+        pattern = rf"/g/({GALLERY_ID})/([0-9a-f]{{10}})/?"
+        example = f"https://{host}/g/123456/0123456789/"
+        reference_type = "HTTPS"
+    message = f"请输入 {name} {reference_type} 画廊链接，例如 {example}"
     if re.search(r"[\s\x00-\x1f\x7f]", value):
         raise ValueError(message)
     try:
         parsed = urlsplit(value)
     except ValueError as exc:
         raise ValueError(message) from exc
-    match = re.fullmatch(r"/g/([1-9][0-9]{0,15})/([0-9a-f]{10})/?", parsed.path, re.IGNORECASE)
+    match = re.fullmatch(pattern, parsed.path, re.IGNORECASE)
     if parsed.scheme != "https" or parsed.netloc.lower() not in (host, f"{host}:443") or not match:
         raise ValueError(message)
-    gallery_id, token = match.groups()
-    return gallery_id, f"https://{host}/g/{gallery_id}/{token.lower()}/"
+    return match[1], f"https://{host}{parsed.path.lower().rstrip('/')}/"
 
 
 def parse_exhentai_reference(reference: str) -> tuple[str, str]:

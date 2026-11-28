@@ -104,10 +104,13 @@ class TaskService:
         *,
         exhentai_provider=None,
         ehentai_provider=None,
+        nhentai_provider=None,
     ):
         self.store = store
         self.provider = provider
-        self.gallery_providers = {"exhentai": exhentai_provider, "ehentai": ehentai_provider}
+        self.gallery_providers = {
+            "exhentai": exhentai_provider, "ehentai": ehentai_provider, "nhentai": nhentai_provider,
+        }
         self.domains = domains
         self.allowed_user_ids = allowed_user_ids or frozenset()
         self.telegraph = telegraph
@@ -124,8 +127,16 @@ class TaskService:
     async def check(self, reference: str, user_id: int) -> Manga:
         """Fetch current manga metadata without creating a download task."""
         self.authorize(user_id)
-        source_id = parse_reference(reference, self.domains)
-        manga: Manga = await self.provider.get_manga(source_id)
+        try:
+            _, gallery_url = parse_gallery_reference(reference, "nhentai", allow_id=False)
+        except ValueError:
+            source_id = parse_reference(reference, self.domains)
+            manga = await self.provider.get_manga(source_id)
+        else:
+            provider = self.gallery_providers["nhentai"]
+            if provider is None:
+                raise ValueError("nHentai 下载模块未配置")
+            manga = await provider.get_manga(gallery_url)
         self.authorize(user_id)
         return manga
 
@@ -244,7 +255,7 @@ class TaskService:
 
         for source in GALLERY_SOURCES:
             try:
-                source_id, _ = parse_gallery_reference(reference, source)
+                source_id, _ = parse_gallery_reference(reference, source, allow_id=False)
                 break
             except ValueError:
                 continue

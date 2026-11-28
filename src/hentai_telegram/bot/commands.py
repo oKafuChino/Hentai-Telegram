@@ -12,6 +12,7 @@ COMMANDS = (
     ("jm", "下载并发布到频道：/jm 123456"),
     ("ex", "下载 ExHentai 画廊：/ex 链接"),
     ("eh", "下载公开 E-Hentai 画廊：/eh 链接"),
+    ("nh", "下载 nHentai 画廊：/nh 123456"),
     ("del", "删除指定漫画：/del 123456"),
     ("tasks", "查看当前任务列表"),
     ("cancel", "取消任务：/cancel 任务ID"),

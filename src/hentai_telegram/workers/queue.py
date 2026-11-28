@@ -32,10 +32,13 @@ class Worker:
         *,
         exhentai_provider=None,
         ehentai_provider=None,
+        nhentai_provider=None,
     ):
         self.store = store
         self.provider = provider
-        self.gallery_providers = {"exhentai": exhentai_provider, "ehentai": ehentai_provider}
+        self.gallery_providers = {
+            "exhentai": exhentai_provider, "ehentai": ehentai_provider, "nhentai": nhentai_provider,
+        }
         self.telegraph = telegraph
         self.publisher = publisher
         self.settings = settings

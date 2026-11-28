@@ -173,7 +173,10 @@ class Store:
             if row["status"] == "COMPLETED":
                 if not force:
                     gallery = GALLERY_SOURCES.get(source)
-                    command = f"/{gallery[1].lower()} <链接> force" if gallery else "/jm <ID> force"
+                    if source == "nhentai":
+                        command = f"/nh {source_id} force"
+                    else:
+                        command = f"/{gallery[1].lower()} <链接> force" if gallery else "/jm <ID> force"
                     raise ValueError(f"该漫画已完成并发布到频道。如需强制重新抓取发布，请使用：{command}")
                 return
             raise ValueError(f"该漫画已有正在处理的任务 (状态: {row['status']})")

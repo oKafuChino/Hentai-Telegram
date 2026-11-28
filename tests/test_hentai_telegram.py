@@ -332,13 +332,37 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(preview_opt.prefer_large_media)
         self.assertTrue(preview_opt.show_above_text)
         caption_text = kwargs["text"]
-        self.assertIn("📖 来源:JMComic", caption_text)
+        source_line = '📖 来源:<a href="https://18comic.vip/album/12345/">JMComic</a>'
+        self.assertIn(source_line, caption_text)
         self.assertIn("📝 作者：", caption_text)
         self.assertIn("🆔 漫画 ID：<code>JM12345</code>", caption_text)
         self.assertNotIn("在线阅读（Telegraph）", caption_text)
         self.assertNotIn("点击在线阅读全文", caption_text)
         self.assertIsNone(kwargs.get("reply_markup"))
-        self.assertTrue(caption_text.index("🆔 漫画 ID：") < caption_text.index("📖 来源:JMComic"))
+        self.assertTrue(caption_text.index("🆔 漫画 ID：") < caption_text.index(source_line))
+
+    async def test_channel_publisher_links_gallery_sources(self):
+        bot = AsyncMock()
+        publisher = ChannelPublisher(bot, "@test_channel")
+        for source, label, url in (
+            ("ehentai", "E-Hentai", "https://e-hentai.org/g/12345/0123456789/"),
+            ("exhentai", "ExHentai", "https://exhentai.org/g/12345/0123456789/"),
+            ("nhentai", "nHentai", "https://nhentai.net/g/12345/"),
+        ):
+            with self.subTest(source=source):
+                manga = Manga(source, "12345", "测试漫画", chapters=(Chapter(url, 1, "全本"),))
+                await publisher.publish(manga, [])
+                kwargs = bot.send_message.call_args.kwargs
+                self.assertIn(f'📖 来源:<a href="{url}">{label}</a>', kwargs["text"])
+                self.assertTrue(kwargs["link_preview_options"].is_disabled)
+
+    async def test_channel_publisher_keeps_source_link_with_long_metadata(self):
+        bot = AsyncMock()
+        publisher = ChannelPublisher(bot, "@test_channel")
+        manga = Manga("jmcomic", "JM12345", "测试漫画", tags=("&" * 200,))
+        await publisher.publish(manga, [])
+        caption = bot.send_message.call_args.kwargs["text"]
+        self.assertIn('📖 来源:<a href="https://18comic.vip/album/12345/">JMComic</a>', caption)
 
     def test_task_service_authorize_fails_closed(self):
         # Empty whitelist fails closed

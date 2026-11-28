@@ -12,13 +12,14 @@ from hentai_telegram.bot.commands import configure_commands
 from hentai_telegram.bot.presentation import describe_manga, describe_task
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id
-from hentai_telegram.providers.reference import GALLERY_HOSTS
+from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_reference
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.services.diagnostics import Diagnostics
 from hentai_telegram.services.tasks import TaskService
 
 logger = logging.getLogger(__name__)
 GALLERY_COMMANDS = {f"/{prefix.lower()}": source for source, (_, prefix) in GALLERY_SOURCES.items()}
+GALLERY_COMMANDS["/nhentai"] = "nhentai"
 
 
 class AdminAuthorization(BaseMiddleware):
@@ -80,12 +81,13 @@ def create_dispatcher(
     async def start_handler(message: Message):
         text = (
             "🤖 <b>Hentai-Telegram 频道搬运机器人</b>\n\n"
-            "本机器人负责将 JMComic、ExHentai 和 E-Hentai 漫画抓取并转存至 <b>Telegraph (Instant View)</b>，最后自动发布到指定的 Telegram 频道。\n\n"
+            "本机器人负责将 JMComic、ExHentai、E-Hentai 和 nHentai 漫画抓取并转存至 <b>Telegraph (Instant View)</b>，最后自动发布到指定的 Telegram 频道。\n\n"
             "📌 <b>常用指令</b>：\n"
             "• <code>/check &lt;ID或链接&gt;</code>：检查漫画信息（仅查询，不下载或发布）\n"
             "• <code>/jm &lt;ID或链接&gt;</code>：抓取漫画并发布到频道\n"
             "• <code>/ex &lt;画廊链接&gt;</code>：将 ExHentai 画廊入库并发布到频道\n"
             "• <code>/eh &lt;画廊链接&gt;</code>：将公开的 E-Hentai 画廊入库并发布到频道\n"
+            "• <code>/nh &lt;ID或画廊链接&gt;</code>：下载 nHentai 画廊并发布到频道\n"
             "• <code>/del &lt;ID或链接&gt;</code>：删除漫画（清理缓存、R2存储、Telegraph页面与频道消息）\n"
             "• <code>/tasks</code>：查看正在处理和排队的任务\n"
             "• <code>/cancel &lt;任务ID&gt;</code>：取消指定任务\n"
@@ -198,7 +200,7 @@ def create_dispatcher(
         _, _, arg = parse_command(message.text or "")
         if not arg.strip():
             await message.answer(
-                "请输入要删除的 JM 漫画 ID、E-Hentai 或 ExHentai 画廊链接、或 Telegraph 链接，例如：\n"
+                "请输入要删除的 JM 漫画 ID、E-Hentai、ExHentai、nHentai 画廊链接或 Telegraph 链接，例如：\n"
                 "<code>/del 123456</code> 或 <code>/del https://exhentai.org/g/123456/0123456789/</code>",
                 parse_mode="HTML",
             )
@@ -286,12 +288,14 @@ def create_dispatcher(
             logger.exception("submit_error gallery_source=%s", gallery_source)
             await reply.edit_text("❌ <b>提交失败</b>\n系统暂时无法提交任务，请稍后重试。", parse_mode="HTML")
 
-    @router.message(Command("jm", "download", "ex", "eh"))
+    @router.message(Command("jm", "download", *(command[1:] for command in GALLERY_COMMANDS)))
     async def download_command_handler(message: Message):
         command, _, arg = parse_command(message.text or "")
         gallery_source = GALLERY_COMMANDS.get(command)
         if not arg.strip():
-            if gallery_source:
+            if gallery_source == "nhentai":
+                usage = f"请输入 nHentai 画廊 ID 或链接，例如：\n<code>{command} 123456</code>"
+            elif gallery_source:
                 name, _ = GALLERY_SOURCES[gallery_source]
                 host = GALLERY_HOSTS[gallery_source]
                 usage = f"请输入 {name} 画廊链接，例如：\n<code>{command} https://{host}/g/123456/0123456789/</code>"
@@ -325,6 +329,13 @@ def create_dispatcher(
             else:
                 ref_tokens.append(p)
         ref = " ".join(ref_tokens) if ref_tokens else text
+        try:
+            parse_gallery_reference(ref, "nhentai", allow_id=False)
+        except ValueError:
+            pass
+        else:
+            await handle_submission(message, ref, force=force, gallery_source="nhentai")
+            return
         lower = ref.lower()
         if ref.isdigit() or lower.startswith("jm") or "comic" in lower or "album" in lower or "photo" in lower or "http" in lower:
             await handle_submission(message, ref, force=force)

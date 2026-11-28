@@ -1,12 +1,33 @@
 import logging
+import re
 from html import escape
 from pathlib import Path
 
 from aiogram import Bot
 
 from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, manga_display_id
+from hentai_telegram.providers.reference import GALLERY_ID, parse_gallery_reference
 
 logger = logging.getLogger(__name__)
+
+
+def _original_work_url(manga: Manga, source: str) -> str | None:
+    source_id = str(manga.source_id).strip()
+    if source in {"jmcomic", "jm"}:
+        album_id = source_id[2:] if source_id.upper().startswith("JM") else source_id
+        if re.fullmatch(GALLERY_ID, album_id):
+            return f"https://18comic.vip/album/{album_id}/"
+    elif source in GALLERY_SOURCES:
+        reference = source_id if source == "nhentai" else next(
+            (chapter.source_id for chapter in manga.chapters), ""
+        )
+        try:
+            gallery_id, url = parse_gallery_reference(reference, source)
+        except ValueError:
+            return None
+        if gallery_id == source_id:
+            return url
+    return None
 
 
 def channel_post_link(channel_id: str, message_id: int) -> str:
@@ -60,24 +81,30 @@ class ChannelPublisher:
 
         target = int(self.channel_id) if self.channel_id.lstrip("-").isdigit() else self.channel_id
         raw_source = getattr(manga, "source", None) or "jmcomic"
-        if raw_source.lower() in ("jmcomic", "jm"):
+        source = raw_source.lower()
+        if source in {"jmcomic", "jm"}:
             source_name = "JMComic"
-        elif raw_source in GALLERY_SOURCES:
-            source_name = GALLERY_SOURCES[raw_source][0]
+        elif source in GALLERY_SOURCES:
+            source_name = GALLERY_SOURCES[source][0]
         else:
             source_name = raw_source
+
+        source_text = escape(source_name)
+        if source_url := _original_work_url(manga, source):
+            source_text = f'<a href="{escape(source_url, quote=True)}">{source_text}</a>'
+        source_line = f"📖 来源:{source_text}"
 
         authors_text = escape(", ".join(manga.authors) if manga.authors else "未知")
         tags_text = escape(", ".join(manga.tags[:15]) if manga.tags else "无")
         title_text = escape(manga.title)
-        source_id_text = escape(manga_display_id(raw_source, str(manga.source_id).strip()))
+        source_id_text = escape(manga_display_id(source, str(manga.source_id).strip()))
 
         caption_lines = [
             f"📚 <b>{title_text}</b>",
             f"📝 作者：{authors_text}",
             f"🏷 标签：{tags_text}",
             f"🆔 漫画 ID：<code>{source_id_text}</code>",
-            f"📖 来源:{escape(source_name)}",
+            source_line,
         ]
 
         # Chapter links in text (for multi-chapter manga)
@@ -110,18 +137,19 @@ class ChannelPublisher:
         safe_lines = []
         current_len = 0
         limit = 950
-        truncated = False
         for line in caption_lines:
-            if current_len + len(line) + 1 > limit and not truncated:
+            line_len = len(line) + 1
+            if current_len + line_len > limit:
+                if source_line not in safe_lines:
+                    safe_lines.append(source_line)
                 if manga.index_url:
                     idx_url = escape(manga.index_url, quote=True)
                     safe_lines.append(f'• <a href="{idx_url}">📑 更多章节详见全本目录...</a>')
                 else:
                     safe_lines.append("• ... (更多章节请在线阅读)")
-                truncated = True
                 break
             safe_lines.append(line)
-            current_len += len(line) + 1
+            current_len += line_len
 
         caption = "\n".join(safe_lines)
 
@@ -134,7 +162,7 @@ class ChannelPublisher:
 
         from aiogram.types import LinkPreviewOptions
         link_preview_options = LinkPreviewOptions(
-            is_disabled=False,
+            is_disabled=preview_url is None,
             url=preview_url,
             prefer_large_media=True,
             show_above_text=True,

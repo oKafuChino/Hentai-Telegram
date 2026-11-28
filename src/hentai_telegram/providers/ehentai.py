@@ -8,11 +8,11 @@ import aiohttp
 
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page, normalize_tags
+from hentai_telegram.providers.http_download import stage_downloads, stream_image
 from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_reference
-from hentai_telegram.storage.cbz import staged_pages, validate_image
 
 PAGE_PATH = re.compile(r"/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?", re.I)
-MEDIA_DOMAINS = (*GALLERY_HOSTS.values(), "ehgt.org", "hath.network")
+MEDIA_DOMAINS = (GALLERY_HOSTS["ehentai"], GALLERY_HOSTS["exhentai"], "ehgt.org", "hath.network")
 HTML_LIMIT = 4 * 1024 * 1024
 
 
@@ -211,35 +211,14 @@ class EHentaiProvider:
         if urlsplit(image_url).path.lower().endswith("/509.gif"):
             raise self._error("QUOTA", "图片配额已用完")
         async with self._get(session, image_url, referer=page_url) as response:
-            if response.content_length is not None and response.content_length > max_bytes:
-                raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
-            size = 0
-            with destination.open("wb") as file:
-                async for chunk in response.content.iter_chunked(65536):
-                    size += len(chunk)
-                    if size > max_bytes:
-                        raise JobError("SIZE_LIMIT", f"{self.name} 图片超出下载大小限制")
-                    file.write(chunk)
-        return size
+            return await stream_image(response, destination, max_bytes, self.name)
 
     async def download(self, page: Page, destination: Path, max_bytes: int):
         async with self._session() as session:
             await self._download(session, page, destination, max_bytes)
 
     async def download_batch(self, pages, stage, max_bytes, max_pixels, budget):
-        total = sum(p.stat().st_size for p in stage.iterdir() if p.is_file() and p.suffix != ".part")
         async with self._session() as session:
-            for page in pages:
-                for existing in staged_pages(stage, page.number):
-                    total -= existing.stat().st_size
-                    existing.unlink()
-                remaining = budget - total
-                if remaining <= 0:
-                    raise JobError("SIZE_LIMIT", f"{self.name} 任务超出下载大小限制")
-                partial = stage / f"{page.number:06d}.part"
-                try:
-                    total += await self._download(session, page, partial, min(max_bytes, remaining))
-                    ext = validate_image(partial, max_bytes, max_pixels)
-                    partial.replace(stage / f"{page.number:06d}{ext}")
-                finally:
-                    partial.unlink(missing_ok=True)
+            await stage_downloads(
+                self._download, session, pages, stage, max_bytes, max_pixels, budget, self.name,
+            )

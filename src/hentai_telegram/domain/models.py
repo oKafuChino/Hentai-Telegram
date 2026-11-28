@@ -4,7 +4,11 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-GALLERY_SOURCES = {"ehentai": ("E-Hentai", "EH"), "exhentai": ("ExHentai", "EX")}
+GALLERY_SOURCES = {
+    "ehentai": ("E-Hentai", "EH"),
+    "exhentai": ("ExHentai", "EX"),
+    "nhentai": ("nHentai", "NH"),
+}
 
 
 def manga_display_id(source: str, source_id: str) -> str:
