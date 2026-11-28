@@ -18,6 +18,7 @@ COMMANDS = (
     ("ex", "下载 ExHentai 画廊：/ex 链接"),
     ("eh", "下载公开 E-Hentai 画廊：/eh 链接"),
     ("nh", "下载 nHentai 画廊：/nh 123456"),
+    ("batch", "批量下载：/batch 后每行一个 ID 或链接"),
     ("del", "删除指定漫画：/del 123456"),
     ("list", "导出所有在库漫画 Excel 表格（调试）"),
     ("delall", "移除在库的所有内容（调试）"),

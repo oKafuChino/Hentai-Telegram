@@ -1,8 +1,11 @@
 import asyncio
+import json
 import logging
 import re
+import time
 from datetime import datetime
 from html import escape
+from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
@@ -19,13 +22,20 @@ from hentai_telegram.bot.access import parse_command
 from hentai_telegram.bot.commands import configure_commands
 from hentai_telegram.bot.presentation import (
     build_library_excel,
+    describe_batch,
     describe_manga,
     describe_task,
     format_library_summary,
 )
-from hentai_telegram.domain.errors import JobError
+from hentai_telegram.db.store import Store
+from hentai_telegram.domain.errors import JobError, SubmissionSkippedError
 from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id
-from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_reference
+from hentai_telegram.providers.reference import (
+    GALLERY_HOSTS,
+    looks_like_submission_reference,
+    parse_gallery_reference,
+    resolve_submission_reference,
+)
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.services.diagnostics import Diagnostics
 from hentai_telegram.services.tasks import TaskService
@@ -33,6 +43,29 @@ from hentai_telegram.services.tasks import TaskService
 logger = logging.getLogger(__name__)
 GALLERY_COMMANDS = {f"/{prefix.lower()}": source for source, (_, prefix) in GALLERY_SOURCES.items()}
 GALLERY_COMMANDS["/nhentai"] = "nhentai"
+FORCE_FLAGS = frozenset({"force", "-f", "--force", "强制"})
+MAX_BATCH_ITEMS = 100
+BATCH_PROMPT_TTL_SECONDS = 600
+
+
+def parse_batch_lines(text: str) -> tuple[list[tuple[str, bool]], bool]:
+    """Parse newline-separated batch entries and per-line/global force flags."""
+    items: list[tuple[str, bool]] = []
+    batch_force = False
+    for raw_line in (text or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        tokens = stripped.split()
+        if all(token.lower() in FORCE_FLAGS for token in tokens):
+            batch_force = True
+            continue
+        line_force = any(token.lower() in FORCE_FLAGS for token in tokens)
+        ref_tokens = [token for token in tokens if token.lower() not in FORCE_FLAGS]
+        items.append((" ".join(ref_tokens), line_force))
+    if batch_force:
+        items = [(ref, True) for ref, _ in items]
+    return items, batch_force
 
 
 def _safe_error(exc: BaseException) -> str:
@@ -101,6 +134,26 @@ def create_dispatcher(
     router = Router()
     router.message.outer_middleware(AdminAuthorization(allowed_user_ids))
     router.callback_query.outer_middleware(AdminAuthorization(allowed_user_ids))
+    pending_batch: dict[tuple[int, int], dict[str, Any]] = {}
+
+    def _pop_pending_batch(chat_id: int, user_id: int) -> dict[str, Any] | None:
+        now = time.monotonic()
+        for key in [k for k, v in pending_batch.items() if v["expires_at"] < now]:
+            pending_batch.pop(key, None)
+        return pending_batch.pop((chat_id, user_id), None)
+
+    class BatchPromptReset(BaseMiddleware):
+        async def __call__(self, handler, event, data):
+            text = getattr(event, "text", "") or ""
+            command, _, _ = parse_command(text)
+            if command.startswith("/") and command not in {"/batch", "/cancel"}:
+                chat = getattr(event, "chat", None)
+                user = getattr(event, "from_user", None)
+                if chat and user:
+                    pending_batch.pop((chat.id, user.id), None)
+            return await handler(event, data)
+
+    router.message.middleware(BatchPromptReset())
 
     @router.message(Command("start", "help"))
     async def start_handler(message: Message):
@@ -113,6 +166,7 @@ def create_dispatcher(
             "• <code>/ex &lt;画廊链接&gt;</code>：将 ExHentai 画廊入库并发布到频道\n"
             "• <code>/eh &lt;画廊链接&gt;</code>：将公开的 E-Hentai 画廊入库并发布到频道\n"
             "• <code>/nh &lt;ID或画廊链接&gt;</code>：下载 nHentai 画廊并发布到频道\n"
+            "• <code>/batch</code>：批量下载，输入指令后每行一个车牌号或链接（支持多图源混用）\n"
             "• <code>/del &lt;ID或链接&gt;</code>：删除漫画（清理缓存、R2存储、Telegraph页面与频道消息）\n"
             "• <code>/tasks</code>：查看正在处理和排队的任务\n"
             "• <code>/cancel &lt;任务ID&gt;</code>：取消指定任务\n"
@@ -123,7 +177,7 @@ def create_dispatcher(
             "🛠 <b>调试指令</b>：\n"
             "• <code>/list</code>：导出所有在库漫画信息的 Excel 表格\n"
             "• <code>/delall</code>：移除在库的所有内容\n\n"
-            "💡 <b>提示</b>：在私聊中直接发送漫画数字 ID 或链接，机器人将自动为您入队！"
+            "💡 <b>提示</b>：在私聊中直接发送漫画数字 ID 或链接（支持换行每行一条批量粘贴），机器人将自动为您入队！"
         )
         await message.answer(text, parse_mode="HTML")
 
@@ -198,7 +252,11 @@ def create_dispatcher(
     @router.message(Command("cancel"))
     async def cancel_command_handler(message: Message):
         _, _, arg = parse_command(message.text or "")
+        pending = _pop_pending_batch(message.chat.id, message.from_user.id)
         if not arg.strip():
+            if pending is not None:
+                await message.answer("✅ 已退出批量下载输入模式。", parse_mode="HTML")
+                return
             await message.answer("请输入任务 ID，例如：<code>/cancel 12345678</code>", parse_mode="HTML")
             return
         task_id = arg.strip()
@@ -347,6 +405,18 @@ def create_dispatcher(
         except Exception as exc:  # noqa: BLE001
             await query.answer(f"取消失败: {_safe_error(exc)}"[:200], show_alert=True)
 
+    @router.callback_query(F.data.startswith("batch_cancel:"))
+    async def batch_cancel_callback(query: CallbackQuery):
+        batch_id = query.data.split(":", 1)[1]
+        try:
+            count = service.cancel_batch(batch_id, query.from_user.id)
+            if count:
+                await query.answer(f"已请求取消 {count} 个未完成任务", show_alert=True)
+            else:
+                await query.answer("当前批次已无待取消任务", show_alert=True)
+        except Exception as exc:  # noqa: BLE001
+            await query.answer(f"取消失败: {_safe_error(exc)}"[:200], show_alert=True)
+
     @router.callback_query(F.data.startswith("retry:"))
     async def retry_callback(query: CallbackQuery):
         task_id = query.data.split(":", 1)[1]
@@ -392,47 +462,270 @@ def create_dispatcher(
             logger.exception("submit_error gallery_source=%s", gallery_source)
             await reply.edit_text("❌ <b>提交失败</b>\n系统暂时无法提交任务，请稍后重试。", parse_mode="HTML")
 
+    async def handle_batch_submission(
+        message: Message,
+        items: list[tuple[str, bool]],
+        *,
+        force: bool = False,
+        gallery_source: str | None = None,
+    ):
+        total = len(items)
+        if total > MAX_BATCH_ITEMS:
+            await message.answer(
+                f"❌ <b>批量数量超出上限</b>\n单次最多支持 {MAX_BATCH_ITEMS} 条，当前共 {total} 条，请分批发送。",
+                parse_mode="HTML",
+            )
+            return
+
+        reply = await message.answer(
+            f"⏳ 正在解析并批量提交 <b>{total}</b> 个任务 (0/{total})...",
+            parse_mode="HTML",
+        )
+        domains = service.domains if isinstance(getattr(service, "domains", None), tuple) else ()
+        batch_items: list[dict[str, Any]] = []
+        tasks_by_id: dict[str, dict[str, Any]] = {}
+        seen_keys: set[tuple[str, str]] = set()
+        queued_keys: set[tuple[str, str]] = set()
+        last_progress_edit = time.monotonic()
+
+        for idx, (raw_ref, item_force) in enumerate(items, 1):
+            effective_force = force or item_force
+            try:
+                target_source, source_id, canonical_ref = resolve_submission_reference(
+                    raw_ref,
+                    gallery_source=gallery_source,
+                    domains=domains,
+                )
+            except ValueError as exc:
+                batch_items.append({
+                    "raw": raw_ref[:120],
+                    "source": gallery_source or "",
+                    "source_id": "",
+                    "title": "",
+                    "state": "failed",
+                    "task_id": None,
+                    "reason": str(exc)[:200],
+                })
+            else:
+                dedup_key = (target_source, source_id)
+                if dedup_key in seen_keys and (dedup_key in queued_keys or not effective_force):
+                    batch_items.append({
+                        "raw": raw_ref[:120],
+                        "source": target_source,
+                        "source_id": source_id,
+                        "title": "",
+                        "state": "skipped",
+                        "task_id": None,
+                        "reason": "批内重复，已跳过",
+                    })
+                else:
+                    seen_keys.add(dedup_key)
+                    submission = {
+                        "reference": canonical_ref,
+                        "user_id": message.from_user.id,
+                        "chat_id": message.chat.id,
+                        "message_id": None,
+                        "force": effective_force,
+                    }
+                    try:
+                        if target_source in GALLERY_SOURCES:
+                            task = await service.download_gallery(**submission, source=target_source)
+                        else:
+                            task = await service.download(**submission)
+                        snap = json.loads(task["snapshot"]) if isinstance(task["snapshot"], str) else task["snapshot"]
+                        tasks_by_id[task["id"]] = task
+                        queued_keys.add(dedup_key)
+                        batch_items.append({
+                            "raw": raw_ref[:120],
+                            "source": snap.get("source", target_source),
+                            "source_id": str(snap.get("source_id", source_id)),
+                            "title": str(snap.get("title", ""))[:200],
+                            "state": "queued",
+                            "task_id": task["id"],
+                            "reason": "",
+                        })
+                    except SubmissionSkippedError as exc:
+                        batch_items.append({
+                            "raw": raw_ref[:120],
+                            "source": target_source,
+                            "source_id": source_id,
+                            "title": "",
+                            "state": "skipped",
+                            "task_id": None,
+                            "reason": str(exc)[:200],
+                        })
+                    except (JobError, ValueError) as exc:
+                        if isinstance(exc, JobError):
+                            logger.warning(
+                                "batch_submit_failed source=%s stage=metadata code=%s",
+                                target_source,
+                                exc.code,
+                            )
+                        msg_str = str(exc)
+                        is_skip = isinstance(exc, ValueError) and any(
+                            marker in msg_str for marker in ("已完成并发布到频道", "已有正在处理的任务")
+                        )
+                        batch_items.append({
+                            "raw": raw_ref[:120],
+                            "source": target_source,
+                            "source_id": source_id,
+                            "title": "",
+                            "state": "skipped" if is_skip else "failed",
+                            "task_id": None,
+                            "reason": msg_str[:200],
+                        })
+                    except Exception:
+                        logger.exception("batch_submit_error source=%s", target_source)
+                        batch_items.append({
+                            "raw": raw_ref[:120],
+                            "source": target_source,
+                            "source_id": source_id,
+                            "title": "",
+                            "state": "failed",
+                            "task_id": None,
+                            "reason": "系统暂时无法提交任务，请稍后重试",
+                        })
+
+            if idx < total and time.monotonic() - last_progress_edit >= 1.5:
+                queued_so_far = sum(1 for entry in batch_items if entry["state"] == "queued")
+                skipped_so_far = sum(1 for entry in batch_items if entry["state"] == "skipped")
+                failed_so_far = sum(1 for entry in batch_items if entry["state"] == "failed")
+                try:
+                    await reply.edit_text(
+                        f"⏳ 正在解析并批量提交任务 ({idx}/{total})...\n"
+                        f"• 已入队：{queued_so_far} | 跳过：{skipped_so_far} | 失败：{failed_so_far}",
+                        parse_mode="HTML",
+                    )
+                except TelegramRetryAfter as exc:
+                    await asyncio.sleep(min(exc.retry_after, 10))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("batch_progress_edit_skipped error=%s", exc)
+                last_progress_edit = time.monotonic()
+
+        store = getattr(service, "store", None)
+        if isinstance(store, Store):
+            queued_ids = [entry["task_id"] for entry in batch_items if entry.get("task_id")]
+            if queued_ids:
+                tasks_by_id = store.get_tasks_by_ids(queued_ids)
+
+        text, has_active = describe_batch(batch_items, tasks_by_id, channel_id)
+        markup = None
+        if isinstance(store, Store) and has_active:
+            batch_row = store.create_batch(
+                user_id=message.from_user.id,
+                chat_id=message.chat.id,
+                message_id=reply.message_id,
+                items=batch_items,
+                completed=False,
+            )
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="⏹ 取消本批剩余任务",
+                        callback_data=f"batch_cancel:{batch_row['id']}",
+                    )
+                ]]
+            )
+
+        try:
+            await reply.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(min(exc.retry_after, 30))
+            await reply.edit_text(text, reply_markup=markup, parse_mode="HTML")
+
+    @router.message(Command("batch"))
+    async def batch_handler(message: Message):
+        _, _, arg = parse_command(message.text or "")
+        _pop_pending_batch(message.chat.id, message.from_user.id)
+        items, batch_force = parse_batch_lines(arg)
+        if not items:
+            pending_batch[(message.chat.id, message.from_user.id)] = {
+                "force": batch_force,
+                "expires_at": time.monotonic() + BATCH_PROMPT_TTL_SECONDS,
+            }
+            force_note = "\n⚡ 当前已开启 <b>强制重下 (force)</b> 模式。" if batch_force else ""
+            await message.answer(
+                "📦 <b>批量下载</b>\n\n"
+                "请发送要下载的车牌号或链接，<b>每行一个</b>（支持 JM / EX / EH / NH 混用）：\n"
+                "<code>123456\n"
+                "JM234567\n"
+                "NH654321\n"
+                "https://nhentai.net/g/654321/\n"
+                "https://exhentai.org/g/123456/0123456789/\n"
+                "https://e-hentai.org/g/123456/0123456789/</code>\n\n"
+                "💡 也可直接在 <code>/batch</code> 后换行输入；在单行或末尾单独一行加 <code>force</code> 可强制重下。\n"
+                f"发送 <code>/cancel</code> 可退出批量输入模式。{force_note}",
+                parse_mode="HTML",
+            )
+            return
+        await handle_batch_submission(message, items, force=batch_force, gallery_source=None)
+
     @router.message(Command("jm", "download", *(command[1:] for command in GALLERY_COMMANDS)))
     async def download_command_handler(message: Message):
         command, _, arg = parse_command(message.text or "")
         gallery_source = GALLERY_COMMANDS.get(command)
-        if not arg.strip():
+        items, batch_force = parse_batch_lines(arg)
+        if not items:
             if gallery_source == "nhentai":
-                usage = f"请输入 nHentai 画廊 ID 或链接，例如：\n<code>{command} 123456</code>"
+                usage = (
+                    f"请输入 nHentai 画廊 ID 或链接，例如：\n<code>{command} 123456</code>\n"
+                    f"支持换行每行一个批量输入，或使用 <code>/batch</code> 混用多个图源。"
+                )
             elif gallery_source:
                 name, _ = GALLERY_SOURCES[gallery_source]
                 host = GALLERY_HOSTS[gallery_source]
-                usage = f"请输入 {name} 画廊链接，例如：\n<code>{command} https://{host}/g/123456/0123456789/</code>"
+                usage = (
+                    f"请输入 {name} 画廊链接，例如：\n<code>{command} https://{host}/g/123456/0123456789/</code>\n"
+                    f"支持换行每行一个批量输入，或使用 <code>/batch</code> 混用多个图源。"
+                )
             else:
-                usage = "请输入漫画 ID 或链接，例如：\n<code>/jm 123456</code>\n如需强制重新抓取已完成的漫画：\n<code>/jm 123456 force</code>"
+                usage = (
+                    "请输入漫画 ID 或链接，例如：\n<code>/jm 123456</code>\n"
+                    "如需强制重新抓取已完成的漫画：\n<code>/jm 123456 force</code>\n"
+                    "支持换行每行一个批量输入，或使用 <code>/batch</code> 混用多个图源。"
+                )
             await message.answer(usage, parse_mode="HTML")
             return
-        parts = arg.strip().split()
-        force = False
-        ref_tokens = []
-        for p in parts:
-            if p.lower() in ("force", "-f", "--force", "强制"):
-                force = True
-            else:
-                ref_tokens.append(p)
-        ref = " ".join(ref_tokens) if ref_tokens else parts[0]
-        await handle_submission(message, ref, force=force, gallery_source=gallery_source)
+        if len(items) > 1:
+            batch_source = gallery_source or "jmcomic"
+            await handle_batch_submission(message, items, force=batch_force, gallery_source=batch_source)
+            return
+        ref, item_force = items[0]
+        await handle_submission(message, ref, force=batch_force or item_force, gallery_source=gallery_source)
 
     @router.message(F.text)
     async def text_handler(message: Message):
         text = (message.text or "").strip()
         if text.startswith("/"):
+            _pop_pending_batch(message.chat.id, message.from_user.id)
+            return
+        pending = _pop_pending_batch(message.chat.id, message.from_user.id)
+        items, batch_force = parse_batch_lines(text)
+        if pending is not None:
+            if not items:
+                await message.answer(
+                    "❌ 未识别到漫画 ID 或链接。\n请重新发送 <code>/batch</code> 开始批量下载，或直接输入每行一个 ID/链接。",
+                    parse_mode="HTML",
+                )
+                return
+            await handle_batch_submission(
+                message,
+                items,
+                force=batch_force or bool(pending.get("force")),
+                gallery_source=None,
+            )
+            return
+
+        if len(items) > 1:
+            if any(looks_like_submission_reference(ref) for ref, _ in items):
+                await handle_batch_submission(message, items, force=batch_force, gallery_source=None)
+            return
+
+        if not items:
             return
         # If admin pastes a number or supported url in private chat
-        parts = text.split()
-        force = False
-        ref_tokens = []
-        for p in parts:
-            if p.lower() in ("force", "-f", "--force", "强制"):
-                force = True
-            else:
-                ref_tokens.append(p)
-        ref = " ".join(ref_tokens) if ref_tokens else text
+        ref, item_force = items[0]
+        force = batch_force or item_force
         for gallery_source in GALLERY_SOURCES:
             try:
                 parse_gallery_reference(ref, gallery_source, allow_id=False)
@@ -453,6 +746,7 @@ def create_dispatcher(
 async def progress_updater(bot: Bot, store, channel_id: str):
     """Background task to update progress messages in admin chats."""
     last_text: dict[str, str] = {}
+    last_batch_text: dict[str, str] = {}
     completed_tasks: set[str] = set()
 
     while True:
@@ -504,6 +798,56 @@ async def progress_updater(bot: Bot, store, channel_id: str):
                         except Exception:
                             pass
                     completed_tasks.add(task["id"])
+
+            # 3. Update active batch summary messages
+            active_batches = store.active_batches(limit=20) if hasattr(store, "active_batches") else []
+            for batch in active_batches:
+                if not batch.get("message_id") or not batch.get("chat_id"):
+                    store.mark_batch_completed(batch["id"])
+                    continue
+                items = json.loads(batch["items"]) if isinstance(batch["items"], str) else batch["items"]
+                task_ids = [item["task_id"] for item in items if item.get("task_id")]
+                tasks_by_id = store.get_tasks_by_ids(task_ids)
+                text, has_active = describe_batch(items, tasks_by_id, channel_id)
+                markup = (
+                    InlineKeyboardMarkup(
+                        inline_keyboard=[[
+                            InlineKeyboardButton(
+                                text="⏹ 取消本批剩余任务",
+                                callback_data=f"batch_cancel:{batch['id']}",
+                            )
+                        ]]
+                    )
+                    if has_active
+                    else None
+                )
+                render_key = f"{int(has_active)}:{text}"
+                if last_batch_text.get(batch["id"]) != render_key:
+                    try:
+                        await bot.edit_message_text(
+                            text=text,
+                            chat_id=batch["chat_id"],
+                            message_id=batch["message_id"],
+                            reply_markup=markup,
+                            parse_mode="HTML",
+                        )
+                        last_batch_text[batch["id"]] = render_key
+                    except TelegramRetryAfter as exc:
+                        await asyncio.sleep(min(exc.retry_after, 30))
+                        break
+                    except TelegramBadRequest as exc:
+                        err_low = str(exc).lower()
+                        if "message is not modified" in err_low:
+                            last_batch_text[batch["id"]] = render_key
+                        elif "message to edit not found" in err_low:
+                            store.mark_batch_completed(batch["id"])
+                            last_batch_text.pop(batch["id"], None)
+                            continue
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("batch_updater_edit_failed batch=%s error=%s", batch["id"], exc)
+                if not has_active and last_batch_text.get(batch["id"]) == render_key:
+                    store.mark_batch_completed(batch["id"])
+                    last_batch_text.pop(batch["id"], None)
         except Exception as exc:
             logger.warning("progress_updater_exception: %s", exc)
 

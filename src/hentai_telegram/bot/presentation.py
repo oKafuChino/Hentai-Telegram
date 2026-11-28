@@ -2,7 +2,7 @@ import io
 import json
 import re
 from datetime import datetime
-from html import escape
+from html import escape, unescape
 from typing import Any
 
 from openpyxl import Workbook
@@ -138,6 +138,189 @@ def describe_task(task: dict, channel_id: str | int = "") -> str:
         f"🔖 任务编号：<code>{escape(str(task['id']))}</code>",
     ])
     return "\n".join(lines)
+
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_BATCH_STATUS_EMOJI = {
+    "QUEUED": "⏳",
+    "DOWNLOADING": "📥",
+    "UPLOADING": "☁️",
+    "PUBLISHING": "📢",
+    "RETRY_WAIT": "🔄",
+    "PAUSED_DISK": "⏸",
+    "CANCEL_REQUESTED": "⏳",
+    "COMPLETED": "✅",
+    "FAILED": "❌",
+    "CANCELLED": "🚫",
+}
+
+
+def _single_line_field(value: str, limit: int, default: str = "未知") -> str:
+    cleaned = " ".join(str(value or "").split())
+    return _bound_field(cleaned, limit, default)
+
+
+def _fits_telegram_html(text: str, max_utf16: int = 3800, max_html: int = 4000) -> bool:
+    if len(text) > max_html:
+        return False
+    plain = unescape(_HTML_TAG_RE.sub("", text))
+    return len(plain.encode("utf-16-le")) // 2 <= max_utf16
+
+
+def describe_batch(
+    items: list[dict],
+    tasks_by_id: dict[str, dict],
+    channel_id: str | int = "",
+) -> tuple[str, bool]:
+    """Render a bounded HTML batch status summary and return (html_text, has_active)."""
+    total = len(items)
+    queued_total = 0
+    skipped_total = 0
+    submit_failed_total = 0
+
+    completed_count = 0
+    active_count = 0
+    failed_task_count = 0
+    cancelled_count = 0
+    deleted_count = 0
+
+    channel_str = str(channel_id).strip() if channel_id is not None else ""
+    rendered_entries: list[tuple[int, int, str]] = []
+
+    for idx, item in enumerate(items, 1):
+        state = item.get("state")
+        if state == "skipped":
+            skipped_total += 1
+            label = (
+                manga_display_id(item["source"], str(item["source_id"]))
+                if item.get("source") and item.get("source_id")
+                else str(item.get("raw") or "")
+            )
+            reason = _single_line_field(str(item.get("reason") or "已跳过"), 60, "已跳过")
+            line = f"{idx}. ⏭ <code>{_single_line_field(label, 40, '?')}</code> — {reason}"
+            rendered_entries.append((2, idx, line))
+            continue
+
+        if state == "failed":
+            submit_failed_total += 1
+            label = (
+                manga_display_id(item["source"], str(item["source_id"]))
+                if item.get("source") and item.get("source_id")
+                else str(item.get("raw") or "")
+            )
+            reason = _single_line_field(str(item.get("reason") or "提交失败"), 60, "提交失败")
+            line = f"{idx}. ❌ <code>{_single_line_field(label, 40, '?')}</code> — {reason}"
+            rendered_entries.append((0, idx, line))
+            continue
+
+        queued_total += 1
+        task_id = str(item.get("task_id") or "")
+        task = tasks_by_id.get(task_id)
+        source = (task or {}).get("source") or item.get("source") or "jmcomic"
+        source_id = str((task or {}).get("jm_id") or item.get("source_id") or "")
+        display_id = manga_display_id(source, source_id) if source_id else str(item.get("raw") or "")
+        id_html = f"<code>{_single_line_field(display_id, 24, '?')}</code>"
+
+        raw_title = (task or {}).get("title") or item.get("title") or ""
+        if not raw_title and task and task.get("snapshot"):
+            try:
+                snap = json.loads(task["snapshot"]) if isinstance(task["snapshot"], str) else task["snapshot"]
+                raw_title = snap.get("title") or ""
+            except (TypeError, ValueError, json.JSONDecodeError):
+                raw_title = ""
+        title_part = f" 《{_single_line_field(str(raw_title), 32)}》" if str(raw_title).strip() else ""
+
+        if task is None:
+            deleted_count += 1
+            line = f"{idx}. 🗑 {id_html}{title_part} — 任务记录已清理"
+            rendered_entries.append((2, idx, line))
+            continue
+
+        status = str(task.get("status") or "QUEUED")
+        if status == "COMPLETED":
+            completed_count += 1
+            if task.get("channel_message_id") and channel_str:
+                link = channel_post_link(channel_str, task["channel_message_id"])
+                detail = f'<a href="{escape(link, quote=True)}">查看频道推文</a>'
+            else:
+                detail = "已发布到频道"
+            line = f"{idx}. ✅ {id_html}{title_part} — {detail}"
+            rendered_entries.append((2, idx, line))
+        elif status == "FAILED":
+            failed_task_count += 1
+            err = _single_line_field(str(task.get("error") or "任务失败"), 60, "任务失败")
+            line = f"{idx}. ❌ {id_html}{title_part} — {err}"
+            rendered_entries.append((0, idx, line))
+        elif status == "CANCELLED":
+            cancelled_count += 1
+            line = f"{idx}. 🚫 {id_html}{title_part} — 已取消"
+            rendered_entries.append((2, idx, line))
+        else:
+            active_count += 1
+            emoji = _BATCH_STATUS_EMOJI.get(status, "⏳")
+            if status == "QUEUED" and task_id:
+                detail = f"排队中 (<code>{escape(task_id[:8])}</code>)"
+            else:
+                detail = _single_line_field(
+                    str(task.get("progress") or STATUS.get(status, status)),
+                    60,
+                    STATUS.get(status, status),
+                )
+            priority = 1 if status == "QUEUED" else 0
+            line = f"{idx}. {emoji} {id_html}{title_part} — {detail}"
+            rendered_entries.append((priority, idx, line))
+
+    has_active = active_count > 0
+    if has_active:
+        heading = "📦 <b>批量下载任务进行中</b>"
+    elif queued_total > 0 and completed_count == queued_total and failed_task_count == 0 and cancelled_count == 0:
+        heading = "✅ <b>批量下载全部完成</b>"
+    elif queued_total == 0:
+        heading = "📦 <b>批量下载提交完成</b>"
+    else:
+        heading = "📦 <b>批量下载任务已结束</b>"
+
+    submit_parts = [f"共 {total} 条", f"入队 {queued_total}"]
+    if skipped_total:
+        submit_parts.append(f"跳过 {skipped_total}")
+    if submit_failed_total:
+        submit_parts.append(f"提交失败 {submit_failed_total}")
+
+    header_lines = [heading, "", f"• <b>提交统计</b>：{' | '.join(submit_parts)}"]
+    if queued_total > 0:
+        exec_parts = [f"已完成 {completed_count}/{queued_total}"]
+        if active_count:
+            exec_parts.append(f"进行/排队 {active_count}")
+        if failed_task_count:
+            exec_parts.append(f"执行失败 {failed_task_count}")
+        if cancelled_count:
+            exec_parts.append(f"已取消 {cancelled_count}")
+        if deleted_count:
+            exec_parts.append(f"已清理 {deleted_count}")
+        header_lines.append(f"• <b>执行进度</b>：{' | '.join(exec_parts)}")
+
+    header_block = "\n".join(header_lines)
+    all_lines = [line for _, _, line in rendered_entries]
+    full_text = f"{header_block}\n\n" + "\n".join(all_lines) if all_lines else header_block
+    if _fits_telegram_html(full_text):
+        return full_text, has_active
+
+    chosen: list[tuple[int, str]] = []
+    for _, idx, line in sorted(rendered_entries, key=lambda entry: (entry[0], entry[1])):
+        trial = sorted([*chosen, (idx, line)], key=lambda entry: entry[0])
+        omitted = total - len(trial)
+        footer = f"\n\n<i>…另有 {omitted} 项未展开，请使用 /tasks 或 /list 查看</i>" if omitted > 0 else ""
+        candidate = f"{header_block}\n\n" + "\n".join(entry[1] for entry in trial) + footer
+        if _fits_telegram_html(candidate):
+            chosen.append((idx, line))
+
+    if not chosen:
+        return f"{header_block}\n\n<i>（条目过多，请使用 /tasks 或 /list 查看详情）</i>", has_active
+
+    chosen.sort(key=lambda entry: entry[0])
+    omitted = total - len(chosen)
+    footer = f"\n\n<i>…另有 {omitted} 项未展开，请使用 /tasks 或 /list 查看</i>" if omitted > 0 else ""
+    return f"{header_block}\n\n" + "\n".join(entry[1] for entry in chosen) + footer, has_active
 
 
 def format_library_summary(mangas: list[dict]) -> str:

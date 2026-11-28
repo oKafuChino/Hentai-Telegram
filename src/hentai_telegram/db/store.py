@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+from hentai_telegram.domain.errors import SubmissionSkippedError
 from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page, normalize_tags
 
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
@@ -149,6 +150,22 @@ class Store:
                 db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_manga ON tasks(manga_id) WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')")
                 db.execute("CREATE INDEX IF NOT EXISTS ready_tasks ON tasks(status, next_at)")
                 db.execute("PRAGMA user_version=20")
+        if version < 21:
+            with self.transaction() as db:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS batches (
+                        id TEXT PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        chat_id INTEGER NOT NULL,
+                        message_id INTEGER,
+                        items TEXT NOT NULL,
+                        completed INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    )
+                """)
+                db.execute("CREATE INDEX IF NOT EXISTS active_batches_idx ON batches(completed, created_at)")
+                db.execute("PRAGMA user_version=21")
 
     def close(self):
         self.connection.close()
@@ -203,9 +220,9 @@ class Store:
                         command = f"/nh {source_id} force"
                     else:
                         command = f"/{gallery[1].lower()} <链接> force" if gallery else "/jm <ID> force"
-                    raise ValueError(f"该漫画已完成并发布到频道。如需强制重新抓取发布，请使用：{command}")
+                    raise SubmissionSkippedError(f"该漫画已完成并发布到频道。如需强制重新抓取发布，请使用：{command}")
                 return
-            raise ValueError(f"该漫画已有正在处理的任务 (状态: {row['status']})")
+            raise SubmissionSkippedError(f"该漫画已有正在处理的任务 (状态: {row['status']})")
 
     def submit(
         self,
@@ -229,7 +246,7 @@ class Store:
                     (manga_id,),
                 ).fetchone()
                 if active:
-                    raise ValueError(f"该漫画已有正在处理的任务 (状态: {active['status']})")
+                    raise SubmissionSkippedError(f"该漫画已有正在处理的任务 (状态: {active['status']})")
                 if force:
                     db.execute(
                         "UPDATE manga SET title=?, authors=?, tags=?, cover_url=?, index_url=NULL WHERE id=?",
@@ -326,7 +343,7 @@ class Store:
         row = self.connection.execute(
             """SELECT * FROM tasks
                WHERE status='QUEUED' OR (status='RETRY_WAIT' AND next_at <= ?)
-               ORDER BY created_at ASC LIMIT 1""",
+               ORDER BY created_at ASC, rowid ASC LIMIT 1""",
             (now,),
         ).fetchone()
         return dict(row) if row else None
@@ -389,7 +406,7 @@ class Store:
             f"""SELECT t.*, m.title, m.source, m.source_id as jm_id FROM tasks t
                 JOIN manga m ON m.id = t.manga_id
                 {where}
-                ORDER BY t.created_at DESC LIMIT ?""",
+                ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?""",
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -490,3 +507,59 @@ class Store:
             db.execute("DELETE FROM manga WHERE id=?", (manga_id,))
 
             return manga_data
+
+    def create_batch(
+        self,
+        user_id: int,
+        chat_id: int,
+        message_id: int | None,
+        items: list[dict],
+        *,
+        completed: bool = False,
+    ) -> dict:
+        batch_id = uuid.uuid4().hex
+        now = time.time()
+        payload = json.dumps(items, ensure_ascii=False)
+        with self.transaction() as db:
+            db.execute(
+                "INSERT INTO batches(id, user_id, chat_id, message_id, items, completed, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (batch_id, user_id, chat_id, message_id, payload, int(completed), now, now),
+            )
+            return dict(db.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone())
+
+    def get_batch(self, batch_id: str) -> dict | None:
+        row = self.connection.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
+        return dict(row) if row else None
+
+    def active_batches(self, limit: int = 20) -> list[dict]:
+        rows = self.connection.execute(
+            "SELECT * FROM batches WHERE completed=0 ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_batch_completed(self, batch_id: str):
+        now = time.time()
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE batches SET completed=1, updated_at=? WHERE id=?",
+                (now, batch_id),
+            )
+
+    def clear_batches(self) -> int:
+        with self.transaction() as db:
+            return db.execute("DELETE FROM batches").rowcount
+
+    def get_tasks_by_ids(self, task_ids: list[str] | tuple[str, ...]) -> dict[str, dict]:
+        clean_ids = [tid for tid in dict.fromkeys(task_ids) if tid]
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        rows = self.connection.execute(
+            f"""SELECT t.*, m.title, m.source, m.source_id as jm_id FROM tasks t
+                LEFT JOIN manga m ON m.id = t.manga_id
+                WHERE t.id IN ({placeholders})""",
+            clean_ids,
+        ).fetchall()
+        return {row["id"]: dict(row) for row in rows}

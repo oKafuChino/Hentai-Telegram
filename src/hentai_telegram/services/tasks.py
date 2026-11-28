@@ -158,10 +158,14 @@ class TaskService:
             except ValueError:
                 continue
         else:
-            source_id = parse_reference(reference, self.domains)
-            manga = await self.provider.get_manga(source_id)
-            self.authorize(user_id)
-            return manga
+            if re.fullmatch(r"nh[1-9][0-9]{0,15}", reference.strip(), re.IGNORECASE):
+                source = "nhentai"
+                _, gallery_url = parse_gallery_reference(reference, source, allow_id=True)
+            else:
+                source_id = parse_reference(reference, self.domains)
+                manga = await self.provider.get_manga(source_id)
+                self.authorize(user_id)
+                return manga
 
         provider = self.gallery_providers[source]
         if provider is None:
@@ -231,6 +235,24 @@ class TaskService:
     def cancel(self, task_id: str, user_id: int):
         self.authorize(user_id)
         self.store.request_cancel(task_id, user_id)
+
+    def cancel_batch(self, batch_id: str, user_id: int) -> int:
+        self.authorize(user_id)
+        batch = self.store.get_batch(batch_id)
+        if not batch:
+            raise ValueError("批量任务记录不存在或已清理")
+        items = json.loads(batch["items"]) if isinstance(batch["items"], str) else batch["items"]
+        cancelled = 0
+        for item in items:
+            task_id = item.get("task_id")
+            if not task_id:
+                continue
+            task = self.store.get(task_id)
+            if not task or task["status"] in TERMINAL or task["status"] == "CANCEL_REQUESTED":
+                continue
+            self.store.request_cancel(task_id, user_id)
+            cancelled += 1
+        return cancelled
 
     def retry(self, task_id: str, user_id: int) -> dict:
         self.authorize(user_id)
@@ -364,6 +386,7 @@ class TaskService:
 
             if storage_root:
                 totals["deleted_local_files"] += _clear_storage_subdirs(Path(storage_root).resolve())
+            self.store.clear_batches()
             return totals
         finally:
             self._deleting_all = False
