@@ -1,22 +1,28 @@
 import asyncio
 import logging
 import re
+from datetime import datetime
 from html import escape
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    LinkPreviewOptions,
     Message,
 )
 
 from hentai_telegram.bot.access import parse_command
 from hentai_telegram.bot.commands import configure_commands
-from hentai_telegram.bot.presentation import describe_manga, describe_task, format_library_list
+from hentai_telegram.bot.presentation import (
+    build_library_excel,
+    describe_manga,
+    describe_task,
+    format_library_summary,
+)
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id
 from hentai_telegram.providers.reference import GALLERY_HOSTS, parse_gallery_reference
@@ -115,7 +121,7 @@ def create_dispatcher(
             "• <code>/status</code>：查看系统运行状态与任务统计\n"
             "• <code>/logs</code>：查看最近系统日志\n\n"
             "🛠 <b>调试指令</b>：\n"
-            "• <code>/list</code>：输出所有在库的漫画信息\n"
+            "• <code>/list</code>：导出所有在库漫画信息的 Excel 表格\n"
             "• <code>/delall</code>：移除在库的所有内容\n\n"
             "💡 <b>提示</b>：在私聊中直接发送漫画数字 ID 或链接，机器人将自动为您入队！"
         )
@@ -266,21 +272,31 @@ def create_dispatcher(
     async def list_command_handler(message: Message):
         try:
             mangas = service.list_library(message.from_user.id)
-            chunks = format_library_list(mangas, channel_id=channel_id)
-            no_preview = LinkPreviewOptions(is_disabled=True)
-            for idx, chunk in enumerate(chunks):
-                if idx > 0:
-                    await asyncio.sleep(0.05)
-                try:
-                    await message.answer(chunk, parse_mode="HTML", link_preview_options=no_preview)
-                except TelegramRetryAfter as exc:
-                    await asyncio.sleep(min(exc.retry_after, 30))
-                    await message.answer(chunk, parse_mode="HTML", link_preview_options=no_preview)
+            if not mangas:
+                await message.answer("📭 当前在库暂无任何漫画。", parse_mode="HTML")
+                return
+
+            excel_bytes = await asyncio.to_thread(build_library_excel, mangas, channel_id=channel_id)
+            filename = f"manga_library_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+            caption = format_library_summary(mangas)
+            try:
+                await message.answer_document(
+                    document=BufferedInputFile(excel_bytes, filename=filename),
+                    caption=caption,
+                    parse_mode="HTML",
+                )
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(min(exc.retry_after, 30))
+                await message.answer_document(
+                    document=BufferedInputFile(excel_bytes, filename=filename),
+                    caption=caption,
+                    parse_mode="HTML",
+                )
         except ValueError as exc:
             await message.answer(f"❌ <b>查询失败</b>\n{escape(str(exc))}", parse_mode="HTML")
         except Exception:
             logger.exception("list_library_failed")
-            await message.answer("❌ <b>查询失败</b>\n系统暂时无法读取在库列表，请稍后重试。", parse_mode="HTML")
+            await message.answer("❌ <b>查询失败</b>\n系统暂时无法导出在库漫画表格，请稍后重试。", parse_mode="HTML")
 
     @router.message(Command("delall"))
     async def delall_command_handler(message: Message):

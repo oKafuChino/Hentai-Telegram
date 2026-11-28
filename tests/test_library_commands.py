@@ -1,28 +1,30 @@
+import io
 import json
 import tempfile
 import unittest
 from datetime import UTC, datetime
-from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.methods import SendMessage
+from aiogram.methods import SendDocument
 from aiogram.types import (
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeDefault,
+    BufferedInputFile,
     Chat,
     Message,
     Update,
     User,
 )
+from openpyxl import load_workbook
 
 from hentai_telegram.bot.app import create_dispatcher
 from hentai_telegram.bot.commands import configure_commands
-from hentai_telegram.bot.presentation import format_library_list
+from hentai_telegram.bot.presentation import build_library_excel, format_library_summary
 from hentai_telegram.db.store import Store
 from hentai_telegram.domain.models import Chapter, Manga, Page
 from hentai_telegram.services.tasks import TaskService
@@ -158,7 +160,6 @@ class TestLibraryDebugService(unittest.IsolatedAsyncioTestCase):
     async def test_delete_all_full_flow_across_sources_and_preserves_settings(self):
         self.store.set_setting("custom_key", "custom_value")
 
-        # 1. Multi-chapter JMComic manga with index_url + 2 chapter pages + channel message
         jm_task = self.store.submit(
             make_manga(
                 "jmcomic",
@@ -177,7 +178,6 @@ class TestLibraryDebugService(unittest.IsolatedAsyncioTestCase):
         self.store.update_chapter(jm_chapters[0]["id"], telegraph_url="https://telegra.ph/jm-1")
         self.store.update_chapter(jm_chapters[1]["id"], telegraph_url="https://telegra.ph/jm-2")
 
-        # 2. ExHentai gallery with 1 chapter page + channel message
         ex_task = self.store.submit(make_manga("exhentai", "67890", "EX 测试"), 1001, 1001)
         self.store.update(ex_task["id"], channel_message_id=502)
         self.store.finish(ex_task["id"], "COMPLETED")
@@ -185,7 +185,6 @@ class TestLibraryDebugService(unittest.IsolatedAsyncioTestCase):
         ex_chapters = self.store.chapters(ex_row["id"])
         self.store.update_chapter(ex_chapters[0]["id"], telegraph_url="https://telegra.ph/ex-1")
 
-        # 3. Failed nHentai gallery with staging cache only
         nh_task = self.store.submit(make_manga("nhentai", "54321", "NH 失败"), 1001, 1001)
         self.store.finish(nh_task["id"], "FAILED", "NETWORK", "连接超时")
 
@@ -256,29 +255,36 @@ class TestLibraryDebugService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["deleted_manga_count"], 1)
         self.assertFalse(self.service._deleting_all)
 
-        # Subsequent download works cleanly once delete_all finishes
         new_task = await self.service.download("99999", 1001, 1001)
         self.assertEqual(new_task["status"], "QUEUED")
 
 
-class TestLibraryListPresentation(unittest.TestCase):
-    def test_empty_library_message(self):
-        self.assertEqual(format_library_list([]), ["📭 当前在库暂无任何漫画。"])
+class TestLibraryListExcel(unittest.TestCase):
+    def test_format_library_summary_counts_statuses(self):
+        summary = format_library_summary([
+            {"chapters": [{}], "tasks": [{"status": "COMPLETED"}]},
+            {"chapters": [{}, {}], "tasks": [{"status": "DOWNLOADING"}]},
+            {"chapters": [{}], "tasks": [{"status": "FAILED"}]},
+            {"chapters": [], "tasks": []},
+        ])
+        self.assertIn("4 本（共 4 个章节）", summary)
+        self.assertIn("已完成 1 | 进行中 1 | 失败/取消 1 | 无任务 1", summary)
 
-    def test_formats_and_escapes_library_entries(self):
+    def test_build_library_excel_sheets_hyperlinks_and_sanitization(self):
         mangas = [
             {
                 "id": 2,
                 "source": "exhentai",
                 "source_id": "999",
-                "title": "<Script> & 画廊",
-                "authors": json.dumps(["画师<A>"]),
-                "tags": json.dumps([f"tag<{i}>" for i in range(12)], ensure_ascii=False),
+                "title": "=CMD|' /C calc'!A0\x00\x07",
+                "authors": json.dumps(["画师A"]),
+                "tags": json.dumps([f"tag{i}" for i in range(12)]),
                 "index_url": None,
                 "created_at": 1700000000.0,
                 "chapters": [
                     {
                         "id": 10,
+                        "source_id": "https://exhentai.org/g/999/abc/",
                         "ordinal": 1,
                         "title": "全本",
                         "pages": json.dumps([{"number": 1}, {"number": 2}]),
@@ -306,8 +312,8 @@ class TestLibraryListPresentation(unittest.TestCase):
                 "index_url": "https://telegra.ph/jm-index",
                 "created_at": None,
                 "chapters": [
-                    {"id": 1, "ordinal": 1, "telegraph_url": "https://telegra.ph/c1", "pages": None},
-                    {"id": 2, "ordinal": 2, "telegraph_url": None, "pages": None},
+                    {"id": 1, "source_id": "c1", "ordinal": 1, "title": "第1话", "telegraph_url": "https://telegra.ph/c1", "pages": None, "status": "COMPLETED"},
+                    {"id": 2, "source_id": "c2", "ordinal": 2, "title": "第2话", "telegraph_url": None, "pages": None, "status": "PENDING"},
                 ],
                 "tasks": [
                     {
@@ -315,56 +321,56 @@ class TestLibraryListPresentation(unittest.TestCase):
                         "status": "FAILED",
                         "channel_message_id": None,
                         "progress": "",
-                        "error": "网络错误 <502>",
+                        "error": "网络错误 502\x01",
                     }
                 ],
             },
         ]
 
-        chunks = format_library_list(mangas, channel_id=-1001234567890)
-        self.assertEqual(len(chunks), 1)
-        text = chunks[0]
-        self.assertIn("共 2 本", text)
-        self.assertIn("&lt;Script&gt; &amp; 画廊", text)
-        self.assertIn("画师&lt;A&gt;", text)
-        self.assertIn("等共 12 个", text)
-        self.assertIn("<code>EX999</code>", text)
-        self.assertIn("1/1 已上传（共 2 页）", text)
-        self.assertIn('href="https://telegra.ph/ex-999"', text)
-        self.assertIn('href="https://t.me/c/1234567890/88"', text)
-        self.assertIn("<code>JM123456</code>", text)
-        self.assertIn("1/2 已上传", text)
-        self.assertIn('href="https://telegra.ph/jm-index"', text)
-        self.assertIn("网络错误 &lt;502&gt;", text)
-        self.assertNotIn("<Script>", text)
+        raw = build_library_excel(mangas, channel_id=-1001234567890)
+        wb = load_workbook(io.BytesIO(raw))
+        self.assertEqual(wb.sheetnames, ["在库漫画", "章节明细"])
 
-    def test_splits_large_library_into_safe_telegram_chunks(self):
-        mangas = [
-            {
-                "id": i,
-                "source": "jmcomic",
-                "source_id": str(100000 + i),
-                "title": f"长标题测试 😀<& {i} " + ("漫画" * 30),
-                "authors": json.dumps(["作者" * 10]),
-                "tags": json.dumps([f"标签{j}" for j in range(10)]),
-                "index_url": f"https://telegra.ph/index-{i}",
-                "created_at": 1700000000.0 + i,
-                "chapters": [{"id": i, "ordinal": 1, "telegraph_url": f"https://telegra.ph/c-{i}", "pages": "[]"}],
-                "tasks": [{"id": f"{i:032x}", "status": "COMPLETED", "channel_message_id": i, "progress": "", "error": None}],
-            }
-            for i in range(1, 31)
-        ]
+        ws = wb["在库漫画"]
+        self.assertEqual(ws.freeze_panes, "A2")
+        self.assertIsNotNone(ws.auto_filter.ref)
+        self.assertEqual(ws.max_row, 3)
 
-        chunks = format_library_list(mangas, channel_id="@my_channel")
-        self.assertGreater(len(chunks), 1)
-        for idx, chunk in enumerate(chunks, 1):
-            self.assertIn(f"共 30 本，第 {idx}/{len(chunks)} 页", chunk)
-            self.assertEqual(chunk.count("<b>"), chunk.count("</b>"))
-            self.assertEqual(chunk.count("<code>"), chunk.count("</code>"))
-            self.assertLess(len(unescape(chunk).encode("utf-16-le")) // 2, 4096)
-        joined = "\n".join(chunks)
-        for i in range(1, 31):
-            self.assertIn(f"JM{100000 + i}", joined)
+        headers = [ws.cell(1, col).value for col in range(1, ws.max_column + 1)]
+        self.assertEqual(headers[:6], ["序号", "漫画ID", "来源", "标题", "作者", "标签"])
+
+        # Row 2: EX999 with formula-prefix title & control char stripped
+        self.assertEqual(ws.cell(2, 1).value, 1)
+        self.assertEqual(ws.cell(2, 2).value, "EX999")
+        self.assertEqual(ws.cell(2, 3).value, "ExHentai")
+        title_cell = ws.cell(2, 4)
+        self.assertEqual(title_cell.value, "=CMD|' /C calc'!A0")
+        self.assertEqual(title_cell.data_type, "s")
+        self.assertEqual(ws.cell(2, 7).value, 1)
+        self.assertEqual(ws.cell(2, 8).value, 1)
+        self.assertEqual(ws.cell(2, 9).value, 2)
+        self.assertEqual(ws.cell(2, 11).value, "COMPLETED")
+        self.assertEqual(ws.cell(2, 12).hyperlink.target, "https://telegra.ph/ex-999")
+        self.assertEqual(ws.cell(2, 13).hyperlink.target, "https://t.me/c/1234567890/88")
+        self.assertIn("tag11", ws.cell(2, 6).value)
+
+        # Row 3: JM123456 multi-chapter
+        self.assertEqual(ws.cell(3, 2).value, "JM123456")
+        self.assertEqual(ws.cell(3, 7).value, 2)
+        self.assertEqual(ws.cell(3, 8).value, 1)
+        self.assertEqual(ws.cell(3, 12).hyperlink.target, "https://telegra.ph/jm-index")
+        self.assertEqual(ws.cell(3, 16).value, "网络错误 502")
+
+        # Sheet 2: Chapter details
+        ch_ws = wb["章节明细"]
+        self.assertEqual(ch_ws.freeze_panes, "A2")
+        self.assertEqual(ch_ws.max_row, 4)
+        self.assertEqual(ch_ws.cell(2, 2).value, "EX999")
+        self.assertEqual(ch_ws.cell(2, 7).value, 2)
+        self.assertEqual(ch_ws.cell(2, 9).hyperlink.target, "https://telegra.ph/ex-999")
+        self.assertEqual(ch_ws.cell(3, 2).value, "JM123456")
+        self.assertEqual(ch_ws.cell(4, 6).value, "第2话")
+        self.assertIsNone(ch_ws.cell(4, 9).hyperlink)
 
 
 class TestLibraryBotCommands(unittest.IsolatedAsyncioTestCase):
@@ -406,43 +412,53 @@ class TestLibraryBotCommands(unittest.IsolatedAsyncioTestCase):
             from_user=User(id=user_id, is_bot=False, first_name="Admin"),
             text=text,
         )
-        with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply) as answer:
+        with (
+            patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply) as answer,
+            patch.object(Message, "answer_document", new_callable=AsyncMock) as answer_doc,
+        ):
             await self.dispatcher.feed_update(self.bot, Update(update_id=1, message=message))
-        return answer, reply
+        return answer, answer_doc, reply
 
-    async def test_list_command_outputs_library_and_handles_empty(self):
-        answer, _ = await self.send("/list")
+    async def test_list_command_empty_and_excel_export(self):
+        answer, answer_doc, _ = await self.send("/list")
         answer.assert_awaited_once()
+        answer_doc.assert_not_awaited()
         self.assertIn("暂无任何漫画", answer.call_args.args[0])
 
         task = self.store.submit(make_manga("jmcomic", "123456", "在库测试漫画"), 1001, 1001)
         self.store.update(task["id"], channel_message_id=77)
         self.store.finish(task["id"], "COMPLETED")
 
-        answer, _ = await self.send("/list@test_bot")
-        answer.assert_awaited_once()
-        text = answer.call_args.args[0]
-        self.assertIn("在库测试漫画", text)
-        self.assertIn("JM123456", text)
-        self.assertTrue(answer.call_args.kwargs["link_preview_options"].is_disabled)
+        answer, answer_doc, _ = await self.send("/list@test_bot")
+        answer.assert_not_awaited()
+        answer_doc.assert_awaited_once()
 
-    async def test_list_command_retries_on_flood_wait_and_sends_all_chunks(self):
-        for i in range(1, 31):
-            t = self.store.submit(
-                make_manga("jmcomic", str(100000 + i), f"测试漫画 {i} " + ("长标题" * 20)),
-                1001,
-                1001,
-            )
-            self.store.finish(t["id"], "COMPLETED")
+        doc = answer_doc.call_args.kwargs["document"]
+        self.assertIsInstance(doc, BufferedInputFile)
+        self.assertTrue(doc.filename.endswith(".xlsx"))
+        caption = answer_doc.call_args.kwargs["caption"]
+        self.assertIn("在库总数：1 本", caption)
+        self.assertIn("已完成 1", caption)
+
+        wb = load_workbook(io.BytesIO(doc.data))
+        self.assertEqual(wb.sheetnames, ["在库漫画", "章节明细"])
+        ws = wb["在库漫画"]
+        self.assertEqual(ws.cell(2, 2).value, "JM123456")
+        self.assertEqual(ws.cell(2, 4).value, "在库测试漫画")
+        self.assertEqual(ws.cell(2, 13).hyperlink.target, "https://t.me/c/1234567890/77")
+
+    async def test_list_command_retries_document_on_flood_wait(self):
+        t = self.store.submit(make_manga("jmcomic", "123456", "漫画"), 1001, 1001)
+        self.store.finish(t["id"], "COMPLETED")
 
         call_count = 0
 
-        async def flaky_answer(*args, **kwargs):
+        async def flaky_doc(*args, **kwargs):
             nonlocal call_count
             call_count += 1
-            if call_count == 2:
+            if call_count == 1:
                 raise TelegramRetryAfter(
-                    method=SendMessage(chat_id=1001, text="x"),
+                    method=SendDocument(chat_id=1001, document="x"),
                     message="Flood control exceeded",
                     retry_after=0,
                 )
@@ -456,26 +472,23 @@ class TestLibraryBotCommands(unittest.IsolatedAsyncioTestCase):
             text="/list",
         )
         with (
-            patch.object(Message, "answer", new_callable=AsyncMock, side_effect=flaky_answer) as answer,
+            patch.object(Message, "answer_document", new_callable=AsyncMock, side_effect=flaky_doc) as answer_doc,
             patch("hentai_telegram.bot.app.asyncio.sleep", new_callable=AsyncMock),
         ):
             await self.dispatcher.feed_update(self.bot, Update(update_id=1, message=message))
 
-        self.assertGreater(answer.await_count, 2)
+        self.assertEqual(answer_doc.await_count, 2)
 
     async def test_delall_command_empty_active_and_full_flow(self):
-        # Empty library
-        answer, reply = await self.send("/delall")
+        answer, _, reply = await self.send("/delall")
         answer.assert_awaited_once()
         self.assertIn("暂无任何可移除的内容", reply.edit_text.call_args.args[0])
 
-        # Active task blocks /delall
         task = self.store.submit(make_manga("jmcomic", "123456", "活动任务"), 1001, 1001)
-        _, reply = await self.send("/delall")
+        _, _, reply = await self.send("/delall")
         self.assertIn("全部删除失败", reply.edit_text.call_args.args[0])
         self.assertIn("未结束的任务", reply.edit_text.call_args.args[0])
 
-        # Finish task and run /delall
         self.store.update(task["id"], channel_message_id=456)
         self.store.finish(task["id"], "COMPLETED")
         manga_row = self.store.get_manga("jmcomic", "123456")
@@ -486,7 +499,7 @@ class TestLibraryBotCommands(unittest.IsolatedAsyncioTestCase):
         self.telegraph.delete_pages = AsyncMock(return_value=1)
         self.bot.delete_message = AsyncMock()
 
-        _, reply = await self.send("/delall@test_bot")
+        _, _, reply = await self.send("/delall@test_bot")
         summary = reply.edit_text.call_args.args[0]
         self.assertIn("全部内容已移除", summary)
         self.assertIn("1 本", summary)
@@ -496,23 +509,22 @@ class TestLibraryBotCommands(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.list_manga_with_details(), [])
 
     async def test_access_controls_and_help_menu(self):
-        # Unauthorized user
         for cmd in ("/list", "/delall"):
-            answer, _ = await self.send(cmd, user_id=9999)
+            answer, answer_doc, _ = await self.send(cmd, user_id=9999)
             self.assertIn("仅管理员", answer.call_args.args[0])
+            answer_doc.assert_not_awaited()
 
-        # Group chat ignores debug commands
         for cmd in ("/list", "/delall"):
-            answer, _ = await self.send(cmd, user_id=1001, chat_type="supergroup")
+            answer, answer_doc, _ = await self.send(cmd, user_id=1001, chat_type="supergroup")
             answer.assert_not_awaited()
+            answer_doc.assert_not_awaited()
 
-        # Other bot mention ignored
         for cmd in ("/list@other_bot", "/delall@other_bot"):
-            answer, _ = await self.send(cmd, user_id=1001)
+            answer, answer_doc, _ = await self.send(cmd, user_id=1001)
             answer.assert_not_awaited()
+            answer_doc.assert_not_awaited()
 
-        # Help text & command menu include both commands
-        answer, _ = await self.send("/help")
+        answer, _, _ = await self.send("/help")
         help_text = answer.call_args.args[0]
         self.assertIn("/list", help_text)
         self.assertIn("/delall", help_text)

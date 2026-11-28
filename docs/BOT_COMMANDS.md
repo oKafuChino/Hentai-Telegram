@@ -25,7 +25,7 @@
 | `/channel` | 检查并验证目标 Telegram 频道配置及 Bot 发帖管理员权限 | `/channel` |
 | `/status` | 查看服务运行时长、Worker 状态、缓存磁盘与任务统计 | `/status` |
 | `/logs` | 获取最近 100 条系统运行日志（敏感信息自动脱敏） | `/logs` |
-| `/list` | 调试指令：输出所有在库的漫画详细信息 | `/list` |
+| `/list` | 调试指令：导出所有在库漫画信息为 Excel 表格（`.xlsx`） | `/list` |
 | `/delall` | 调试指令：移除在库的所有内容（数据库、缓存、R2存储、Telegraph页面与频道消息） | `/delall` |
 
 ---
