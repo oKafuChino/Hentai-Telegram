@@ -19,7 +19,7 @@
   - **条漫智能切片**：对高度超过 `2400px` 的长图自动横向切割；尾段不足 `300px` 自动合并，杜绝细碎裂片。
   - **全程内存流式**：所有缩放、切片、编码均在 `io.BytesIO` 内存中完成，不产生任何本地临时文件。
 - **超长章节自动分页与双向导航**：单话切片超过 100 张时，自动切分为（上）、（下）分卷发布并双向注入互跳导航条，防止 Telegram 爬虫抓取超时。
-- **原生 Instant View 即时预览卡片直发**：自动将图片转码为 Telegram Instant View 原生兼容的 Progressive JPEG 格式、对超长条漫自动切片、对超过 100 页的超长章节自动分页，并在推文发布前自动完成 Telegraph 页面/图床 CDN 校验及 Telegram 静默预热，确保频道推文稳定生成封面大图与“⚡ Instant View”极速阅读按钮。
+- **原生 Instant View 即时预览卡片直发**：首张封面图自动编码为 Progressive JPEG 以兼顾 Telegram `og:image` 封面预览，其余内页默认压缩为高压缩比 WebP（可通过 `IMAGE_FORMAT=JPEG` 切换全量 JPEG），配合超长条漫自动切片、超 100 页章节自动分页、Telegraph/图床 CDN 校验与 Telegram 静默预热，大幅提升封面大图与“⚡ Instant View”预览卡片的生成稳定性。
 - **纯私密管理员模式**：无公开交互，仅管理员可提交任务，杜绝非授权滥用与资源消耗。
 
 ---
@@ -146,7 +146,8 @@ R2_CUSTOM_DOMAIN=https://img.yourdomain.com
 
 # --- 图像优化配置 ---
 IMAGE_OPTIMIZE_ENABLED=true
-IMAGE_FORMAT=JPEG                 # 默认 JPEG 格式 (Progressive JPEG + 灰度分流，保证 Telegram Instant View 100% 兼容)
+IMAGE_FORMAT=WEBP                 # 除首张封面图外压缩为 WEBP (method=6 高压缩比，体积比 JPEG 再小 30%~50%)
+TELEGRAPH_COVER_JPEG=true         # 首张图片强制编码为 JPEG 以确保 Telegram 封面预览卡片正常生成
 IMAGE_MIN_COMPRESS_BYTES=102400   # 100KB 阈值，大于等于该体积的图片必定被压缩优化
 MAX_WIDTH_BW=1280                 # 黑白页限制 1280px，转 8-bit 单通道灰度
 MAX_WIDTH_COLOR=1440              # 彩页限制 1440px

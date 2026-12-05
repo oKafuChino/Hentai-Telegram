@@ -14,7 +14,8 @@ class CompressConfig(BaseModel):
     quality_bw: int = Field(default=75, description="黑白页编码质量 (0-100)")
     quality_color: int = Field(default=80, description="彩页编码质量 (0-100)")
     grayscale_threshold: float = Field(default=3.5, description="黑白/彩色通道差异判别阈值")
-    image_format: str = Field(default="JPEG", description="输出图片格式 (JPEG/WEBP，Telegram Instant View 需使用 JPEG)")
+    image_format: str = Field(default="WEBP", description="输出图片格式 (WEBP/JPEG)")
+    first_image_format: str = Field(default="", description="首张图片输出格式（如 JPEG，留空则与 image_format 一致）")
     image_min_compress_bytes: int = Field(default=102400, description="触发压缩的最小文件体积 (bytes，默认 100KB)")
 
 
@@ -37,7 +38,8 @@ class Settings(BaseSettings):
     quality_bw: int = Field(default=75, description="黑白页编码质量")
     quality_color: int = Field(default=80, description="彩页编码质量")
     grayscale_threshold: float = Field(default=3.5, description="灰度识别阈值")
-    image_format: str = Field(default="JPEG", description="图片格式 (默认 JPEG 保证 Instant View 兼容)")
+    image_format: str = Field(default="WEBP", description="图片格式 (默认 WEBP，除首张封面为 JPEG 外)")
+    telegraph_cover_jpeg: bool = Field(default=True, description="首张封面图强制使用 JPEG 以兼容 Instant View 封面预览")
     image_min_compress_bytes: int = Field(default=102400, description="触发压缩的最小文件大小 (bytes，默认 100KB)")
 
     # --- Telegraph 与分页配置 ---
@@ -70,5 +72,6 @@ class Settings(BaseSettings):
             quality_color=self.quality_color,
             grayscale_threshold=self.grayscale_threshold,
             image_format=self.image_format,
+            first_image_format="JPEG" if self.telegraph_cover_jpeg else "",
             image_min_compress_bytes=self.image_min_compress_bytes,
         )

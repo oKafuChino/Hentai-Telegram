@@ -201,15 +201,20 @@ def slice_tall_image(
     quality_color: int = 80,
     grayscale_threshold: float = 3.5,
     image_format: str = "JPEG",
+    first_slice_format: str | None = None,
 ) -> list[Path]:
     """Slice ultra-tall strip/webtoon images so Telegram Instant View does not reject extreme aspect ratios."""
     if not image_path.is_file():
         return [image_path]
 
-    fmt = (image_format or "JPEG").strip().upper()
-    if fmt == "JPG":
-        fmt = "JPEG"
-    target_ext = ".webp" if fmt == "WEBP" else ".jpg"
+    def _normalize_fmt(raw: str) -> tuple[str, str]:
+        normalized = (raw or "JPEG").strip().upper()
+        if normalized == "JPG":
+            normalized = "JPEG"
+        return normalized, (".webp" if normalized == "WEBP" else ".jpg")
+
+    fmt, target_ext = _normalize_fmt(image_format)
+    first_fmt, first_ext = _normalize_fmt(first_slice_format) if first_slice_format else (fmt, target_ext)
 
     try:
         with Image.open(image_path) as raw_im:
@@ -257,10 +262,11 @@ def slice_tall_image(
             created: list[Path] = []
             for idx, (y0, y1) in enumerate(cuts, start=1):
                 part = im.crop((0, y0, orig_w, y1))
-                part_path = image_path.parent / f"{image_path.stem}_{idx:02d}{target_ext}"
-                temp_path = image_path.parent / f"{image_path.stem}_{idx:02d}.tmp_slice{target_ext}"
+                slice_fmt, slice_ext = (first_fmt, first_ext) if idx == 1 else (fmt, target_ext)
+                part_path = image_path.parent / f"{image_path.stem}_{idx:02d}{slice_ext}"
+                temp_path = image_path.parent / f"{image_path.stem}_{idx:02d}.tmp_slice{slice_ext}"
                 try:
-                    _save_bounded_image(part, temp_path, fmt, target_q)
+                    _save_bounded_image(part, temp_path, slice_fmt, target_q)
                     temp_path.replace(part_path)
                     created.append(part_path)
                 finally:

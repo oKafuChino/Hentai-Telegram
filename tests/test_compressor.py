@@ -101,34 +101,35 @@ class TestCompressorAndUtils(unittest.TestCase):
             self.assertEqual(len(results), 3)
             self.assertEqual([r[0] for r in results], ["001.jpg", "002.jpg", "003.jpg"])
 
-    def test_compress_single_image_default_jpeg(self):
+    def test_compress_single_image_default_webp(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             p = Path(tmp_dir) / "01.png"
             img = Image.new("RGB", (600, 800), "red")
             img.save(p)
 
-            # Default config should use JPEG format for Instant View compatibility
             cfg = CompressConfig(cpu_workers=1)
-            slices = compress_single_image((1, str(p), cfg))
-            self.assertEqual(len(slices), 1)
-            filename, data = slices[0]
-            self.assertEqual(filename, "001.jpg")
-            with Image.open(io.BytesIO(data)) as out_img:
-                self.assertEqual(out_img.format, "JPEG")
-
-    def test_compress_single_image_explicit_webp(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            p = Path(tmp_dir) / "01.png"
-            img = Image.new("RGB", (600, 800), "red")
-            img.save(p)
-
-            cfg = CompressConfig(cpu_workers=1, image_format="WEBP")
             slices = compress_single_image((1, str(p), cfg))
             self.assertEqual(len(slices), 1)
             filename, data = slices[0]
             self.assertEqual(filename, "001.webp")
             with Image.open(io.BytesIO(data)) as out_img:
                 self.assertEqual(out_img.format, "WEBP")
+
+    def test_compress_chapter_first_image_jpeg_rest_webp(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            paths = []
+            for i in range(1, 4):
+                p = Path(tmp_dir) / f"{i}.png"
+                Image.new("RGB", (600, 800), (i * 50, i * 30, i * 40)).save(p)
+                paths.append(p)
+
+            cfg = CompressConfig(cpu_workers=1, image_format="WEBP", first_image_format="JPEG")
+            results = compress_chapter(paths, cfg)
+            self.assertEqual([r[0] for r in results], ["001.jpg", "002.webp", "003.webp"])
+            with Image.open(io.BytesIO(results[0][1])) as first_img:
+                self.assertEqual(first_img.format, "JPEG")
+            with Image.open(io.BytesIO(results[1][1])) as second_img:
+                self.assertEqual(second_img.format, "WEBP")
 
 
 if __name__ == "__main__":

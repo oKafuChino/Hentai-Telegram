@@ -110,13 +110,18 @@ class TestOptimizer(unittest.TestCase):
 
         strip = self.root / "strip.jpg"
         Image.new("RGB", (800, 5000), (100, 120, 140)).save(strip, "JPEG")
-        slices = slice_tall_image(strip, max_slice_height=2400, image_format="JPEG")
+        slices = slice_tall_image(
+            strip,
+            max_slice_height=2400,
+            image_format="WEBP",
+            first_slice_format="JPEG",
+        )
         self.assertEqual(len(slices), 2)
         self.assertFalse(strip.exists())
-        self.assertEqual([p.name for p in slices], ["strip_01.jpg", "strip_02.jpg"])
+        self.assertEqual([p.name for p in slices], ["strip_01.jpg", "strip_02.webp"])
         with Image.open(slices[0]) as s1, Image.open(slices[1]) as s2:
-            self.assertEqual(s1.size, (800, 2400))
-            self.assertEqual(s2.size, (800, 2600))
+            self.assertEqual((s1.size, s1.format), ((800, 2400), "JPEG"))
+            self.assertEqual((s2.size, s2.format), ((800, 2600), "WEBP"))
 
 
 if __name__ == "__main__":

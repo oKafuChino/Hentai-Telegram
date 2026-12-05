@@ -180,8 +180,8 @@ def main():
                 print(f"• Image Storage: HTTP/Catbox ({settings.telegraph_upload_url})")
             if settings.image_optimize_enabled:
                 eff_fmt = (
-                    "JPEG (forced from WEBP for Instant View)"
-                    if settings.image_format == "WEBP" and not settings.telegraph_allow_webp
+                    f"Cover JPEG + Others {settings.image_format}"
+                    if settings.telegraph_cover_jpeg and settings.image_format != "JPEG"
                     else settings.image_format
                 )
                 print(

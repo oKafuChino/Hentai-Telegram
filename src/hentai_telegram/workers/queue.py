@@ -236,11 +236,10 @@ class Worker:
                     progress=f"章节 {chapter.ordinal}/{len(records)}: 正在上传图片 (0/{len(pages)})",
                 )
 
-                raw_format = str(getattr(self.settings, "image_format", "JPEG") or "JPEG").strip().upper()
-                allow_webp = bool(getattr(self.settings, "telegraph_allow_webp", False))
-                effective_format = "JPEG" if (raw_format == "WEBP" and not allow_webp) else raw_format
-                if raw_format == "WEBP" and not allow_webp and idx == 1:
-                    logger.warning("image_format_webp_overridden_to_jpeg_for_instant_view")
+                raw_format = str(getattr(self.settings, "image_format", "WEBP") or "WEBP").strip().upper()
+                if raw_format == "JPG":
+                    raw_format = "JPEG"
+                cover_jpeg = bool(getattr(self.settings, "telegraph_cover_jpeg", True))
                 max_slice_height = int(getattr(self.settings, "max_slice_height", 2400))
 
                 image_urls: list[str] = []
@@ -250,6 +249,9 @@ class Worker:
                     if len(candidates) != 1:
                         raise JobError("BAD_IMAGE", f"缺少图片 {p.number}")
                     img_file = candidates[0]
+
+                    is_first_image = idx == 1 and p.number == 1
+                    page_format = "JPEG" if (is_first_image and cover_jpeg) else raw_format
 
                     # Optimize image once before upload if enabled
                     if self.settings.image_optimize_enabled:
@@ -261,7 +263,7 @@ class Worker:
                             quality_color=self.settings.quality_color,
                             grayscale_threshold=self.settings.grayscale_threshold,
                             min_bytes=self.settings.image_min_compress_bytes,
-                            image_format=effective_format,
+                            image_format=page_format,
                         )
                         upload_files = slice_tall_image(
                             img_file,
@@ -269,10 +271,11 @@ class Worker:
                             quality_bw=self.settings.quality_bw,
                             quality_color=self.settings.quality_color,
                             grayscale_threshold=self.settings.grayscale_threshold,
-                            image_format=effective_format,
+                            image_format=raw_format,
+                            first_slice_format=page_format,
                         )
                     else:
-                        if not allow_webp and img_file.suffix.lower() == ".webp":
+                        if is_first_image and cover_jpeg and img_file.suffix.lower() == ".webp":
                             img_file = optimize_image(
                                 img_file,
                                 max_width_bw=0,

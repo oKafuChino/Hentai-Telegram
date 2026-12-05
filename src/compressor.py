@@ -101,14 +101,22 @@ def compress_single_image(
     w, h = img.size
     slices: list[tuple[str, bytes]] = []
 
-    # Format selection (Defaults to JPEG for Telegram Instant View compatibility)
-    fmt = (getattr(config, "image_format", "JPEG") or "JPEG").upper()
-    is_jpeg = fmt in ("JPEG", "JPG")
-    ext = ".jpg" if is_jpeg else ".webp"
+    # Format selection (WEBP by default, optional first_image_format override for cover)
+    fmt = (getattr(config, "image_format", "WEBP") or "WEBP").upper()
+    if fmt == "JPG":
+        fmt = "JPEG"
+    first_override = (getattr(config, "first_image_format", "") or "").upper()
+    if first_override == "JPG":
+        first_override = "JPEG"
 
-    def _encode_to_bytes(part_img: Image.Image) -> bytes:
+    def _format_params(target_fmt: str) -> tuple[bool, str]:
+        is_jpg = target_fmt in ("JPEG", "JPG")
+        return is_jpg, (".jpg" if is_jpg else ".webp")
+
+    def _encode_to_bytes(part_img: Image.Image, target_fmt: str) -> bytes:
+        is_jpg, _ = _format_params(target_fmt)
         buf = io.BytesIO()
-        if is_jpeg:
+        if is_jpg:
             save_kw = {
                 "format": "JPEG",
                 "quality": target_quality,
@@ -124,8 +132,10 @@ def compress_single_image(
 
     # Strip cutting / slicing
     if config.max_slice_height <= 0 or h <= config.max_slice_height:
+        slice_fmt = first_override if (idx == 1 and first_override) else fmt
+        _, ext = _format_params(slice_fmt)
         filename = f"{idx:03d}{ext}"
-        slices.append((filename, _encode_to_bytes(img)))
+        slices.append((filename, _encode_to_bytes(img, slice_fmt)))
     else:
         cuts: list[tuple[int, int]] = []
         y = 0
@@ -142,8 +152,10 @@ def compress_single_image(
 
         for s_idx, (y_start, y_end) in enumerate(cuts, start=1):
             part = img.crop((0, y_start, w, y_end))
+            slice_fmt = first_override if (idx == 1 and s_idx == 1 and first_override) else fmt
+            _, ext = _format_params(slice_fmt)
             filename = f"{idx:03d}_{s_idx:02d}{ext}"
-            slices.append((filename, _encode_to_bytes(part)))
+            slices.append((filename, _encode_to_bytes(part, slice_fmt)))
 
     return slices
 

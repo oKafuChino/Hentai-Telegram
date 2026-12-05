@@ -842,7 +842,7 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg_id3, 888)
         bot.send_message.assert_awaited_once()
 
-    async def test_worker_overrides_legacy_webp_setting_to_jpeg(self):
+    async def test_worker_compresses_first_image_jpeg_and_rest_webp(self):
         svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
         await svc.download("77889", 1001, 1001, message_id=30)
 
@@ -857,11 +857,16 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.telegraph.create_index_page = AsyncMock(return_value="https://telegra.ph/idx")
         self.publisher.publish = AsyncMock(return_value=555)
 
-        legacy_webp_settings = replace(self.settings, image_format="WEBP", instant_view_prewarm_delay=0.0)
-        worker = Worker(self.store, self.provider, self.telegraph, self.publisher, legacy_webp_settings)
+        mixed_settings = replace(
+            self.settings,
+            image_format="WEBP",
+            telegraph_cover_jpeg=True,
+            instant_view_prewarm_delay=0.0,
+        )
+        worker = Worker(self.store, self.provider, self.telegraph, self.publisher, mixed_settings)
         self.assertTrue(await worker.run_once())
-        self.assertTrue(uploaded_suffixes)
-        self.assertTrue(all(ext == ".jpg" for ext in uploaded_suffixes))
+        # FakeProvider has 2 chapters x 2 pages = 4 images: only the 1st image is JPEG, all others are WEBP
+        self.assertEqual(uploaded_suffixes, [".jpg", ".webp", ".webp", ".webp"])
 
 
 

@@ -37,7 +37,7 @@ class Settings:
     telegraph_author_name: str = "Hentai-Telegram"
     telegraph_author_url: str = ""
     telegraph_max_images_per_page: int = 100
-    telegraph_allow_webp: bool = False
+    telegraph_cover_jpeg: bool = True
     telegram_cache_chat_id: str = ""
     instant_view_prewarm_delay: float = 3.0
     catbox_userhash: str = field(default="", repr=False)
@@ -48,7 +48,7 @@ class Settings:
     s3_public_url: str = ""
     s3_region_name: str = "auto"
     s3_key_prefix: str = "manga/"
-    image_format: str = "JPEG"
+    image_format: str = "WEBP"
     image_optimize_enabled: bool = True
     image_jpeg_quality: int = 85
     image_max_width: int = 1600
@@ -134,7 +134,7 @@ class Settings:
         ).strip()
 
         opt_enabled = os.getenv("IMAGE_OPTIMIZE_ENABLED", "true").lower() in {"true", "1", "yes"}
-        img_format = os.getenv("IMAGE_FORMAT", "JPEG").strip().upper() or "JPEG"
+        img_format = os.getenv("IMAGE_FORMAT", "WEBP").strip().upper() or "WEBP"
         if img_format == "JPG":
             img_format = "JPEG"
         jpeg_quality = _int("IMAGE_JPEG_QUALITY", 85)
@@ -150,7 +150,7 @@ class Settings:
         except ValueError:
             gray_th = 3.5
         telegraph_max_images = _int("TELEGRAPH_MAX_IMAGES_PER_PAGE", 100)
-        telegraph_allow_webp = os.getenv("TELEGRAPH_ALLOW_WEBP", "false").lower() in {"true", "1", "yes"}
+        telegraph_cover_jpeg = os.getenv("TELEGRAPH_COVER_JPEG", "true").lower() in {"true", "1", "yes"}
         cache_chat_id = (os.getenv("TELEGRAM_CACHE_CHAT_ID") or os.getenv("TG_CACHE_CHAT_ID") or "").strip()
         try:
             prewarm_delay = float(os.getenv("INSTANT_VIEW_PREWARM_DELAY", "3.0"))
@@ -184,7 +184,7 @@ class Settings:
             telegraph_author_name=os.getenv("TELEGRAPH_AUTHOR_NAME", "Hentai-Telegram").strip(),
             telegraph_author_url=os.getenv("TELEGRAPH_AUTHOR_URL", "").strip(),
             telegraph_max_images_per_page=telegraph_max_images,
-            telegraph_allow_webp=telegraph_allow_webp,
+            telegraph_cover_jpeg=telegraph_cover_jpeg,
             telegram_cache_chat_id=cache_chat_id,
             instant_view_prewarm_delay=prewarm_delay,
             catbox_userhash=os.getenv("CATBOX_USERHASH", "").strip(),
