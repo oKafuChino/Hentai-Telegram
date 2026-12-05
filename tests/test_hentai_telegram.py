@@ -612,8 +612,59 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
             channel_id=-1009999999,
         )
         self.assertEqual(res["deleted_channel_msgs"], 0)
+        self.assertEqual(res["failed_channel_msgs"], 1)
         self.assertEqual(res["deleted_tasks"], 1)
         self.assertIsNone(self.store.get_manga("jmcomic", "77777"))
+
+    async def test_task_service_delete_handles_cant_delete_not_found_and_duplicate_msg_ids(self):
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
+
+        # 1. Bad Request: message can't be deleted + missing can_delete_messages permission
+        t1 = await svc.download("88881", 1001, 1001)
+        self.store.update(t1["id"], channel_message_id=61)
+        self.store.finish(t1["id"], "COMPLETED")
+        t2 = await svc.download("88881", 1001, 1001, force=True)
+        self.store.update(t2["id"], channel_message_id=61)
+        self.store.finish(t2["id"], "COMPLETED")
+
+        bot = AsyncMock()
+        bot.delete_message.side_effect = Exception("Telegram server says - Bad Request: message can't be deleted")
+        bot.get_me.return_value = MagicMock(id=42)
+        bot.get_chat_member.return_value = MagicMock(
+            status="administrator", can_post_messages=True, can_delete_messages=False
+        )
+
+        res = await svc.delete(reference="88881", user_id=1001, bot=bot, channel_id="@loliovo")
+        bot.delete_message.assert_awaited_once_with(chat_id="@loliovo", message_id=61)
+        self.assertEqual(res["deleted_channel_msgs"], 0)
+        self.assertEqual(res["failed_channel_msgs"], 1)
+        self.assertIn("can_delete_messages", res["channel_delete_reason"])
+
+        # 2. Bad Request: message to delete not found -> treated cleanly as already gone
+        t3 = await svc.download("88882", 1001, 1001)
+        self.store.update(t3["id"], channel_message_id=73)
+        self.store.finish(t3["id"], "COMPLETED")
+        bot_gone = AsyncMock()
+        bot_gone.delete_message.side_effect = Exception("Telegram server says - Bad Request: message to delete not found")
+        res_gone = await svc.delete(reference="88882", user_id=1001, bot=bot_gone, channel_id="@loliovo")
+        self.assertEqual(res_gone["deleted_channel_msgs"], 0)
+        self.assertEqual(res_gone["failed_channel_msgs"], 0)
+        self.assertIsNone(res_gone["channel_delete_reason"])
+
+    async def test_channel_publisher_verify_channel_reports_delete_permission(self):
+        bot = AsyncMock()
+        bot.get_chat.return_value = MagicMock(id=-100123, type="channel", title="Ch", username="ch")
+        bot.get_me.return_value = MagicMock(id=9)
+        bot.get_chat_member.return_value = MagicMock(
+            status="administrator", can_post_messages=True, can_delete_messages=False
+        )
+        info = await ChannelPublisher(bot, "-100123").verify_channel()
+        self.assertFalse(info["can_delete_messages"])
+        bot.get_chat_member.return_value = MagicMock(
+            status="administrator", can_post_messages=True, can_delete_messages=True
+        )
+        info2 = await ChannelPublisher(bot, "-100123").verify_channel()
+        self.assertTrue(info2["can_delete_messages"])
 
     async def test_task_service_delete_direct_telegraph_url(self):
         svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))

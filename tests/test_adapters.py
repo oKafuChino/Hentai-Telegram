@@ -183,6 +183,117 @@ class AdapterTests(unittest.TestCase):
             self.assertFalse(destination.exists())
             self.assertFalse(list(Path(root).glob("*.jpg")))
 
+    def test_retry_all_fail_exception_unwraps_inner_errors_and_retries_client_init(self):
+        class RequestRetryAllFailException(Exception):
+            def __init__(self, msg, context):
+                super().__init__(msg)
+                self.context = context
+
+            @property
+            def errors(self):
+                return self.context.get("retry_errors", [])
+
+        class DNSError(Exception):
+            pass
+
+        class ResponseUnexpectedException(Exception):
+            def __init__(self, msg, resp):
+                super().__init__(msg)
+                self.resp = resp
+
+        # 1. Timeout inside retry_errors -> TIMEOUT + redacted
+        timeout_exc = RequestRetryAllFailException(
+            "secret-domain failed",
+            {"retry_errors": [{"domain": "secret.example", "error": TimeoutError("secret timeout")}]},
+        )
+        res_timeout = classify_error(timeout_exc, "album_metadata")
+        self.assertEqual(res_timeout["error"]["code"], "TIMEOUT")
+        self.assertEqual(res_timeout["error"]["diagnostic"]["exceptions"], ["RequestRetryAllFailException", "TimeoutError"])
+        self.assertNotIn("secret", json.dumps(res_timeout))
+
+        # 2. curl_cffi DNSError inside retry_errors during client_init -> NETWORK (never JM_CONFIG_ERROR)
+        dns_exc = RequestRetryAllFailException(
+            "dns failed",
+            {"retry_errors": [{"domain": "secret.example", "error": DNSError("secret lookup")}]},
+        )
+        res_dns = classify_error(dns_exc, "client_init")
+        self.assertEqual(res_dns["error"]["code"], "NETWORK")
+        self.assertNotIn("secret", json.dumps(res_dns))
+
+        # 3. ResponseUnexpectedException with .resp.status_code=502 -> SERVER_ERROR
+        bad_gw = RequestRetryAllFailException(
+            "502",
+            {"retry_errors": [{"error": ResponseUnexpectedException("secret html", type("R", (), {"status_code": 502})())}]},
+        )
+        self.assertEqual(classify_error(bad_gw, "album_metadata")["error"]["code"], "SERVER_ERROR")
+        self.assertEqual(classify_error(bad_gw, "album_metadata")["error"]["diagnostic"]["http_status"], 502)
+
+        # 4. Empty retry_errors still avoids JM_CONFIG_ERROR / JM_CLIENT_ERROR
+        empty_exc = RequestRetryAllFailException("all failed", {"retry_errors": []})
+        self.assertEqual(classify_error(empty_exc, "client_init")["error"]["code"], "NETWORK")
+        self.assertEqual(classify_error(empty_exc, "album_metadata")["error"]["code"], "NETWORK")
+
+        # 5. initialize_client retries RequestRetryAllFailException instead of failing on attempt 1
+        client = object()
+        with patch("hentai_telegram.providers.jm_adapter.make_client", side_effect=[dns_exc, client]) as factory, patch(
+            "hentai_telegram.providers.jm_adapter.time.sleep"
+        ):
+            self.assertIs(initialize_client(), client)
+            self.assertEqual(factory.call_count, 2)
+
+    def test_make_client_enables_domain_failover_and_falls_back_from_updated_list(self):
+        import os
+        import sys
+        import types
+
+        from hentai_telegram.providers.jm_adapter import make_client
+
+        class RequestRetryAllFailException(Exception):
+            pass
+
+        captured_options = []
+        client_obj = object()
+        fake_config = types.SimpleNamespace(
+            DOMAIN_API_LIST=["a.example", "b.example", "c.example", "d.example"],
+            DOMAIN_API_UPDATED_LIST=["stale.example"],
+            FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN=True,
+        )
+
+        class FakeOption:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def new_jm_client(self):
+                if fake_config.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN:
+                    raise RequestRetryAllFailException("updated domains failed")
+                return client_obj
+
+        class FakeJmOption:
+            @staticmethod
+            def construct(options):
+                captured_options.append(options)
+                return FakeOption(options)
+
+        fake_mod = types.SimpleNamespace(JmOption=FakeJmOption, JmModuleConfig=fake_config)
+        with patch.dict(sys.modules, {"jmcomic": fake_mod}), patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("JM_API_DOMAINS", None)
+            result = make_client()
+        self.assertIs(result, client_obj)
+        self.assertGreaterEqual(captured_options[0]["client"]["retry_times"], 3)
+        self.assertTrue(fake_config.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN)
+
+        # Custom JM_API_DOMAINS scales retry_times smoothly up to domain count - 1 (capped at 5)
+        captured_options.clear()
+        fake_config.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN = True
+        with (
+            patch.dict(sys.modules, {"jmcomic": fake_mod}),
+            patch.dict(os.environ, {"JM_API_DOMAINS": "d1.test,d2.test,d3.test,d4.test,d5.test"}),
+            patch.object(FakeOption, "new_jm_client", return_value=client_obj),
+        ):
+            self.assertIs(make_client(), client_obj)
+        self.assertEqual(captured_options[0]["client"]["retry_times"], 4)
+        self.assertEqual(captured_options[0]["client"]["domain"], ["d1.test", "d2.test", "d3.test", "d4.test", "d5.test"])
+
 
 if __name__ == "__main__":
     unittest.main()

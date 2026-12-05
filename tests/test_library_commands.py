@@ -232,6 +232,25 @@ class TestLibraryDebugService(unittest.IsolatedAsyncioTestCase):
             {"12345", "exhentai-67890", "nhentai-54321"},
         )
 
+    async def test_delete_all_aggregates_channel_delete_failures(self):
+        t1 = self.store.submit(make_manga("jmcomic", "10001", "M1"), 1001, 1001)
+        self.store.update(t1["id"], channel_message_id=61)
+        self.store.finish(t1["id"], "COMPLETED")
+        t2 = self.store.submit(make_manga("jmcomic", "10002", "M2"), 1001, 1001)
+        self.store.update(t2["id"], channel_message_id=64)
+        self.store.finish(t2["id"], "COMPLETED")
+
+        bot = AsyncMock()
+        bot.delete_message.side_effect = Exception("Telegram server says - Bad Request: message can't be deleted")
+        bot.get_me.return_value = MagicMock(id=42)
+        bot.get_chat_member.return_value = MagicMock(status="administrator", can_delete_messages=True)
+
+        res = await self.service.delete_all(1001, bot=bot, channel_id="@loliovo")
+        self.assertEqual(res["deleted_manga_count"], 2)
+        self.assertEqual(res["deleted_channel_msgs"], 0)
+        self.assertEqual(res["failed_channel_msgs"], 2)
+        self.assertIn("48", res["channel_delete_reason"])
+
     async def test_delete_all_blocks_concurrent_operations_and_resets_guard(self):
         task = self.store.submit(make_manga("jmcomic", "12345", "测试"), 1001, 1001)
         self.store.finish(task["id"], "FAILED")

@@ -102,7 +102,13 @@ class ChannelPublisher:
         if member.status == "administrator" and not getattr(member, "can_post_messages", False):
             raise ValueError("机器人缺少频道的『发布消息』(can_post_messages) 权限，请在频道管理设置中开启")
 
-        return {"id": chat.id, "title": chat.title, "username": chat.username}
+        can_delete = member.status == "creator" or bool(getattr(member, "can_delete_messages", False))
+        return {
+            "id": chat.id,
+            "title": chat.title,
+            "username": chat.username,
+            "can_delete_messages": can_delete,
+        }
 
     async def _prewarm_telegram_preview(
         self,

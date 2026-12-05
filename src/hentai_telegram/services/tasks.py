@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -107,6 +108,67 @@ def _clear_storage_subdirs(root: Path) -> int:
         if _cache_directory(subdir):
             candidates.extend(subdir.iterdir())
     return _remove_cache_items(candidates)
+
+
+async def _diagnose_channel_delete_block(bot, target_chat) -> str:
+    """Inspect bot channel permissions once when Telegram refuses deletion."""
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(target_chat, me.id)
+        status = getattr(member, "status", None)
+        if status not in {"creator", "administrator"}:
+            return "机器人已不是频道管理员，请重新授予管理员及『删除消息』权限或手动删除"
+        if status == "administrator" and getattr(member, "can_delete_messages", None) in (False, None):
+            return "机器人缺少频道『删除消息』(can_delete_messages) 权限，请在频道管理员设置中开启"
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("diagnose_channel_delete_block_failed chat_id=%s: %s", target_chat, exc)
+    return "受 Telegram 限制（如缺少『删除消息』权限或消息发送已超过 48 小时），需在频道手动清理"
+
+
+async def _delete_single_channel_message(bot, target_chat, message_id: int) -> None:
+    try:
+        await bot.delete_message(chat_id=target_chat, message_id=message_id)
+    except Exception as exc:
+        retry_after = getattr(exc, "retry_after", None)
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            await asyncio.sleep(min(float(retry_after), 30.0))
+            await bot.delete_message(chat_id=target_chat, message_id=message_id)
+        else:
+            raise
+
+
+async def _delete_channel_messages(bot, channel_id: str, msg_ids: list) -> tuple[int, int, str | None]:
+    """Delete recorded channel messages and classify non-fatal Telegram refusals."""
+    if not bot or not channel_id or not msg_ids:
+        return 0, 0, None
+    channel_str = str(channel_id).strip()
+    target_chat = int(channel_str) if channel_str.lstrip("-").isdigit() and channel_str != "-" else channel_str
+    deleted_count = 0
+    failed_count = 0
+    blocked_reason: str | None = None
+    for c_msg_id in msg_ids:
+        try:
+            await _delete_single_channel_message(bot, target_chat, c_msg_id)
+            deleted_count += 1
+        except Exception as exc:  # noqa: BLE001
+            msg_lower = str(exc).lower()
+            if "message to delete not found" in msg_lower or "message not found" in msg_lower:
+                logger.info("频道消息已不存在，跳过清理 (chat_id=%s, msg_id=%s)", target_chat, c_msg_id)
+                continue
+            failed_count += 1
+            if "message can't be deleted" in msg_lower or "not enough rights" in msg_lower:
+                if blocked_reason is None:
+                    blocked_reason = await _diagnose_channel_delete_block(bot, target_chat)
+                logger.warning(
+                    "无法删除频道消息 (chat_id=%s, msg_id=%s): %s (%s)",
+                    target_chat,
+                    c_msg_id,
+                    exc,
+                    blocked_reason,
+                )
+            else:
+                logger.warning("删除频道消息失败 (chat_id=%s, msg_id=%s): %s", target_chat, c_msg_id, exc)
+    return deleted_count, failed_count, blocked_reason
 
 
 class TaskService:
@@ -303,6 +365,8 @@ class TaskService:
                 "title": clean_url,
                 "found_in_db": False,
                 "deleted_channel_msgs": 0,
+                "failed_channel_msgs": 0,
+                "channel_delete_reason": None,
                 "deleted_telegraph_count": 1,
                 "deleted_r2_count": 0,
                 "deleted_chapters": 0,
@@ -354,6 +418,8 @@ class TaskService:
         totals = {
             "deleted_manga_count": 0,
             "deleted_channel_msgs": 0,
+            "failed_channel_msgs": 0,
+            "channel_delete_reason": None,
             "deleted_telegraph_count": 0,
             "deleted_r2_count": 0,
             "deleted_chapters": 0,
@@ -376,6 +442,7 @@ class TaskService:
                 totals["deleted_manga_count"] += 1
                 for key in (
                     "deleted_channel_msgs",
+                    "failed_channel_msgs",
                     "deleted_telegraph_count",
                     "deleted_r2_count",
                     "deleted_chapters",
@@ -383,6 +450,8 @@ class TaskService:
                     "deleted_local_files",
                 ):
                     totals[key] += res[key]
+                if not totals["channel_delete_reason"] and res.get("channel_delete_reason"):
+                    totals["channel_delete_reason"] = res["channel_delete_reason"]
 
             if storage_root:
                 totals["deleted_local_files"] += _clear_storage_subdirs(Path(storage_root).resolve())
@@ -427,18 +496,10 @@ class TaskService:
                     logger.warning("删除 Telegraph 页面异常 (source_id=%s): %s", source_id, exc)
 
         # 3. Channel message deletion
-        deleted_channel_msgs = 0
-        if bot and channel_id:
-            channel_str = str(channel_id).strip()
-            target_chat = int(channel_str) if channel_str.lstrip("-").isdigit() and channel_str != "-" else channel_str
-            for t in tasks:
-                c_msg_id = t.get("channel_message_id")
-                if c_msg_id:
-                    try:
-                        await bot.delete_message(chat_id=target_chat, message_id=c_msg_id)
-                        deleted_channel_msgs += 1
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("删除频道消息失败 (chat_id=%s, msg_id=%s): %s", target_chat, c_msg_id, exc)
+        msg_ids = list(dict.fromkeys(c_msg_id for t in tasks if (c_msg_id := t.get("channel_message_id"))))
+        deleted_channel_msgs, failed_channel_msgs, channel_delete_reason = await _delete_channel_messages(
+            bot, channel_id, msg_ids
+        )
 
         # 4. R2 / S3 storage deletion
         deleted_r2_count = 0
@@ -460,6 +521,8 @@ class TaskService:
             "title": title,
             "found_in_db": bool(manga_info),
             "deleted_channel_msgs": deleted_channel_msgs,
+            "failed_channel_msgs": failed_channel_msgs,
+            "channel_delete_reason": channel_delete_reason,
             "deleted_telegraph_count": deleted_telegraph_count,
             "deleted_r2_count": deleted_r2_count,
             "deleted_chapters": len(chapters),

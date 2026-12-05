@@ -8,7 +8,8 @@ import tempfile
 import time
 import traceback
 import warnings
-from contextlib import contextmanager, redirect_stdout
+from collections import deque
+from contextlib import contextmanager, redirect_stdout, suppress
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -28,19 +29,60 @@ def at_stage(phase, operation, *args):
         raise StageError(phase) from exc
 
 
+def _iter_exception_tree(root_exc, limit=16):
+    """Collect chained exceptions and SDK retry_errors without exposing messages."""
+    chain, seen = [], set()
+    queue = deque([root_exc])
+    while queue and len(chain) < limit:
+        current = queue.popleft()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        chain.append(current)
+        if current.__cause__ is not None:
+            queue.append(current.__cause__)
+        if current.__context__ is not None:
+            queue.append(current.__context__)
+        retry_errors = None
+        with suppress(AttributeError, LookupError, TypeError, ValueError):
+            retry_errors = getattr(current, "errors", None)
+        if not isinstance(retry_errors, (list, tuple)):
+            context = getattr(current, "context", None)
+            if isinstance(context, dict):
+                retry_errors = context.get("retry_errors")
+        if isinstance(retry_errors, (list, tuple)):
+            for entry in retry_errors[:8]:
+                inner = entry.get("error") if isinstance(entry, dict) else entry
+                if isinstance(inner, BaseException):
+                    queue.append(inner)
+    return chain
+
+
+def _extract_http_status(item):
+    """Safely extract an HTTP status code from .response or SDK .resp wrappers."""
+    candidates = [getattr(item, "response", None)]
+    with suppress(AttributeError, LookupError, TypeError, ValueError):
+        candidates.append(getattr(item, "resp", None))
+    for resp in candidates:
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+            return code
+    return None
+
+
 def classify_error(exc, phase):
     """Return diagnostic structure without SDK messages, URLs or credentials."""
     if isinstance(exc, StageError):
         phase = exc.phase
         exc = exc.__cause__ or exc
-    chain, current = [], exc
-    while current is not None and len(chain) < 6 and current not in chain:
-        chain.append(current)
-        current = current.__cause__ or current.__context__
-    names = [type(item).__name__ for item in chain]
+    chain = _iter_exception_tree(exc)
+    names = list(dict.fromkeys(type(item).__name__ for item in chain))
     lower = " ".join(names).lower()
-    statuses = [getattr(getattr(item, "response", None), "status_code", None) for item in chain]
-    status = next((s for s in statuses if isinstance(s, int) and 100 <= s <= 599), None)
+    statuses = [code for item in chain if (code := _extract_http_status(item)) is not None]
+    status = next(
+        (s for s in statuses if s == 429 or s >= 500),
+        statuses[0] if statuses else None,
+    )
     job_error = next((item for item in chain if isinstance(item, JobError)), None)
     if job_error is not None:
         code = job_error.code
@@ -60,7 +102,11 @@ def classify_error(exc, phase):
         code = "SERVER_ERROR"
     elif "timeout" in lower:
         code = "TIMEOUT"
-    elif any(name in lower for name in ("connection", "ssl", "proxy", "gaierror")):
+    elif any(name in lower for name in (
+        "connection", "ssl", "proxy", "gaierror", "dnserror",
+        "certificate", "incompleteread", "chunkedencoding",
+        "curlerror", "requestexception", "network",
+    )):
         code = "NETWORK"
     elif any(isinstance(item, (ImportError, AttributeError, TypeError)) for item in chain):
         code = "JM_SDK_INCOMPATIBLE"
@@ -68,6 +114,8 @@ def classify_error(exc, phase):
         code = "JM_NOT_FOUND"
     elif "responseunexpectedexception" in lower:
         code = "JM_RESPONSE_UNEXPECTED"
+    elif "requestretryallfailexception" in lower:
+        code = "NETWORK"
     elif phase == "client_init":
         code = "JM_CONFIG_ERROR"
     else:
@@ -84,11 +132,17 @@ def classify_error(exc, phase):
     }}}
 
 
+def _configured_domains():
+    return [s.strip() for s in os.getenv("JM_API_DOMAINS", "").split(",") if s.strip()]
+
+
 def make_client(low_memory=False):
     from jmcomic import JmOption
-    options = {"log": False, "client": {"impl": "api", "retry_times": 0,
+    domains = _configured_domains()
+    # retry_times enables jmcomic's built-in domain rotation across candidate API and CDN hosts.
+    retry_times = max(3, min(len(domains) - 1, 5)) if len(domains) > 1 else 3
+    options = {"log": False, "client": {"impl": "api", "retry_times": retry_times,
                "postman": {"meta_data": {"timeout": 30}}}}
-    domains = [s.strip() for s in os.getenv("JM_API_DOMAINS", "").split(",") if s.strip()]
     if domains:
         options["client"]["domain"] = domains
     if low_memory:
@@ -98,22 +152,40 @@ def make_client(low_memory=False):
     option = JmOption.construct(options)
     if low_memory:
         option.client.postman.meta_data.src_dict.pop('impersonate', None)
-    return option.new_jm_client()
+    try:
+        return option.new_jm_client()
+    except Exception as exc:
+        if not domains and type(exc).__name__ == "RequestRetryAllFailException":
+            from jmcomic import JmModuleConfig
+            updated = getattr(JmModuleConfig, "DOMAIN_API_UPDATED_LIST", None)
+            if updated and sorted(updated) != sorted(JmModuleConfig.DOMAIN_API_LIST):
+                prev_flag = JmModuleConfig.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN
+                JmModuleConfig.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN = False
+                try:
+                    return option.new_jm_client()
+                finally:
+                    JmModuleConfig.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN = prev_flag
+        raise
 
 
 def initialize_client(low_memory=False):
     """Retry only client construction, never replay a successful download.
 
-    The SDK's internal retries remain disabled. Initialization has at most three
-    attempts per process; the parent operation timeout still bounds total time.
-    Auth errors, missing content and invalid configuration are not retried here.
+    Initialization has at most three attempts per process while bounded by total
+    elapsed time; SDK retry_times handles per-request domain failover. Auth errors,
+    missing content and invalid configuration are not retried here.
     """
+    started = time.monotonic()
     for attempt in range(3):
         try:
             return make_client(low_memory=True) if low_memory else make_client()
         except Exception as exc:
             code = classify_error(exc, "client_init")["error"]["code"]
-            if attempt == 2 or code not in {"TIMEOUT", "NETWORK", "SERVER_ERROR", "JM_RESPONSE_UNEXPECTED"}:
+            if (
+                attempt == 2
+                or code not in {"TIMEOUT", "NETWORK", "SERVER_ERROR", "JM_RESPONSE_UNEXPECTED"}
+                or time.monotonic() - started >= 90
+            ):
                 raise
             time.sleep(2 ** attempt)
 

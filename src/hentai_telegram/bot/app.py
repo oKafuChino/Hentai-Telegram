@@ -72,6 +72,15 @@ def _safe_error(exc: BaseException) -> str:
     return re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", str(exc))
 
 
+def _format_channel_delete_line(res: dict) -> str:
+    deleted = res["deleted_channel_msgs"]
+    failed = res.get("failed_channel_msgs", 0)
+    if failed:
+        reason = res.get("channel_delete_reason") or "请检查 /channel 删除权限或在频道手动清理"
+        return f"• <b>频道消息</b>：已删除 {deleted} 条（{failed} 条无法删除：{escape(reason)}）"
+    return f"• <b>频道消息</b>：已删除 {deleted} 条"
+
+
 def _tail_logs_html(logs: str, max_utf16: int = 3800, max_html: int = 3900) -> str:
     text = logs or ""
     if len(text.encode("utf-16-le")) // 2 > max_utf16:
@@ -209,12 +218,18 @@ def create_dispatcher(
         msg = await message.answer("⏳ 正在检查目标频道状态与权限...")
         try:
             info = await publisher.verify_channel()
+            delete_perm = (
+                "已具备管理员删帖权限"
+                if info.get("can_delete_messages", True)
+                else "⚠️ 缺少『删除消息』(can_delete_messages) 权限（/del 可能无法删除频道消息）"
+            )
             await msg.edit_text(
                 f"✅ <b>频道检查正常</b>\n\n"
                 f"• 频道名称：{escape(info.get('title', '未知'))}\n"
                 f"• 频道 ID：<code>{info.get('id')}</code>\n"
                 f"• 用户名：@{info.get('username') or '私有频道'}\n"
-                f"• 发布权限：已具备管理员发帖权限",
+                f"• 发布权限：已具备管理员发帖权限\n"
+                f"• 删帖权限：{delete_perm}",
                 parse_mode="HTML",
             )
         except Exception as exc:  # noqa: BLE001
@@ -314,7 +329,7 @@ def create_dispatcher(
                 f"• <b>目标名称</b>：{escape(res['title'])}",
                 id_line,
                 f"• <b>Telegraph 页面</b>：已清空删除 {res['deleted_telegraph_count']} 篇",
-                f"• <b>频道消息</b>：已删除 {res['deleted_channel_msgs']} 条",
+                _format_channel_delete_line(res),
                 f"• <b>R2 对象存储</b>：已清理 {res['deleted_r2_count']} 个文件",
                 f"• <b>数据库记录</b>：已清理 {res['deleted_chapters']} 个章节 / {res['deleted_tasks']} 个任务",
             ]
@@ -383,7 +398,7 @@ def create_dispatcher(
                 "🗑 <b>全部内容已移除</b>\n",
                 f"• <b>移除漫画</b>：{res['deleted_manga_count']} 本",
                 f"• <b>Telegraph 页面</b>：已清空删除 {res['deleted_telegraph_count']} 篇",
-                f"• <b>频道消息</b>：已删除 {res['deleted_channel_msgs']} 条",
+                _format_channel_delete_line(res),
                 f"• <b>R2 对象存储</b>：已清理 {res['deleted_r2_count']} 个文件",
                 f"• <b>本地缓存/临时文件</b>：已清理 {res['deleted_local_files']} 项",
                 f"• <b>数据库记录</b>：已清理 {res['deleted_chapters']} 个章节 / {res['deleted_tasks']} 个任务",
