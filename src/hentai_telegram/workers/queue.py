@@ -376,7 +376,7 @@ class Worker:
                     first_ch_pages = len(json.loads(updated_chapters[0]["pages"]))
                 except (TypeError, ValueError, json.JSONDecodeError):
                     first_ch_pages = 0
-            prewarm_delay = min(6.0, max(base_delay, 2.0 + first_ch_pages * 0.03)) if base_delay > 0 else 0.0
+            prewarm_delay = min(8.0, max(base_delay, 2.5 + first_ch_pages * 0.06)) if base_delay > 0 else 0.0
             self.heartbeat = time.monotonic()
             channel_msg_id = await self.publisher.publish(
                 manga=manga,

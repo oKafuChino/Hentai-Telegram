@@ -449,6 +449,7 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertIn(source_line, caption_text)
         self.assertIn("📝 作者：", caption_text)
         self.assertIn("🆔 漫画 ID：<code>JM12345</code>", caption_text)
+        self.assertIn('⚡ <b>即时阅读</b>：<a href="https://telegra.ph/manga-1">Telegraph 全文阅读</a>', caption_text)
         self.assertNotIn("在线阅读（Telegraph）", caption_text)
         self.assertNotIn("点击在线阅读全文", caption_text)
         self.assertIsNone(kwargs.get("reply_markup"))
@@ -785,11 +786,28 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
             mock_cp.assert_called_once()
             call_args = mock_cp.call_args
             passed_nodes = call_args[0][2]
-            # Verify nodes only contain figure/img, no p or hr tags
-            self.assertEqual(len(passed_nodes), 2)
-            for node in passed_nodes:
+            # Cover and gallery images come first as figure/img, followed by a concise non-promo footer paragraph
+            self.assertEqual(len(passed_nodes), 3)
+            for node in passed_nodes[:-1]:
                 self.assertEqual(node["tag"], "figure")
                 self.assertEqual(node["children"][0]["tag"], "img")
+            self.assertEqual(passed_nodes[-1], {"tag": "p", "children": ["共 2 页"]})
+            self.assertNotIn("test_ch", json.dumps(passed_nodes))
+
+        # Duplicated long manga/chapter titles are deduplicated and bounded cleanly
+        with patch.object(client, "create_page", return_value="https://telegra.ph/short") as mock_cp2:
+            long_title = "伊奈洛 [欶瀾漢化組] (C105) [Horizontal World] 伊ナ落 (ブルーアーカイブ) [中國翻譯] [DL版]"
+            await client.create_chapter_page(
+                AsyncMock(),
+                manga_title=long_title,
+                chapter_title=long_title,
+                ordinal=1,
+                image_urls=["https://img.example.com/1.jpg"],
+            )
+            created_title = mock_cp2.call_args[0][1]
+            self.assertLessEqual(len(created_title), 64)
+            self.assertTrue(created_title.endswith("- 第1话"))
+            self.assertEqual(created_title.count("伊奈洛"), 1)
 
     async def test_create_chapter_page_paginates_large_chapters(self):
         client = TelegraphClient(access_token="test_token", max_images_per_page=2)
@@ -845,6 +863,42 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(session.get.call_args_list[1].args[0], "https://img.example.com/cover.jpg")
 
+    async def test_warm_telegraph_preview_warms_all_page_images(self):
+        page_resp = AsyncMock(status=200)
+        page_resp.text.return_value = (
+            '<html><head><meta property="og:image" content="https://img.example.com/0001.jpg"></head>'
+            '<body><figure><img src="https://img.example.com/0001.jpg"></figure>'
+            '<figure><img src="https://img.example.com/0002.webp"></figure>'
+            '<figure><img src="https://img.example.com/0003.webp"></figure></body></html>'
+        )
+        ok_jpg = AsyncMock(status=200, headers={"Content-Type": "image/jpeg"})
+        ok_jpg.read.return_value = b"\xff\xd8"
+        ok_webp_1 = AsyncMock(status=200, headers={"Content-Type": "image/webp"})
+        ok_webp_1.read.return_value = b"RIFF"
+        ok_webp_2 = AsyncMock(status=200, headers={"Content-Type": "image/webp"})
+        ok_webp_2.read.return_value = b"RIFF"
+
+        session = MagicMock()
+        session.get.return_value.__aenter__.side_effect = [page_resp, ok_jpg, ok_webp_1, ok_webp_2]
+        self.assertTrue(await warm_telegraph_preview(session, "https://telegra.ph/sample-page", retry_delay=0))
+        fetched = [c.args[0] for c in session.get.call_args_list]
+        self.assertEqual(
+            fetched,
+            [
+                "https://telegra.ph/sample-page",
+                "https://img.example.com/0001.jpg",
+                "https://img.example.com/0002.webp",
+                "https://img.example.com/0003.webp",
+            ],
+        )
+
+        # Returns False if an inner image fails HTTP health check
+        bad_webp = AsyncMock(status=403, headers={"Content-Type": "text/html"})
+        bad_webp.read.return_value = b"blocked"
+        session_bad = MagicMock()
+        session_bad.get.return_value.__aenter__.side_effect = [page_resp, ok_jpg, bad_webp, ok_webp_2]
+        self.assertFalse(await warm_telegraph_preview(session_bad, "https://telegra.ph/sample-page", retry_delay=0))
+
     async def test_channel_publisher_prewarms_http_and_private_chat(self):
         bot = AsyncMock()
         prewarm_msg = MagicMock(message_id=101)
@@ -873,6 +927,7 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         prewarm_kwargs = bot.send_message.call_args_list[0].kwargs
         self.assertEqual(prewarm_kwargs["chat_id"], 1001)
         self.assertTrue(prewarm_kwargs["disable_notification"])
+        self.assertIn("https://telegra.ph/manga-1", prewarm_kwargs["text"])
         self.assertEqual(prewarm_kwargs["link_preview_options"].url, "https://telegra.ph/manga-1")
         bot.delete_message.assert_awaited_once_with(chat_id=1001, message_id=101)
         channel_kwargs = bot.send_message.call_args_list[1].kwargs

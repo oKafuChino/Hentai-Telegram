@@ -124,7 +124,7 @@ class ChannelPublisher:
         try:
             prewarm_msg = await self.bot.send_message(
                 chat_id=prewarm_target,
-                text="⏳ 正在预热频道 Instant View 预览...",
+                text=f"⏳ 正在预热频道 Instant View 预览...\n{preview_url}",
                 disable_notification=True,
                 link_preview_options=link_preview_options,
             )
@@ -184,9 +184,25 @@ class ChannelPublisher:
             source_line,
         ]
 
+        # Determine primary Telegraph URL to generate Instant View card
+        preview_url = next(
+            (
+                str(ch["telegraph_url"]).strip()
+                for ch in chapters
+                if ch.get("telegraph_url") and str(ch["telegraph_url"]).strip().startswith(("http://", "https://"))
+            ),
+            None,
+        )
+        if not preview_url and manga.index_url and str(manga.index_url).strip().startswith(("http://", "https://")):
+            preview_url = str(manga.index_url).strip()
+
         chapter_lines: list[str] = []
+        # Include Telegraph URL entity in caption so single-chapter posts also bind preview + clickable fallback
+        if len(chapters) <= 1 and preview_url:
+            chapter_lines.append("")
+            chapter_lines.append(f'⚡ <b>即时阅读</b>：<a href="{escape(preview_url, quote=True)}">Telegraph 全文阅读</a>')
         # Chapter links in text (for multi-chapter manga)
-        if len(chapters) > 1:
+        elif len(chapters) > 1:
             chapter_lines.append("")
             chapter_lines.append("📑 <b>章节列表</b>：")
             if len(chapters) <= 12:
@@ -229,18 +245,6 @@ class ChannelPublisher:
 
         caption = "\n".join(safe_lines)
 
-        # Determine primary Telegraph URL to generate Instant View card
-        preview_url = next(
-            (
-                str(ch["telegraph_url"]).strip()
-                for ch in chapters
-                if ch.get("telegraph_url") and str(ch["telegraph_url"]).strip().startswith(("http://", "https://"))
-            ),
-            None,
-        )
-        if not preview_url and manga.index_url and str(manga.index_url).strip().startswith(("http://", "https://")):
-            preview_url = str(manga.index_url).strip()
-
         from aiogram.exceptions import (
             TelegramBadRequest,
             TelegramForbiddenError,
@@ -256,8 +260,8 @@ class ChannelPublisher:
         )
 
         if preview_url:
-            if http_session is not None:
-                await warm_telegraph_preview(http_session, preview_url)
+            if http_session is not None and not await warm_telegraph_preview(http_session, preview_url):
+                logger.warning("publish_telegraph_warm_incomplete url=%s", preview_url)
             prewarm_target = _normalize_chat_target(self.cache_chat_id) or _normalize_chat_target(prewarm_chat_id)
             if prewarm_target not in (None, 0) and prewarm_target != target:
                 effective_delay = self.prewarm_delay if prewarm_delay is None else max(0.0, float(prewarm_delay))

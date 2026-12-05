@@ -50,6 +50,43 @@ _OG_IMAGE_RE = re.compile(
     r'<meta\b(?=[^>]*\bproperty=["\']og:image["\'])(?=[^>]*\bcontent=["\']([^"\']+)["\'])[^>]*>',
     re.IGNORECASE,
 )
+_IMG_SRC_RE = re.compile(
+    r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+
+
+def _extract_img_srcs(page_html: str) -> list[str]:
+    """Extract unique HTTP(S) image URLs referenced by <img> tags in Telegraph HTML."""
+    seen: list[str] = []
+    for raw in _IMG_SRC_RE.findall(page_html or ""):
+        candidate = unescape(raw).strip()
+        if candidate.startswith(("http://", "https://")) and candidate not in seen:
+            seen.append(candidate)
+    return seen
+
+
+def _format_chapter_page_title(manga_title: str, chapter_title: str, ordinal: int, max_len: int = 64) -> str:
+    """Build a concise, non-duplicated Telegraph title to keep percent-encoded slugs compact."""
+    m = " ".join(str(manga_title or "").split())
+    c = " ".join(str(chapter_title or "").split())
+    generic = {f"第{ordinal}话", f"第 {ordinal} 话", f"第{ordinal}話", f"第 {ordinal} 話", "全本", "单行本"}
+    if not c or c == m or m.startswith(c) or c in generic:
+        suffix = f" - 第{ordinal}话"
+        raw = f"{m}{suffix}" if m else f"第{ordinal}话"
+    elif c.startswith(m):
+        suffix = ""
+        raw = c
+    else:
+        suffix = ""
+        raw = f"{m} - 第{ordinal}话 {c}".strip() if m else c
+
+    if len(raw) <= max_len:
+        return raw or f"第{ordinal}话"
+    if suffix and len(suffix) < max_len:
+        head_budget = max_len - len(suffix)
+        return f"{m[:head_budget].rstrip()}{suffix}"
+    return raw[:max_len].rstrip()
 
 
 def extract_og_image(page_html: str) -> str | None:
@@ -76,6 +113,7 @@ async def warm_telegraph_preview(
     headers = {"User-Agent": _TELEGRAM_BOT_UA}
     timeout = aiohttp.ClientTimeout(total=10)
     og_image_url: str | None = None
+    html_text = ""
     page_ok = False
 
     for attempt in range(3):
@@ -95,29 +133,47 @@ async def warm_telegraph_preview(
     if not page_ok:
         logger.warning("warm_telegraph_page_unready url=%s", page_url)
         return False
-    if not og_image_url:
-        return True
 
-    for attempt in range(2):
-        try:
-            async with session.get(og_image_url, headers=headers, timeout=timeout) as img_resp:
-                content_type = (img_resp.headers.get("Content-Type") or "").lower()
-                await img_resp.read()
-                if img_resp.status == 200 and (not content_type or content_type.startswith("image/")):
-                    return True
-                logger.warning(
-                    "warm_telegraph_cover_unhealthy url=%s status=%s content_type=%s",
-                    og_image_url,
-                    img_resp.status,
-                    content_type,
-                )
-                return False
-        except (TimeoutError, aiohttp.ClientError) as exc:
-            logger.debug("warm_telegraph_cover_error url=%s attempt=%d error=%s", og_image_url, attempt + 1, exc)
-            if attempt == 0 and retry_delay > 0:
-                await asyncio.sleep(retry_delay)
+    async def _fetch_img(img_url: str, retries: int = 1) -> bool:
+        for attempt in range(retries + 1):
+            try:
+                async with session.get(img_url, headers=headers, timeout=timeout) as img_resp:
+                    content_type = (img_resp.headers.get("Content-Type") or "").lower()
+                    await img_resp.read()
+                    if img_resp.status == 200 and (not content_type or content_type.startswith("image/")):
+                        return True
+                    logger.warning(
+                        "warm_telegraph_cover_unhealthy url=%s status=%s content_type=%s",
+                        img_url,
+                        img_resp.status,
+                        content_type,
+                    )
+                    return False
+            except (TimeoutError, aiohttp.ClientError) as exc:
+                logger.debug("warm_telegraph_cover_error url=%s attempt=%d error=%s", img_url, attempt + 1, exc)
+                if attempt < retries and retry_delay > 0:
+                    await asyncio.sleep(retry_delay)
+        return False
 
-    return False
+    cover_ok = True
+    if og_image_url:
+        cover_ok = await _fetch_img(og_image_url, retries=1)
+
+    extra_imgs = [u for u in _extract_img_srcs(html_text) if u != og_image_url]
+    if extra_imgs:
+        sem = asyncio.Semaphore(8)
+
+        async def _warm_one(img_url: str) -> bool:
+            async with sem:
+                return await _fetch_img(img_url, retries=0)
+
+        results = await asyncio.gather(*(_warm_one(u) for u in extra_imgs))
+        failed = sum(1 for ok in results if not ok)
+        if failed:
+            logger.warning("warm_telegraph_images_unhealthy url=%s failed=%d total=%d", page_url, failed, len(extra_imgs))
+            return False
+
+    return cover_ok
 
 
 class TelegraphError(JobError):
@@ -558,7 +614,7 @@ class TelegraphClient:
         if not image_urls:
             raise TelegraphError("没有图片可发布到 Telegraph", retryable=False)
 
-        page_title = f"{manga_title} - 第{ordinal}话 {chapter_title}".strip()
+        page_title = _format_chapter_page_title(manga_title, chapter_title, ordinal)
         limit = self.max_images_per_page
 
         if len(image_urls) <= limit:
@@ -569,6 +625,8 @@ class TelegraphClient:
                 }
                 for url in image_urls
             ]
+            # Add a concise footer paragraph after the cover figure so og:description is non-empty
+            nodes.append({"tag": "p", "children": [f"共 {len(image_urls)} 页"]})
             return await self.create_page(session, page_title, nodes)
 
         num_pages = math.ceil(len(image_urls) / limit)
