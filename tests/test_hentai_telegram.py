@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import quote
 
 from PIL import Image
 
@@ -18,6 +19,7 @@ from hentai_telegram.domain.models import Chapter, Manga, Page
 from hentai_telegram.integrations.telegraph import (
     TelegraphClient,
     TelegraphError,
+    _format_chapter_page_title,
     warm_telegraph_preview,
 )
 from hentai_telegram.providers.command import CommandProvider
@@ -974,6 +976,90 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         # FakeProvider has 2 chapters x 2 pages = 4 images: only the 1st image is JPEG, all others are WEBP
         self.assertEqual(uploaded_suffixes, [".jpg", ".webp", ".webp", ".webp"])
 
+    def test_s3_build_key_version_scoping_and_delete_prefix(self):
+        with patch("boto3.client") as mock_boto:
+            mock_boto_client = MagicMock()
+            mock_paginator = MagicMock()
+            mock_paginator.paginate.side_effect = [
+                [{"Contents": [
+                    {"Key": "manga/1046534/0001/0002.webp"},
+                    {"Key": "manga/1046534/0001/ef975d29_0002.webp"},
+                ]}],
+                [],
+            ]
+            mock_boto_client.get_paginator.return_value = mock_paginator
+            mock_boto_client.delete_objects.return_value = {"Deleted": [
+                {"Key": "manga/1046534/0001/0002.webp"},
+                {"Key": "manga/1046534/0001/ef975d29_0002.webp"},
+            ]}
+            mock_boto.return_value = mock_boto_client
+
+            s3 = S3StorageClient("https://img.example.com", "bucket", "ak", "sk")
+            self.assertEqual(s3.build_key("1046534", 1, 2, ".webp"), "manga/1046534/0001/0002.webp")
+            self.assertEqual(
+                s3.build_key("1046534", 1, 2, ".webp", version="ef975d29"),
+                "manga/1046534/0001/ef975d29_0002.webp",
+            )
+            with self.assertRaises(ValueError):
+                s3.build_key("1046534", 1, 2, ".webp", version="../bad")
+
+            deleted = s3.delete_manga_objects_sync("1046534")
+            self.assertEqual(deleted, 2)
+            prefixes = [call.kwargs["Prefix"] for call in mock_paginator.paginate.call_args_list]
+            self.assertEqual(prefixes, ["manga/1046534/", "manga_1046534/"])
+
+    async def test_worker_redownload_uses_fresh_task_version_for_s3_keys(self):
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
+        uploaded_keys: list[str | None] = []
+
+        async def fake_upload(_session, _path, key=None):
+            uploaded_keys.append(key)
+            return f"https://img.example.com/{key}"
+
+        with patch("boto3.client"):
+            s3 = S3StorageClient("https://img.example.com", "bucket", "ak", "sk")
+        self.telegraph.s3_client = s3
+        self.telegraph.upload_image = AsyncMock(side_effect=fake_upload)
+        self.telegraph.create_chapter_page = AsyncMock(return_value="https://telegra.ph/ch")
+        self.telegraph.create_index_page = AsyncMock(return_value="https://telegra.ph/idx")
+        self.publisher.publish = AsyncMock(return_value=555)
+
+        mixed_settings = replace(
+            self.settings,
+            image_format="WEBP",
+            telegraph_cover_jpeg=True,
+            instant_view_prewarm_delay=0.0,
+        )
+        worker = Worker(self.store, self.provider, self.telegraph, self.publisher, mixed_settings)
+
+        task1 = await svc.download("1046534", 1001, 1001, message_id=40)
+        self.assertTrue(await worker.run_once())
+        first_keys = list(uploaded_keys)
+        self.assertEqual(len(first_keys), 4)
+        self.assertTrue(first_keys[0].startswith(f"manga/1046534/0001/{task1['id'][:8]}_0001."))
+        self.assertTrue(all(k and k.startswith("manga/1046534/") for k in first_keys))
+
+        uploaded_keys.clear()
+        task2 = await svc.download("1046534", 1001, 1001, message_id=41, force=True)
+        self.assertTrue(await worker.run_once())
+        second_keys = list(uploaded_keys)
+        self.assertEqual(len(second_keys), 4)
+        self.assertTrue(second_keys[0].startswith(f"manga/1046534/0001/{task2['id'][:8]}_0001."))
+        self.assertTrue(set(first_keys).isdisjoint(set(second_keys)))
+
+    def test_format_chapter_page_title_caps_encoded_cjk_slug_bytes(self):
+        self.assertEqual(
+            _format_chapter_page_title("测试漫画标题", "第一话", 1),
+            "测试漫画标题 - 第1话 第一话",
+        )
+        for long_title in (
+            "伊奈洛 [欶瀾漢化組] (C105) [Horizontal World (またのんき)] イナ落 (ブルーアーカイブ) [中國翻譯] [DL版]",
+            "羈絆之痕 (C108) [Inharmonicity (ホトケノザ)] 絆跡 (ブルーアーカイブ) [中國翻譯] [DL版]",
+        ):
+            slug = _format_chapter_page_title(long_title, "第1话", 1)
+            url = f"https://telegra.ph/{quote(slug, safe='-')}-12-06-99"
+            self.assertLessEqual(len(url), 220)
+            self.assertTrue(slug.endswith(" - 第1话"))
 
 
 if __name__ == "__main__":

@@ -3,8 +3,10 @@ import errno
 import json
 import logging
 import random
+import re
 import shutil
 import time
+import uuid
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -299,11 +301,16 @@ class Worker:
                             page_key_token: int | str = (
                                 p.number if len(upload_files) == 1 else f"{p.number:04d}_{slice_idx:02d}"
                             )
+                            task_version = (
+                                re.sub(r"[^A-Za-z0-9_-]", "", str(task.get("id") or ""))[:8]
+                                or uuid.uuid4().hex[:8]
+                            )
                             s3_key = self.telegraph.s3_client.build_key(
                                 manga_storage_id(manga.source, manga.source_id),
                                 chapter.ordinal,
                                 page_key_token,
                                 upload_file.suffix,
+                                version=task_version,
                             )
 
                         img_url = await self.guarded(
@@ -376,7 +383,7 @@ class Worker:
                     first_ch_pages = len(json.loads(updated_chapters[0]["pages"]))
                 except (TypeError, ValueError, json.JSONDecodeError):
                     first_ch_pages = 0
-            prewarm_delay = min(8.0, max(base_delay, 2.5 + first_ch_pages * 0.06)) if base_delay > 0 else 0.0
+            prewarm_delay = min(12.0, max(base_delay, 3.0 + first_ch_pages * 0.12)) if base_delay > 0 else 0.0
             self.heartbeat = time.monotonic()
             channel_msg_id = await self.publisher.publish(
                 manga=manga,

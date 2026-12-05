@@ -66,27 +66,66 @@ def _extract_img_srcs(page_html: str) -> list[str]:
     return seen
 
 
-def _format_chapter_page_title(manga_title: str, chapter_title: str, ordinal: int, max_len: int = 64) -> str:
-    """Build a concise, non-duplicated Telegraph title to keep percent-encoded slugs compact."""
+def _trim_to_slug_budget(head: str, suffix: str, max_len: int, max_slug_bytes: int) -> str:
+    """Trim head so character length and percent-encoded Telegraph slug stay within limits."""
+    from urllib.parse import quote
+
+    def _encoded_len(text: str) -> int:
+        return len(quote(text, safe="-_~"))
+
+    candidate = f"{head.rstrip()}{suffix}" if head.strip() else suffix.strip()
+    if len(candidate) <= max_len and _encoded_len(candidate) <= max_slug_bytes:
+        return candidate
+    if suffix and len(suffix) < max_len and _encoded_len(suffix) < max_slug_bytes:
+        lo, hi = 0, min(len(head), max_len - len(suffix))
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            trial = f"{head[:mid].rstrip()}{suffix}"
+            if len(trial) <= max_len and _encoded_len(trial) <= max_slug_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        return f"{head[:lo].rstrip()}{suffix}" if lo > 0 else suffix.lstrip(" -")
+
+    combined = f"{head}{suffix}".strip()
+    lo, hi = 0, min(len(combined), max_len)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        trial = combined[:mid].rstrip()
+        if len(trial) <= max_len and _encoded_len(trial) <= max_slug_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return combined[:lo].rstrip() or combined[:1]
+
+
+def _format_chapter_page_title(
+    manga_title: str,
+    chapter_title: str,
+    ordinal: int,
+    max_len: int = 64,
+    max_slug_bytes: int = 180,
+) -> str:
+    """Build a concise, non-duplicated Telegraph title keeping percent-encoded slugs under 255 bytes."""
     m = " ".join(str(manga_title or "").split())
     c = " ".join(str(chapter_title or "").split())
     generic = {f"第{ordinal}话", f"第 {ordinal} 话", f"第{ordinal}話", f"第 {ordinal} 話", "全本", "单行本"}
     if not c or c == m or m.startswith(c) or c in generic:
         suffix = f" - 第{ordinal}话"
-        raw = f"{m}{suffix}" if m else f"第{ordinal}话"
+        head = m
+        fallback = f"第{ordinal}话"
     elif c.startswith(m):
         suffix = ""
-        raw = c
+        head = c
+        fallback = f"第{ordinal}话"
     else:
         suffix = ""
-        raw = f"{m} - 第{ordinal}话 {c}".strip() if m else c
+        head = f"{m} - 第{ordinal}话 {c}".strip() if m else c
+        fallback = f"第{ordinal}话"
 
-    if len(raw) <= max_len:
-        return raw or f"第{ordinal}话"
-    if suffix and len(suffix) < max_len:
-        head_budget = max_len - len(suffix)
-        return f"{m[:head_budget].rstrip()}{suffix}"
-    return raw[:max_len].rstrip()
+    if not head and not suffix:
+        return fallback
+    return _trim_to_slug_budget(head, suffix, max_len, max_slug_bytes) or fallback
 
 
 def extract_og_image(page_html: str) -> str | None:
