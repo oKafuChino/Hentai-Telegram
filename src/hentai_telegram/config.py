@@ -36,6 +36,10 @@ class Settings:
     telegraph_access_token: str = field(default="", repr=False)
     telegraph_author_name: str = "Hentai-Telegram"
     telegraph_author_url: str = ""
+    telegraph_max_images_per_page: int = 100
+    telegraph_allow_webp: bool = False
+    telegram_cache_chat_id: str = ""
+    instant_view_prewarm_delay: float = 3.0
     catbox_userhash: str = field(default="", repr=False)
     s3_endpoint_url: str = ""
     s3_bucket_name: str = ""
@@ -44,13 +48,14 @@ class Settings:
     s3_public_url: str = ""
     s3_region_name: str = "auto"
     s3_key_prefix: str = "manga/"
-    image_format: str = "WEBP"
+    image_format: str = "JPEG"
     image_optimize_enabled: bool = True
     image_jpeg_quality: int = 85
     image_max_width: int = 1600
     image_min_compress_bytes: int = 100 * 1024
     max_width_bw: int = 1280
     max_width_color: int = 1440
+    max_slice_height: int = 2400
     quality_bw: int = 75
     quality_color: int = 80
     grayscale_threshold: float = 3.5
@@ -129,18 +134,29 @@ class Settings:
         ).strip()
 
         opt_enabled = os.getenv("IMAGE_OPTIMIZE_ENABLED", "true").lower() in {"true", "1", "yes"}
-        img_format = os.getenv("IMAGE_FORMAT", "WEBP").strip().upper()
+        img_format = os.getenv("IMAGE_FORMAT", "JPEG").strip().upper() or "JPEG"
+        if img_format == "JPG":
+            img_format = "JPEG"
         jpeg_quality = _int("IMAGE_JPEG_QUALITY", 85)
         max_width = _int("IMAGE_MAX_WIDTH", 1600)
         min_bytes = _int("IMAGE_MIN_COMPRESS_BYTES", 100 * 1024)
         max_w_bw = _int("MAX_WIDTH_BW", 1280)
         max_w_color = _int("MAX_WIDTH_COLOR", 1440)
+        max_slice_h = max(0, _int("MAX_SLICE_HEIGHT", 2400))
         q_bw = _int("QUALITY_BW", 75)
         q_color = _int("QUALITY_COLOR", 80)
         try:
             gray_th = float(os.getenv("GRAYSCALE_THRESHOLD", "3.5"))
         except ValueError:
             gray_th = 3.5
+        telegraph_max_images = _int("TELEGRAPH_MAX_IMAGES_PER_PAGE", 100)
+        telegraph_allow_webp = os.getenv("TELEGRAPH_ALLOW_WEBP", "false").lower() in {"true", "1", "yes"}
+        cache_chat_id = (os.getenv("TELEGRAM_CACHE_CHAT_ID") or os.getenv("TG_CACHE_CHAT_ID") or "").strip()
+        try:
+            prewarm_delay = float(os.getenv("INSTANT_VIEW_PREWARM_DELAY", "3.0"))
+        except ValueError:
+            prewarm_delay = 3.0
+        prewarm_delay = min(max(prewarm_delay, 0.0), 15.0)
 
         return cls(
             telegram_bot_token=token,
@@ -167,6 +183,10 @@ class Settings:
             telegraph_access_token=os.getenv("TELEGRAPH_ACCESS_TOKEN", "").strip(),
             telegraph_author_name=os.getenv("TELEGRAPH_AUTHOR_NAME", "Hentai-Telegram").strip(),
             telegraph_author_url=os.getenv("TELEGRAPH_AUTHOR_URL", "").strip(),
+            telegraph_max_images_per_page=telegraph_max_images,
+            telegraph_allow_webp=telegraph_allow_webp,
+            telegram_cache_chat_id=cache_chat_id,
+            instant_view_prewarm_delay=prewarm_delay,
             catbox_userhash=os.getenv("CATBOX_USERHASH", "").strip(),
             s3_endpoint_url=s3_endpoint,
             s3_bucket_name=s3_bucket,
@@ -175,13 +195,14 @@ class Settings:
             s3_public_url=s3_public,
             s3_region_name=s3_region,
             s3_key_prefix=s3_prefix,
-            image_format=img_format or "WEBP",
+            image_format=img_format,
             image_optimize_enabled=opt_enabled,
             image_jpeg_quality=max(50, min(jpeg_quality, 95)),
             image_max_width=max(0, max_width),
             image_min_compress_bytes=max(0, min_bytes),
             max_width_bw=max(0, max_w_bw),
             max_width_color=max(0, max_w_color),
+            max_slice_height=max_slice_h,
             quality_bw=max(50, min(q_bw, 95)),
             quality_color=max(50, min(q_color, 95)),
             grayscale_threshold=gray_th,
@@ -196,6 +217,9 @@ class Settings:
             "max_pixels",
             "max_chapter_pages",
             "max_task_bytes",
+            "telegraph_max_images_per_page",
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须为正整数")
+        if self.instant_view_prewarm_delay < 0:
+            raise ValueError("instant_view_prewarm_delay 不能为负数")

@@ -63,10 +63,16 @@ async def run(settings: Settings, db_path, recent_logs):
         token_file=db_path.parent / "telegraph_token.txt",
         catbox_userhash=settings.catbox_userhash,
         s3_client=s3_client,
+        max_images_per_page=settings.telegraph_max_images_per_page,
     )
 
     bot = Bot(settings.telegram_bot_token)
-    publisher = ChannelPublisher(bot, settings.telegram_channel_id)
+    publisher = ChannelPublisher(
+        bot,
+        settings.telegram_channel_id,
+        cache_chat_id=settings.telegram_cache_chat_id,
+        prewarm_delay=settings.instant_view_prewarm_delay,
+    )
     worker = Worker(
         store, provider, telegraph, publisher, settings,
         exhentai_provider=exhentai_provider, ehentai_provider=ehentai_provider,
@@ -173,9 +179,19 @@ def main():
             else:
                 print(f"• Image Storage: HTTP/Catbox ({settings.telegraph_upload_url})")
             if settings.image_optimize_enabled:
-                print(f"• Image Optimization: Enabled (JPEG Q{settings.image_jpeg_quality}, Max Width: {settings.image_max_width or 'Unlimited'}px)")
+                eff_fmt = (
+                    "JPEG (forced from WEBP for Instant View)"
+                    if settings.image_format == "WEBP" and not settings.telegraph_allow_webp
+                    else settings.image_format
+                )
+                print(
+                    f"• Image Optimization: Enabled ({eff_fmt}, BW Q{settings.quality_bw}/W{settings.max_width_bw}px, "
+                    f"Color Q{settings.quality_color}/W{settings.max_width_color}px)"
+                )
             else:
                 print("• Image Optimization: Disabled")
+            print(f"• Telegraph Max Images/Page: {settings.telegraph_max_images_per_page}")
+            print(f"• Instant View Prewarm Delay: {settings.instant_view_prewarm_delay}s")
             print(f"• Storage Root: {settings.storage_root}")
             return
 

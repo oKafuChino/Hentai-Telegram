@@ -15,7 +15,11 @@ from hentai_telegram.bot.presentation import describe_task
 from hentai_telegram.config import Settings
 from hentai_telegram.db.store import Store
 from hentai_telegram.domain.models import Chapter, Manga, Page
-from hentai_telegram.integrations.telegraph import TelegraphClient, TelegraphError
+from hentai_telegram.integrations.telegraph import (
+    TelegraphClient,
+    TelegraphError,
+    warm_telegraph_preview,
+)
 from hentai_telegram.providers.command import CommandProvider
 from hentai_telegram.runtime import instance_lock
 from hentai_telegram.services.channel_push import ChannelPublisher, channel_post_link
@@ -735,6 +739,129 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
             for node in passed_nodes:
                 self.assertEqual(node["tag"], "figure")
                 self.assertEqual(node["children"][0]["tag"], "img")
+
+    async def test_create_chapter_page_paginates_large_chapters(self):
+        client = TelegraphClient(access_token="test_token", max_images_per_page=2)
+        mock_session = AsyncMock()
+        with (
+            patch.object(
+                client,
+                "create_page",
+                side_effect=["https://telegra.ph/part-1", "https://telegra.ph/part-2"],
+            ) as mock_cp,
+            patch.object(client, "edit_page", return_value=True) as mock_ep,
+            patch("hentai_telegram.integrations.telegraph.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            url = await client.create_chapter_page(
+                mock_session,
+                manga_title="长篇漫画",
+                chapter_title="第1话",
+                ordinal=1,
+                image_urls=[
+                    "https://img.example.com/1.jpg",
+                    "https://img.example.com/2.jpg",
+                    "https://img.example.com/3.jpg",
+                ],
+            )
+        self.assertEqual(url, "https://telegra.ph/part-1")
+        self.assertEqual(mock_cp.call_count, 2)
+        self.assertEqual(mock_ep.call_count, 2)
+        # Part 1 keeps the first image figure at index 0 (nav bar at bottom only)
+        part1_nodes = mock_ep.call_args_list[0].kwargs["content"]
+        self.assertEqual(part1_nodes[0]["tag"], "figure")
+        self.assertEqual(part1_nodes[-1]["tag"], "p")
+        self.assertEqual(part1_nodes[-1]["children"][0]["attrs"]["href"], "https://telegra.ph/part-2")
+        # Part 2 has nav bars at both top and bottom pointing back to Part 1
+        part2_nodes = mock_ep.call_args_list[1].kwargs["content"]
+        self.assertEqual(part2_nodes[0]["tag"], "p")
+        self.assertEqual(part2_nodes[0]["children"][0]["attrs"]["href"], "https://telegra.ph/part-1")
+
+    async def test_warm_telegraph_preview_checks_page_and_cover(self):
+        page_resp = AsyncMock(status=200)
+        page_resp.text.return_value = (
+            '<html><head><meta property="og:image" content="https://img.example.com/cover.jpg"></head></html>'
+        )
+        cover_resp = AsyncMock(status=200, headers={"Content-Type": "image/jpeg"})
+        cover_resp.read.return_value = b"\xff\xd8\xff\xd9"
+
+        session = MagicMock()
+        session.get.return_value.__aenter__.side_effect = [page_resp, cover_resp]
+        self.assertTrue(await warm_telegraph_preview(session, "https://telegra.ph/sample-page", retry_delay=0))
+        self.assertEqual(session.get.call_count, 2)
+        self.assertEqual(
+            session.get.call_args_list[0].kwargs["headers"]["User-Agent"],
+            "TelegramBot (like TwitterBot)",
+        )
+        self.assertEqual(session.get.call_args_list[1].args[0], "https://img.example.com/cover.jpg")
+
+    async def test_channel_publisher_prewarms_http_and_private_chat(self):
+        bot = AsyncMock()
+        prewarm_msg = MagicMock(message_id=101)
+        channel_msg = MagicMock(message_id=888)
+        bot.send_message.side_effect = [prewarm_msg, channel_msg]
+
+        publisher = ChannelPublisher(bot, "-1001234567890", prewarm_delay=0)
+        manga = Manga("jmcomic", "12345", "测试漫画")
+        chapters = [{"ordinal": 1, "title": "第1话", "telegraph_url": "https://telegra.ph/manga-1"}]
+
+        with patch(
+            "hentai_telegram.services.channel_push.warm_telegraph_preview",
+            new_callable=AsyncMock,
+            return_value=True,
+        ) as mock_warm:
+            msg_id = await publisher.publish(
+                manga,
+                chapters,
+                prewarm_chat_id=1001,
+                http_session=MagicMock(),
+            )
+
+        self.assertEqual(msg_id, 888)
+        mock_warm.assert_awaited_once()
+        self.assertEqual(bot.send_message.call_count, 2)
+        prewarm_kwargs = bot.send_message.call_args_list[0].kwargs
+        self.assertEqual(prewarm_kwargs["chat_id"], 1001)
+        self.assertTrue(prewarm_kwargs["disable_notification"])
+        self.assertEqual(prewarm_kwargs["link_preview_options"].url, "https://telegra.ph/manga-1")
+        bot.delete_message.assert_awaited_once_with(chat_id=1001, message_id=101)
+        channel_kwargs = bot.send_message.call_args_list[1].kwargs
+        self.assertEqual(channel_kwargs["chat_id"], -1001234567890)
+
+        # If prewarm fails, channel publish must still succeed
+        bot.reset_mock()
+        bot.send_message.side_effect = [RuntimeError("prewarm failed"), channel_msg]
+        msg_id2 = await publisher.publish(manga, chapters, prewarm_chat_id=1001)
+        self.assertEqual(msg_id2, 888)
+        self.assertEqual(bot.send_message.call_count, 2)
+
+        # If prewarm_chat_id equals channel_id, Telegram prewarm is skipped
+        bot.reset_mock()
+        bot.send_message.side_effect = None
+        bot.send_message.return_value = channel_msg
+        msg_id3 = await publisher.publish(manga, chapters, prewarm_chat_id="-1001234567890")
+        self.assertEqual(msg_id3, 888)
+        bot.send_message.assert_awaited_once()
+
+    async def test_worker_overrides_legacy_webp_setting_to_jpeg(self):
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}))
+        await svc.download("77889", 1001, 1001, message_id=30)
+
+        uploaded_suffixes = []
+
+        async def fake_upload(_session, path, key=None):
+            uploaded_suffixes.append(path.suffix.lower())
+            return f"https://img.example.com/{path.name}"
+
+        self.telegraph.upload_image = AsyncMock(side_effect=fake_upload)
+        self.telegraph.create_chapter_page = AsyncMock(return_value="https://telegra.ph/ch")
+        self.telegraph.create_index_page = AsyncMock(return_value="https://telegra.ph/idx")
+        self.publisher.publish = AsyncMock(return_value=555)
+
+        legacy_webp_settings = replace(self.settings, image_format="WEBP", instant_view_prewarm_delay=0.0)
+        worker = Worker(self.store, self.provider, self.telegraph, self.publisher, legacy_webp_settings)
+        self.assertTrue(await worker.run_once())
+        self.assertTrue(uploaded_suffixes)
+        self.assertTrue(all(ext == ".jpg" for ext in uploaded_suffixes))
 
 
 

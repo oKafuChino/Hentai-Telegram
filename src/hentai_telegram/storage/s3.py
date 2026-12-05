@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import threading
 import uuid
 from pathlib import Path
@@ -33,7 +34,10 @@ class S3StorageClient:
         self.bucket_name = bucket_name.strip()
         self.access_key_id = access_key_id.strip()
         self.secret_access_key = secret_access_key.strip()
-        self.public_url = public_url.strip().rstrip("/")
+        clean_public = public_url.strip().rstrip("/")
+        if clean_public and "://" not in clean_public:
+            clean_public = f"https://{clean_public}"
+        self.public_url = clean_public
         self.region_name = region_name.strip() or "auto"
         self.key_prefix = key_prefix.strip().lstrip("/")
         if self.key_prefix and not self.key_prefix.endswith("/"):
@@ -82,14 +86,20 @@ class S3StorageClient:
         except Exception as exc:
             raise S3StorageError(f"连接存储桶失败: {exc}") from exc
 
-    def build_key(self, source_id: str, chapter_ordinal: int, page_number: int, ext: str) -> str:
+    def build_key(self, source_id: str, chapter_ordinal: int, page_number: int | str, ext: str) -> str:
         """Construct deterministic object key for a manga page."""
         clean_id = str(source_id).strip()
         if not clean_id or any(c in clean_id for c in ("/", "\\", "*", "?", "..")):
             raise ValueError("Invalid source_id for S3 key")
+        if isinstance(page_number, int) and not isinstance(page_number, bool):
+            page_token = f"{page_number:04d}"
+        else:
+            page_token = str(page_number).strip()
+            if not re.fullmatch(r"[0-9]{1,6}(?:_[0-9]{1,4})?", page_token):
+                raise ValueError("Invalid page_number for S3 key")
         ext = ext if ext.startswith(".") else f".{ext}"
         prefix = self.key_prefix
-        return f"{prefix}{clean_id}/{chapter_ordinal:04d}/{page_number:04d}{ext}"
+        return f"{prefix}{clean_id}/{chapter_ordinal:04d}/{page_token}{ext}"
 
     def upload_file_sync(self, local_path: Path, object_key: str, content_type: str) -> str:
         """Synchronously upload a single file to S3/R2/B2."""

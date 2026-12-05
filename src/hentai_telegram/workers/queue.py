@@ -16,7 +16,7 @@ from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, Page, manga_st
 from hentai_telegram.integrations.telegraph import TelegraphClient
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.storage.cbz import contained, staged_pages, validate_image
-from hentai_telegram.storage.optimizer import optimize_image
+from hentai_telegram.storage.optimizer import optimize_image, slice_tall_image
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +236,13 @@ class Worker:
                     progress=f"章节 {chapter.ordinal}/{len(records)}: 正在上传图片 (0/{len(pages)})",
                 )
 
+                raw_format = str(getattr(self.settings, "image_format", "JPEG") or "JPEG").strip().upper()
+                allow_webp = bool(getattr(self.settings, "telegraph_allow_webp", False))
+                effective_format = "JPEG" if (raw_format == "WEBP" and not allow_webp) else raw_format
+                if raw_format == "WEBP" and not allow_webp and idx == 1:
+                    logger.warning("image_format_webp_overridden_to_jpeg_for_instant_view")
+                max_slice_height = int(getattr(self.settings, "max_slice_height", 2400))
+
                 image_urls: list[str] = []
                 for p in pages:
                     self.check(task_id)
@@ -254,31 +261,55 @@ class Worker:
                             quality_color=self.settings.quality_color,
                             grayscale_threshold=self.settings.grayscale_threshold,
                             min_bytes=self.settings.image_min_compress_bytes,
-                            image_format=self.settings.image_format,
+                            image_format=effective_format,
                         )
-
-                    # Save cover from the first available optimized page 1
-                    if cover_path is None and p.number == 1:
-                        candidate_cover = task_stage / f"cover{img_file.suffix}"
-                        shutil.copy2(img_file, candidate_cover)
-                        cover_path = candidate_cover
-
-                    s3_key = None
-                    if self.telegraph.s3_client and self.telegraph.s3_client.is_configured():
-                        s3_key = self.telegraph.s3_client.build_key(
-                            manga_storage_id(manga.source, manga.source_id),
-                            chapter.ordinal,
-                            p.number,
-                            img_file.suffix,
+                        upload_files = slice_tall_image(
+                            img_file,
+                            max_slice_height=max_slice_height,
+                            quality_bw=self.settings.quality_bw,
+                            quality_color=self.settings.quality_color,
+                            grayscale_threshold=self.settings.grayscale_threshold,
+                            image_format=effective_format,
                         )
+                    else:
+                        if not allow_webp and img_file.suffix.lower() == ".webp":
+                            img_file = optimize_image(
+                                img_file,
+                                max_width_bw=0,
+                                max_width_color=0,
+                                quality_bw=90,
+                                quality_color=90,
+                                min_bytes=0,
+                                image_format="JPEG",
+                            )
+                        upload_files = [img_file]
 
-                    img_url = await self.guarded(
-                        task_id,
-                        self.telegraph.upload_image(http_session, img_file, key=s3_key),
-                    )
-                    image_urls.append(img_url)
-                    # Clean up local image file right after upload
-                    img_file.unlink(missing_ok=True)
+                    for slice_idx, upload_file in enumerate(upload_files, start=1):
+                        # Save cover from the first available optimized page 1
+                        if cover_path is None and p.number == 1:
+                            candidate_cover = task_stage / f"cover{upload_file.suffix}"
+                            shutil.copy2(upload_file, candidate_cover)
+                            cover_path = candidate_cover
+
+                        s3_key = None
+                        if self.telegraph.s3_client and self.telegraph.s3_client.is_configured():
+                            page_key_token: int | str = (
+                                p.number if len(upload_files) == 1 else f"{p.number:04d}_{slice_idx:02d}"
+                            )
+                            s3_key = self.telegraph.s3_client.build_key(
+                                manga_storage_id(manga.source, manga.source_id),
+                                chapter.ordinal,
+                                page_key_token,
+                                upload_file.suffix,
+                            )
+
+                        img_url = await self.guarded(
+                            task_id,
+                            self.telegraph.upload_image(http_session, upload_file, key=s3_key),
+                        )
+                        image_urls.append(img_url)
+                        # Clean up local image file right after upload
+                        upload_file.unlink(missing_ok=True)
                     self.store.update(
                         task_id,
                         progress=f"章节 {chapter.ordinal}/{len(records)}: 正在上传图片 ({p.number}/{len(pages)})",
@@ -335,10 +366,22 @@ class Worker:
                 phase="publish",
                 progress="正在发布到 Telegram 频道",
             )
+            base_delay = float(getattr(self.settings, "instant_view_prewarm_delay", 3.0))
+            first_ch_pages = 0
+            if updated_chapters and updated_chapters[0].get("pages"):
+                try:
+                    first_ch_pages = len(json.loads(updated_chapters[0]["pages"]))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    first_ch_pages = 0
+            prewarm_delay = min(6.0, max(base_delay, 2.0 + first_ch_pages * 0.03)) if base_delay > 0 else 0.0
+            self.heartbeat = time.monotonic()
             channel_msg_id = await self.publisher.publish(
                 manga=manga,
                 chapters=updated_chapters,
                 cover_path=cover_path if cover_path and cover_path.exists() else None,
+                prewarm_chat_id=task.get("chat_id"),
+                http_session=http_session,
+                prewarm_delay=prewarm_delay,
             )
             self.heartbeat = time.monotonic()
             self.store.update(

@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import tempfile
+from html import unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -43,6 +45,81 @@ def _flood_wait_seconds(error_msg: str, attempt: int) -> int | None:
     return min(max(raw, 1), 120)
 
 
+_TELEGRAM_BOT_UA = "TelegramBot (like TwitterBot)"
+_OG_IMAGE_RE = re.compile(
+    r'<meta\b(?=[^>]*\bproperty=["\']og:image["\'])(?=[^>]*\bcontent=["\']([^"\']+)["\'])[^>]*>',
+    re.IGNORECASE,
+)
+
+
+def extract_og_image(page_html: str) -> str | None:
+    """Extract and unescape the og:image URL from a Telegraph HTML document."""
+    match = _OG_IMAGE_RE.search(page_html or "")
+    if not match:
+        return None
+    candidate = unescape(match.group(1)).strip()
+    if candidate.startswith(("http://", "https://")):
+        return candidate
+    return None
+
+
+async def warm_telegraph_preview(
+    session: aiohttp.ClientSession,
+    page_url: str,
+    *,
+    retry_delay: float = 0.5,
+) -> bool:
+    """Verify Telegraph edge propagation and warm CDN edge cache for og:image."""
+    if not page_url or not page_url.startswith(("http://", "https://")):
+        return False
+
+    headers = {"User-Agent": _TELEGRAM_BOT_UA}
+    timeout = aiohttp.ClientTimeout(total=10)
+    og_image_url: str | None = None
+    page_ok = False
+
+    for attempt in range(3):
+        try:
+            async with session.get(page_url, headers=headers, timeout=timeout) as resp:
+                if resp.status == 200:
+                    html_text = await resp.text()
+                    page_ok = True
+                    og_image_url = extract_og_image(html_text)
+                    if og_image_url:
+                        break
+        except (TimeoutError, aiohttp.ClientError, UnicodeError) as exc:
+            logger.debug("warm_telegraph_page_error url=%s attempt=%d error=%s", page_url, attempt + 1, exc)
+        if attempt < 2 and retry_delay > 0:
+            await asyncio.sleep(retry_delay * (attempt + 1))
+
+    if not page_ok:
+        logger.warning("warm_telegraph_page_unready url=%s", page_url)
+        return False
+    if not og_image_url:
+        return True
+
+    for attempt in range(2):
+        try:
+            async with session.get(og_image_url, headers=headers, timeout=timeout) as img_resp:
+                content_type = (img_resp.headers.get("Content-Type") or "").lower()
+                await img_resp.read()
+                if img_resp.status == 200 and (not content_type or content_type.startswith("image/")):
+                    return True
+                logger.warning(
+                    "warm_telegraph_cover_unhealthy url=%s status=%s content_type=%s",
+                    og_image_url,
+                    img_resp.status,
+                    content_type,
+                )
+                return False
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            logger.debug("warm_telegraph_cover_error url=%s attempt=%d error=%s", og_image_url, attempt + 1, exc)
+            if attempt == 0 and retry_delay > 0:
+                await asyncio.sleep(retry_delay)
+
+    return False
+
+
 class TelegraphError(JobError):
     def __init__(self, message: str, retryable: bool = True):
         super().__init__("TELEGRAPH_ERROR", f"Telegraph 操作失败: {message}", retryable=retryable)
@@ -59,6 +136,7 @@ class TelegraphClient:
         token_file: Path | None = None,
         catbox_userhash: str = "",
         s3_client: Any | None = None,
+        max_images_per_page: int = 100,
     ):
         self.api_url = api_url.rstrip("/")
         self.upload_url = upload_url.strip() or "https://catbox.moe/user/api.php"
@@ -68,6 +146,7 @@ class TelegraphClient:
         self.token_file = token_file
         self.catbox_userhash = catbox_userhash.strip()
         self.s3_client = s3_client
+        self.max_images_per_page = max(1, int(max_images_per_page))
         self._token_lock = asyncio.Lock()
 
     async def ensure_token(self, session: aiohttp.ClientSession) -> str:
@@ -302,7 +381,7 @@ class TelegraphClient:
         token = await self.ensure_token(session)
         payload = {
             "access_token": token,
-            "title": title[:250] or "Manga",
+            "title": (title or "").strip()[:250] or "Manga",
             "author_name": (author_name or self.author_name)[:128],
             "author_url": (author_url or self.author_url)[:512],
             "content": json.dumps(content, ensure_ascii=False),
@@ -476,16 +555,63 @@ class TelegraphClient:
         image_urls: list[str],
         channel_url: str = "",
     ) -> str:
-        page_title = f"{manga_title} - 第{ordinal}话 {chapter_title}".strip()
-        nodes: list[dict[str, Any]] = [
-            {
-                "tag": "figure",
-                "children": [{"tag": "img", "attrs": {"src": url}}],
-            }
-            for url in image_urls
-        ]
+        if not image_urls:
+            raise TelegraphError("没有图片可发布到 Telegraph", retryable=False)
 
-        return await self.create_page(session, page_title, nodes)
+        page_title = f"{manga_title} - 第{ordinal}话 {chapter_title}".strip()
+        limit = self.max_images_per_page
+
+        if len(image_urls) <= limit:
+            nodes: list[dict[str, Any]] = [
+                {
+                    "tag": "figure",
+                    "children": [{"tag": "img", "attrs": {"src": url}}],
+                }
+                for url in image_urls
+            ]
+            return await self.create_page(session, page_title, nodes)
+
+        num_pages = math.ceil(len(image_urls) / limit)
+        if num_pages == 2:
+            subtitles = [f"{page_title} (上)", f"{page_title} (下)"]
+        elif num_pages == 3:
+            subtitles = [f"{page_title} (上)", f"{page_title} (中)", f"{page_title} (下)"]
+        else:
+            subtitles = [f"{page_title} (第{i + 1}/{num_pages}卷)" for i in range(num_pages)]
+
+        chunks = [image_urls[i * limit : (i + 1) * limit] for i in range(num_pages)]
+        page_urls: list[str] = []
+        for idx, (part_title, chunk) in enumerate(zip(subtitles, chunks, strict=True)):
+            img_nodes: list[dict[str, Any]] = [
+                {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": url}}]}
+                for url in chunk
+            ]
+            page_url = await self.create_page(session, part_title, img_nodes)
+            page_urls.append(page_url)
+            if idx < num_pages - 1:
+                await asyncio.sleep(0.3)
+
+        for idx, (part_title, part_url, chunk) in enumerate(zip(subtitles, page_urls, chunks, strict=True)):
+            nav_children: list[Any] = []
+            if idx > 0:
+                nav_children.append({"tag": "a", "attrs": {"href": page_urls[idx - 1]}, "children": ["⬅️ 上一卷"]})
+            if 0 < idx < num_pages - 1:
+                nav_children.append("  |  ")
+            if idx < num_pages - 1:
+                nav_children.append({"tag": "a", "attrs": {"href": page_urls[idx + 1]}, "children": ["➡️ 下一卷"]})
+            nav_bar = {"tag": "p", "children": nav_children}
+            img_nodes = [
+                {"tag": "figure", "children": [{"tag": "img", "attrs": {"src": url}}]}
+                for url in chunk
+            ]
+            # Keep cover figure as the first node on Part 1 so og:description stays clean
+            full_nodes = img_nodes + [nav_bar] if idx == 0 else [nav_bar] + img_nodes + [nav_bar]
+            try:
+                await self.edit_page(session=session, path=part_url, title=part_title, content=full_nodes)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("telegraph_chapter_nav_update_failed url=%s error=%s", part_url, exc)
+
+        return page_urls[0]
 
     async def create_index_page(
         self,

@@ -14,7 +14,7 @@ class CompressConfig(BaseModel):
     quality_bw: int = Field(default=75, description="黑白页编码质量 (0-100)")
     quality_color: int = Field(default=80, description="彩页编码质量 (0-100)")
     grayscale_threshold: float = Field(default=3.5, description="黑白/彩色通道差异判别阈值")
-    image_format: str = Field(default="WEBP", description="输出图片格式 (WEBP/JPEG)")
+    image_format: str = Field(default="JPEG", description="输出图片格式 (JPEG/WEBP，Telegram Instant View 需使用 JPEG)")
     image_min_compress_bytes: int = Field(default=102400, description="触发压缩的最小文件体积 (bytes，默认 100KB)")
 
 
@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     quality_bw: int = Field(default=75, description="黑白页编码质量")
     quality_color: int = Field(default=80, description="彩页编码质量")
     grayscale_threshold: float = Field(default=3.5, description="灰度识别阈值")
-    image_format: str = Field(default="WEBP", description="图片格式 (默认 WEBP)")
+    image_format: str = Field(default="JPEG", description="图片格式 (默认 JPEG 保证 Instant View 兼容)")
     image_min_compress_bytes: int = Field(default=102400, description="触发压缩的最小文件大小 (bytes，默认 100KB)")
 
     # --- Telegraph 与分页配置 ---
@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     # --- Telegram Bot 配置 ---
     tg_bot_token: str = Field(default="", description="Telegram Bot Token")
     tg_main_chat_id: str = Field(default="", description="正式发布频道 ID")
+    tg_cache_chat_id: str = Field(default="", description="Instant View 预热缓存频道/会话 ID (可选)")
+    instant_view_prewarm_delay: float = Field(default=3.0, description="Instant View 预热等待秒数")
 
     model_config = SettingsConfigDict(
         env_file=".env",

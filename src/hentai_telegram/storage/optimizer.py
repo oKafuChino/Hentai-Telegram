@@ -5,6 +5,9 @@ from PIL import Image, ImageChops, ImageStat
 
 logger = logging.getLogger(__name__)
 
+# Telegraph / Telegram Instant View image payload limit (5 MB ceiling with safety headroom)
+MAX_TELEGRAPH_IMAGE_BYTES = 4_500_000
+
 
 def is_grayscale_image(img: Image.Image, threshold: float = 3.5) -> bool:
     """Determine whether an image is predominantly black & white (grayscale)."""
@@ -26,6 +29,66 @@ def is_grayscale_image(img: Image.Image, threshold: float = 3.5) -> bool:
     return avg_diff < threshold
 
 
+def _flatten_alpha(raw_im: Image.Image) -> Image.Image:
+    if raw_im.mode in ("RGBA", "LA", "PA") or (raw_im.mode == "P" and "transparency" in raw_im.info):
+        with raw_im.convert("RGBA") as rgba:
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            return bg
+    return raw_im.copy()
+
+
+def _save_bounded_image(
+    im: Image.Image,
+    temp_path: Path,
+    fmt: str,
+    target_q: int,
+    max_bytes: int = MAX_TELEGRAPH_IMAGE_BYTES,
+) -> int:
+    """Encode image to temp_path and shrink quality/dimensions if exceeding Telegram limits."""
+    work_im = im
+    quality = max(50, min(target_q, 95))
+
+    def _encode(img_obj: Image.Image, q: int) -> int:
+        if fmt == "WEBP":
+            save_kwargs = {
+                "format": "WEBP",
+                "quality": q,
+                "method": 6,
+            }
+        else:
+            save_kwargs = {
+                "format": "JPEG",
+                "quality": q,
+                "optimize": True,
+                "progressive": True,
+            }
+            if img_obj.mode == "RGB":
+                save_kwargs["subsampling"] = "4:2:0"
+        img_obj.save(temp_path, **save_kwargs)
+        return temp_path.stat().st_size
+
+    size = _encode(work_im, quality)
+    while max_bytes > 0 and size > max_bytes and quality > 55:
+        quality = max(55, quality - 10)
+        size = _encode(work_im, quality)
+
+    while max_bytes > 0 and size > max_bytes and min(work_im.size) > 400:
+        new_w = max(400, round(work_im.width * 0.85))
+        new_h = max(400, round(work_im.height * 0.85))
+        if (new_w, new_h) == work_im.size:
+            break
+        resized = work_im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        if work_im is not im:
+            work_im.close()
+        work_im = resized
+        size = _encode(work_im, quality)
+
+    if work_im is not im:
+        work_im.close()
+    return size
+
+
 def optimize_image(
     image_path: Path,
     max_width_bw: int = 1280,
@@ -36,31 +99,35 @@ def optimize_image(
     max_width: int = 0,
     quality: int = 0,
     min_bytes: int = 0,
-    image_format: str = "WEBP",
+    image_format: str = "JPEG",
 ) -> Path:
-    """Optimize a manga page image into high-efficiency WebP or Progressive JPEG.
+    """Optimize a manga page image into Progressive JPEG (default for Instant View) or WebP.
 
     Features:
     1. Grayscale discrimination: Distinguishes B&W manga pages from color pages.
-       - Black & white pages are converted to single-channel 8-bit 'L' grayscale (eliminates Cb/Cr chroma redundancy).
+       - Black & white pages are converted to single-channel 8-bit 'L' grayscale.
        - Color pages are converted to standard RGB.
     2. Proportional downscaling with high-quality Lanczos resampling:
        - B&W pages: restricted to max_width_bw (default 1280px).
        - Color pages: restricted to max_width_color (default 1440px).
     3. High-efficiency encoding:
-       - Default WebP (method=6) for highest compression ratio and minimal bandwidth.
-       - Progressive JPEG (optimize=True, progressive=True) if image_format="JPEG".
-       - Strips all EXIF/ICC metadata.
-    4. Safe replacement: Always returns the path to the optimized file (.webp or .jpg).
+       - Default Progressive JPEG (optimize=True, progressive=True) for universal Telegram Instant View compatibility.
+       - WebP (method=6) when image_format="WEBP".
+       - Strips all EXIF/ICC metadata and enforces Telegraph's <5MB payload ceiling.
+    4. Safe replacement: Always returns the path to the optimized file (.jpg or .webp).
     """
     if not image_path.is_file():
         return image_path
 
-    fmt = (image_format or "WEBP").strip().upper()
+    fmt = (image_format or "JPEG").strip().upper()
+    if fmt == "JPG":
+        fmt = "JPEG"
     target_ext = ".webp" if fmt == "WEBP" else ".jpg"
 
     original_size = image_path.stat().st_size
-    if min_bytes > 0 and original_size < min_bytes and image_path.suffix.lower() == target_ext:
+    ext_lower = image_path.suffix.lower()
+    same_format = ext_lower in {".jpg", ".jpeg"} if target_ext == ".jpg" else ext_lower == target_ext
+    if min_bytes > 0 and original_size < min_bytes and same_format:
         return image_path
 
     # Support legacy parameters if explicitly passed
@@ -76,17 +143,12 @@ def optimize_image(
 
     try:
         with Image.open(image_path) as raw_im:
-            if getattr(raw_im, "is_animated", False):
+            if getattr(raw_im, "is_animated", False) and not (fmt != "WEBP" and ext_lower == ".webp"):
+                # Keep animated GIFs (supported by Instant View); convert animated WebP to JPEG if targeting JPEG
                 return image_path
 
             # Transparency handling: composite onto solid white background
-            if raw_im.mode in ("RGBA", "LA", "PA") or (raw_im.mode == "P" and "transparency" in raw_im.info):
-                with raw_im.convert("RGBA") as rgba:
-                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                    bg.paste(rgba, mask=rgba.split()[3])
-                    im = bg
-            else:
-                im = raw_im.copy()
+            im = _flatten_alpha(raw_im)
 
             # Grayscale vs color discrimination
             is_bw = is_grayscale_image(im, threshold=grayscale_threshold)
@@ -107,25 +169,7 @@ def optimize_image(
                 new_h = max(1, round(orig_h * (target_w / float(orig_w))))
                 im = im.resize((target_w, new_h), Image.Resampling.LANCZOS)
 
-            # Encoding
-            if fmt == "WEBP":
-                save_kwargs = {
-                    "format": "WEBP",
-                    "quality": max(50, min(target_q, 95)),
-                    "method": 6,
-                }
-            else:
-                save_kwargs = {
-                    "format": "JPEG",
-                    "quality": max(50, min(target_q, 95)),
-                    "optimize": True,
-                    "progressive": True,
-                }
-                if im.mode == "RGB":
-                    save_kwargs["subsampling"] = "4:2:0"
-
-            im.save(temp_path, **save_kwargs)
-            compressed_size = temp_path.stat().st_size
+            compressed_size = _save_bounded_image(im, temp_path, fmt, target_q)
 
             # Replace original image with compressed file
             temp_path.replace(target_path)
@@ -148,3 +192,85 @@ def optimize_image(
         logger.warning("optimize_image_failed file=%s error=%s; using original", image_path.name, exc)
         temp_path.unlink(missing_ok=True)
         return image_path
+
+
+def slice_tall_image(
+    image_path: Path,
+    max_slice_height: int = 2400,
+    quality_bw: int = 75,
+    quality_color: int = 80,
+    grayscale_threshold: float = 3.5,
+    image_format: str = "JPEG",
+) -> list[Path]:
+    """Slice ultra-tall strip/webtoon images so Telegram Instant View does not reject extreme aspect ratios."""
+    if not image_path.is_file():
+        return [image_path]
+
+    fmt = (image_format or "JPEG").strip().upper()
+    if fmt == "JPG":
+        fmt = "JPEG"
+    target_ext = ".webp" if fmt == "WEBP" else ".jpg"
+
+    try:
+        with Image.open(image_path) as raw_im:
+            if getattr(raw_im, "is_animated", False):
+                return [image_path]
+            orig_w, orig_h = raw_im.size
+            if orig_w <= 0 or orig_h <= 0:
+                return [image_path]
+
+            aspect_ratio = orig_h / float(orig_w)
+            strip_threshold = max(max_slice_height, 4000) if max_slice_height > 0 else 8000
+            needs_slice = (
+                (max_slice_height > 0 and orig_h > strip_threshold and aspect_ratio > 3.5)
+                or (orig_w + orig_h > 9500)
+                or (aspect_ratio > 18.0)
+            )
+            if not needs_slice:
+                return [image_path]
+
+            effective_slice_h = max(800, max_slice_height if max_slice_height > 0 else 2400)
+            # Ensure even a single slice stays well under Telegram's 20:1 aspect ratio and 10000px w+h limit
+            effective_slice_h = min(effective_slice_h, max(800, orig_w * 15), max(800, 9000 - orig_w))
+            if orig_h <= effective_slice_h:
+                return [image_path]
+
+            im = _flatten_alpha(raw_im)
+            is_bw = is_grayscale_image(im, threshold=grayscale_threshold)
+            im = im.convert("L" if is_bw else "RGB")
+            target_q = quality_bw if is_bw else quality_color
+
+            cuts: list[tuple[int, int]] = []
+            y = 0
+            while y < orig_h:
+                next_y = min(y + effective_slice_h, orig_h)
+                remaining = orig_h - next_y
+                if 0 < remaining < 300:
+                    cuts.append((y, orig_h))
+                    break
+                cuts.append((y, next_y))
+                y = next_y
+
+            if len(cuts) <= 1:
+                return [image_path]
+
+            created: list[Path] = []
+            for idx, (y0, y1) in enumerate(cuts, start=1):
+                part = im.crop((0, y0, orig_w, y1))
+                part_path = image_path.parent / f"{image_path.stem}_{idx:02d}{target_ext}"
+                temp_path = image_path.parent / f"{image_path.stem}_{idx:02d}.tmp_slice{target_ext}"
+                try:
+                    _save_bounded_image(part, temp_path, fmt, target_q)
+                    temp_path.replace(part_path)
+                    created.append(part_path)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+                    part.close()
+
+            if image_path.exists() and image_path not in created:
+                image_path.unlink()
+            logger.info("tall_image_sliced file=%s slices=%d (%dx%d)", image_path.name, len(created), orig_w, orig_h)
+            return created
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("slice_tall_image_failed file=%s error=%s; using original", image_path.name, exc)
+        return [image_path]

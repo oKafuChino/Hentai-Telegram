@@ -4,6 +4,7 @@ import asyncio
 import html
 from collections.abc import Sequence
 
+import aiohttp
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -26,6 +27,8 @@ class TelegramNotifier:
         self.settings = settings
         self.token = settings.tg_bot_token
         self.main_chat_id = settings.tg_main_chat_id
+        self.cache_chat_id = str(getattr(settings, "tg_cache_chat_id", "") or "").strip()
+        self.prewarm_delay = max(0.0, float(getattr(settings, "instant_view_prewarm_delay", 3.0)))
 
     def is_configured(self) -> bool:
         """Check if Telegram Bot token and main channel are provided."""
@@ -86,6 +89,26 @@ class TelegramNotifier:
         )
 
         logger.info(f"向正式频道 [{self.main_chat_id}] 直接推送消息并生成 Instant View...")
+        if primary_url and self.cache_chat_id and self.cache_chat_id != str(self.main_chat_id).strip():
+            prewarm_msg = None
+            try:
+                prewarm_msg = await bot.send_message(
+                    chat_id=self.cache_chat_id,
+                    text="⏳ 正在预热 Instant View 预览...",
+                    disable_notification=True,
+                    link_preview_options=link_preview_options,
+                )
+                if self.prewarm_delay > 0:
+                    await asyncio.sleep(self.prewarm_delay)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Instant View 预热失败: {exc}")
+            finally:
+                if prewarm_msg is not None and getattr(prewarm_msg, "message_id", None) is not None:
+                    try:
+                        await bot.delete_message(chat_id=self.cache_chat_id, message_id=prewarm_msg.message_id)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"Instant View 预热消息清理失败: {exc}")
+
         await bot.send_message(
             chat_id=self.main_chat_id,
             text=caption,
@@ -108,6 +131,14 @@ class TelegramNotifier:
 
         bot = Bot(token=self.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
         try:
+            if telegraph_urls:
+                try:
+                    from hentai_telegram.integrations.telegraph import warm_telegraph_preview
+
+                    async with aiohttp.ClientSession(trust_env=True) as session:
+                        await warm_telegraph_preview(session, telegraph_urls[0])
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"Telegraph 边缘预热跳过: {exc}")
             await self.publish_to_main_channel(
                 bot,
                 title=title,

@@ -39,6 +39,25 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(s.telegram_channel_id, "-1001234567890")
             self.assertEqual(s.telegraph_author_name, "TestChannel")
             self.assertEqual(s.telegraph_upload_url, "https://catbox.moe/user/api.php")
+            self.assertEqual(s.image_format, "JPEG")
+            self.assertEqual(s.telegraph_max_images_per_page, 100)
+            self.assertEqual(s.instant_view_prewarm_delay, 3.0)
+            self.assertFalse(s.telegraph_allow_webp)
+
+    def test_settings_instant_view_options(self):
+        with patch.dict(os.environ, {
+            "TELEGRAM_BOT_TOKEN": "valid_token",
+            "TELEGRAM_ALLOWED_USER_IDS": "123",
+            "TELEGRAPH_MAX_IMAGES_PER_PAGE": "60",
+            "TELEGRAM_CACHE_CHAT_ID": "-100555",
+            "INSTANT_VIEW_PREWARM_DELAY": "4.5",
+            "IMAGE_FORMAT": "JPG",
+        }, clear=True):
+            s = Settings.from_env()
+            self.assertEqual(s.telegraph_max_images_per_page, 60)
+            self.assertEqual(s.telegram_cache_chat_id, "-100555")
+            self.assertEqual(s.instant_view_prewarm_delay, 4.5)
+            self.assertEqual(s.image_format, "JPEG")
 
     def test_settings_upload_url_fallback(self):
         with patch.dict(os.environ, {

@@ -35,6 +35,20 @@ class TestS3Storage(unittest.IsolatedAsyncioTestCase):
         client = S3StorageClient(key_prefix="manga/")
         key = client.build_key(source_id="12345", chapter_ordinal=1, page_number=5, ext=".jpg")
         self.assertEqual(key, "manga/12345/0001/0005.jpg")
+        sliced_key = client.build_key(source_id="12345", chapter_ordinal=1, page_number="0001_02", ext=".jpg")
+        self.assertEqual(sliced_key, "manga/12345/0001/0001_02.jpg")
+        with self.assertRaises(ValueError):
+            client.build_key(source_id="12345", chapter_ordinal=1, page_number="../evil", ext=".jpg")
+
+    def test_s3_normalizes_public_url_scheme(self):
+        client = S3StorageClient(
+            endpoint_url="https://acc.r2.cloudflarestorage.com",
+            bucket_name="manga-bucket",
+            access_key_id="key",
+            secret_access_key="sec",
+            public_url="img.example.com/",
+        )
+        self.assertEqual(client.public_url, "https://img.example.com")
 
     def test_s3_verify_bucket_success(self):
         client = S3StorageClient(

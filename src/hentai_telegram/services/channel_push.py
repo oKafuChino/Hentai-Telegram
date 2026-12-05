@@ -1,11 +1,14 @@
+import asyncio
 import logging
 import re
 from html import escape
 from pathlib import Path
+from typing import Any
 
 from aiogram import Bot
 
 from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, manga_display_id
+from hentai_telegram.integrations.telegraph import warm_telegraph_preview
 from hentai_telegram.providers.reference import GALLERY_ID, parse_gallery_reference
 
 logger = logging.getLogger(__name__)
@@ -55,10 +58,32 @@ def channel_post_link(channel_id: str | int, message_id: int) -> str:
     return f"https://t.me/{target}/{message_id}"
 
 
+def _normalize_chat_target(chat_id: str | int | None) -> int | str | None:
+    if chat_id is None or isinstance(chat_id, bool):
+        return None
+    if isinstance(chat_id, int):
+        return chat_id
+    target = str(chat_id).strip()
+    if not target:
+        return None
+    if target.lstrip("-").isdigit() and target != "-":
+        return int(target)
+    return target
+
+
 class ChannelPublisher:
-    def __init__(self, bot: Bot, channel_id: str):
+    def __init__(
+        self,
+        bot: Bot,
+        channel_id: str,
+        *,
+        cache_chat_id: str = "",
+        prewarm_delay: float = 3.0,
+    ):
         self.bot = bot
         self.channel_id = channel_id.strip()
+        self.cache_chat_id = str(cache_chat_id or "").strip()
+        self.prewarm_delay = max(0.0, float(prewarm_delay))
 
     async def verify_channel(self) -> dict:
         """Verify that the bot has admin rights and can post to the target channel."""
@@ -79,11 +104,48 @@ class ChannelPublisher:
 
         return {"id": chat.id, "title": chat.title, "username": chat.username}
 
+    async def _prewarm_telegram_preview(
+        self,
+        prewarm_target: int | str,
+        preview_url: str,
+        link_preview_options: Any,
+        delay: float,
+    ) -> None:
+        """Trigger Telegram's WebPage/Instant View scraper before posting to the public channel."""
+        from aiogram.exceptions import TelegramRetryAfter
+
+        prewarm_msg = None
+        try:
+            prewarm_msg = await self.bot.send_message(
+                chat_id=prewarm_target,
+                text="⏳ 正在预热频道 Instant View 预览...",
+                disable_notification=True,
+                link_preview_options=link_preview_options,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+        except TelegramRetryAfter as exc:
+            wait_sec = min(max(int(exc.retry_after), 1), 15)
+            logger.warning("prewarm_instant_view_rate_limited wait=%s", wait_sec)
+            await asyncio.sleep(wait_sec)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("prewarm_instant_view_failed chat_id=%s url=%s error=%s", prewarm_target, preview_url, exc)
+        finally:
+            if prewarm_msg is not None and getattr(prewarm_msg, "message_id", None) is not None:
+                try:
+                    await self.bot.delete_message(chat_id=prewarm_target, message_id=prewarm_msg.message_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("prewarm_cleanup_failed chat_id=%s error=%s", prewarm_target, exc)
+
     async def publish(
         self,
         manga: Manga,
         chapters: list[dict],
         cover_path: Path | None = None,
+        *,
+        prewarm_chat_id: int | str | None = None,
+        http_session: Any | None = None,
+        prewarm_delay: float | None = None,
     ) -> int:
         if not self.channel_id:
             raise ValueError("未配置 TELEGRAM_CHANNEL_ID，无法发布至频道")
@@ -162,15 +224,22 @@ class ChannelPublisher:
         caption = "\n".join(safe_lines)
 
         # Determine primary Telegraph URL to generate Instant View card
-        preview_url = None
-        if chapters and chapters[0].get("telegraph_url"):
-            preview_url = chapters[0]["telegraph_url"]
-        elif manga.index_url:
-            preview_url = manga.index_url
+        preview_url = next(
+            (
+                str(ch["telegraph_url"]).strip()
+                for ch in chapters
+                if ch.get("telegraph_url") and str(ch["telegraph_url"]).strip().startswith(("http://", "https://"))
+            ),
+            None,
+        )
+        if not preview_url and manga.index_url and str(manga.index_url).strip().startswith(("http://", "https://")):
+            preview_url = str(manga.index_url).strip()
 
-        import asyncio
-
-        from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+        from aiogram.exceptions import (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramRetryAfter,
+        )
         from aiogram.types import LinkPreviewOptions
 
         link_preview_options = LinkPreviewOptions(
@@ -179,6 +248,19 @@ class ChannelPublisher:
             prefer_large_media=True,
             show_above_text=True,
         )
+
+        if preview_url:
+            if http_session is not None:
+                await warm_telegraph_preview(http_session, preview_url)
+            prewarm_target = _normalize_chat_target(self.cache_chat_id) or _normalize_chat_target(prewarm_chat_id)
+            if prewarm_target not in (None, 0) and prewarm_target != target:
+                effective_delay = self.prewarm_delay if prewarm_delay is None else max(0.0, float(prewarm_delay))
+                await self._prewarm_telegram_preview(
+                    prewarm_target,
+                    preview_url,
+                    link_preview_options,
+                    effective_delay,
+                )
 
         for attempt in range(3):
             try:
@@ -198,7 +280,7 @@ class ChannelPublisher:
                 await asyncio.sleep(wait_sec)
             except (TelegramBadRequest, TelegramForbiddenError):
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 if attempt == 2:
                     raise
                 logger.warning("publish_channel_attempt_failed error=%s attempt=%s", exc, attempt)
