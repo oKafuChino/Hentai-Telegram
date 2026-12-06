@@ -59,10 +59,10 @@ class AdapterTests(unittest.TestCase):
 
     def test_actors_take_precedence_over_tags_in_metadata(self):
         class Album(list):
-            name, authors = 'Book', []
-            actors = [' 优香 ', '优香', None]
-            works = ['蔚蓝档案']
-            tags = [f'tag-{i}' for i in range(100)]
+            name, authors = 'Book', ()
+            actors = (' 优香 ', '优香', None)
+            works = ('蔚蓝档案',)
+            tags = tuple(f'tag-{i}' for i in range(100))
             @property
             def characters(self):
                 raise AttributeError('not supported')
@@ -73,8 +73,8 @@ class AdapterTests(unittest.TestCase):
 
     def test_missing_actors_still_returns_other_tags(self):
         class Album(list):
-            name, authors = 'Book', []
-            works, tags = ['原作'], ['剧情']
+            name, authors = 'Book', ()
+            works, tags = ('原作',), ('剧情',)
             @property
             def actors(self):
                 raise ValueError('unavailable')
@@ -127,9 +127,11 @@ class AdapterTests(unittest.TestCase):
             for method, phase in (("get_photo_detail", "download_photo_refresh"),
                                   ("download_by_image_detail", "image_download_decode")):
                 client = SDK()
-                with patch.object(client, method, side_effect=ResponseUnexpectedException("secret body")):
-                    with self.assertRaises(StageError) as caught:
-                        handle(request, client)
+                with (
+                    patch.object(client, method, side_effect=ResponseUnexpectedException("secret body")),
+                    self.assertRaises(StageError) as caught,
+                ):
+                    handle(request, client)
                 result = classify_error(caught.exception, "download")
                 self.assertEqual(result["error"]["diagnostic"]["phase"], phase)
                 self.assertEqual(result["error"]["code"], "JM_RESPONSE_UNEXPECTED")

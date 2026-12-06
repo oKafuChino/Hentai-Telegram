@@ -337,7 +337,11 @@ class Worker:
                         channel_url=channel_url,
                     ),
                 )
-                self.store.update_chapter(record["id"], telegraph_url=page_url, status="COMPLETED")
+                all_page_urls = getattr(self.telegraph, "chapter_page_urls", {}).pop(page_url, None)
+                chapter_update = {"telegraph_url": page_url, "status": "COMPLETED"}
+                if all_page_urls and len(all_page_urls) > 1:
+                    chapter_update["telegraph_urls"] = json.dumps(list(all_page_urls))
+                self.store.update_chapter(record["id"], **chapter_update)
                 shutil.rmtree(chapter_stage, ignore_errors=True)
 
             # 2. Reload chapters with telegraph_url
@@ -384,15 +388,20 @@ class Worker:
                 except (TypeError, ValueError, json.JSONDecodeError):
                     first_ch_pages = 0
             prewarm_delay = min(12.0, max(base_delay, 3.0 + first_ch_pages * 0.12)) if base_delay > 0 else 0.0
-            self.heartbeat = time.monotonic()
-            channel_msg_id = await self.publisher.publish(
-                manga=manga,
-                chapters=updated_chapters,
-                cover_path=cover_path if cover_path and cover_path.exists() else None,
-                prewarm_chat_id=task.get("chat_id"),
-                http_session=http_session,
-                prewarm_delay=prewarm_delay,
+            publish_op = asyncio.ensure_future(
+                self.publisher.publish(
+                    manga=manga,
+                    chapters=updated_chapters,
+                    cover_path=cover_path if cover_path and cover_path.exists() else None,
+                    prewarm_chat_id=task.get("chat_id"),
+                    http_session=http_session,
+                    prewarm_delay=prewarm_delay,
+                )
             )
+            while not publish_op.done():
+                self.heartbeat = time.monotonic()
+                await asyncio.wait({publish_op}, timeout=5.0)
+            channel_msg_id = await publish_op
             self.heartbeat = time.monotonic()
             self.store.update(
                 task_id,

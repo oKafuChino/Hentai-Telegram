@@ -38,7 +38,7 @@ class RecentLogs(logging.Handler):
                 text,
             )
             self.lines.append(text.replace("\r", "\\r").replace("\n", "\\n")[:4000])
-        except Exception:
+        except Exception:  # noqa: BLE001
             self.handleError(record)
 
     def snapshot(self) -> str:

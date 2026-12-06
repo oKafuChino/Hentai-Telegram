@@ -451,7 +451,8 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         self.assertIn(source_line, caption_text)
         self.assertIn("📝 作者：", caption_text)
         self.assertIn("🆔 漫画 ID：<code>JM12345</code>", caption_text)
-        self.assertIn('⚡ <b>即时阅读</b>：<a href="https://telegra.ph/manga-1">Telegraph 全文阅读</a>', caption_text)
+        self.assertNotIn("即时阅读", caption_text)
+        self.assertNotIn("Telegraph 全文阅读", caption_text)
         self.assertNotIn("在线阅读（Telegraph）", caption_text)
         self.assertNotIn("点击在线阅读全文", caption_text)
         self.assertIsNone(kwargs.get("reply_markup"))
@@ -788,12 +789,12 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
             mock_cp.assert_called_once()
             call_args = mock_cp.call_args
             passed_nodes = call_args[0][2]
-            # Cover and gallery images come first as figure/img, followed by a concise non-promo footer paragraph
-            self.assertEqual(len(passed_nodes), 3)
-            for node in passed_nodes[:-1]:
+            # Pure gallery figures only, without footer text or channel promos
+            self.assertEqual(len(passed_nodes), 2)
+            for node in passed_nodes:
                 self.assertEqual(node["tag"], "figure")
                 self.assertEqual(node["children"][0]["tag"], "img")
-            self.assertEqual(passed_nodes[-1], {"tag": "p", "children": ["共 2 页"]})
+            self.assertNotIn("共", json.dumps(passed_nodes, ensure_ascii=False))
             self.assertNotIn("test_ch", json.dumps(passed_nodes))
 
         # Duplicated long manga/chapter titles are deduplicated and bounded cleanly

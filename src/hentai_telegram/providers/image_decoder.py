@@ -73,7 +73,7 @@ def main():
     try:
         decode(json.loads(sys.stdin.readline()))
         result = {}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         if isinstance(exc, JobError):
             code = exc.code
         elif isinstance(exc, MemoryError):

@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import logging
@@ -10,21 +11,23 @@ from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import quote
 
+import aiohttp
 from aiogram import Bot
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import SendMessage
 from aiogram.types import Chat, Message, Update, User
 from PIL import Image
 
-from hentai_telegram.bot.app import create_dispatcher
+from hentai_telegram.bot.app import create_dispatcher, progress_updater
 from hentai_telegram.bot.completion import cover_bytes
 from hentai_telegram.bot.presentation import describe_manga, describe_task
 from hentai_telegram.config import Settings
 from hentai_telegram.db.store import Store
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.domain.models import Chapter, Manga, Page
-from hentai_telegram.integrations.telegraph import TelegraphClient
+from hentai_telegram.integrations.telegraph import TelegraphClient, warm_telegraph_preview
 from hentai_telegram.providers.command import CommandProvider
 from hentai_telegram.providers.exhentai import ExHentaiProvider
 from hentai_telegram.providers.image_decoder import decode as decode_jm_page
@@ -35,6 +38,7 @@ from hentai_telegram.services.channel_push import ChannelPublisher, channel_post
 from hentai_telegram.services.diagnostics import RecentLogs
 from hentai_telegram.services.tasks import TaskService
 from hentai_telegram.storage.cbz import validate_image
+from hentai_telegram.storage.optimizer import slice_tall_image
 from hentai_telegram.storage.s3 import S3StorageClient
 from hentai_telegram.workers.queue import Worker
 
@@ -489,6 +493,185 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
         with patch.object(nh, "_session", fake_session), self.assertRaises(JobError) as err:
             await nh.get_manga("12345")
         self.assertEqual(err.exception.delay, 86400)
+
+    async def test_telegraph_multi_volume_tracks_all_urls_slug_budget_and_deletes_on_del(self):
+        client = TelegraphClient(access_token="tok", max_images_per_page=2)
+        created_titles: list[str] = []
+        counter = 0
+
+        async def fake_post_api(session, endpoint, payload, action_label, **kwargs):
+            nonlocal counter
+            if endpoint == "createPage":
+                counter += 1
+                created_titles.append(payload["title"])
+                return {"ok": True, "result": {"url": f"https://telegra.ph/vol-{counter}"}}
+            return {"ok": True, "result": {}}
+
+        long_title = "超长汉字漫画标题测试文本" * 8
+        with (
+            patch.object(client, "_post_api", side_effect=fake_post_api),
+            patch("hentai_telegram.integrations.telegraph.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            first_url = await client.create_chapter_page(
+                MagicMock(),
+                long_title,
+                "第一话",
+                1,
+                [f"https://img.test/{i}.jpg" for i in range(4)],
+            )
+            index_url = await client.create_index_page(
+                MagicMock(),
+                long_title,
+                ("作者",),
+                ("标签",),
+                "555",
+                [{"telegraph_url": first_url, "ordinal": 1, "title": "第一话"}],
+            )
+
+        self.assertEqual(first_url, "https://telegra.ph/vol-1")
+        self.assertEqual(client.chapter_page_urls[first_url], ["https://telegra.ph/vol-1", "https://telegra.ph/vol-2"])
+        self.assertEqual(len(created_titles), 3)
+        for title in created_titles:
+            self.assertLessEqual(len(title), 64)
+            self.assertLessEqual(len(quote(title, safe="-_~")), 180)
+        self.assertTrue(created_titles[0].endswith("(上)"))
+        self.assertTrue(created_titles[1].endswith("(下)"))
+        self.assertTrue(created_titles[2].endswith(" - 目录"))
+
+        # Simulate DB storage with multi-volume telegraph_urls and verify /del deletes all volumes
+        manga = Manga("jmcomic", "555", long_title, chapters=(Chapter("c1", 1, "一"),))
+        t = self.store.submit(manga, 1001, 1001)
+        self.store.update_manga(t["manga_id"], index_url=index_url)
+        ch = self.store.chapters(t["manga_id"])[0]
+        self.store.update_chapter(
+            ch["id"],
+            telegraph_url=first_url,
+            telegraph_urls=json.dumps(client.chapter_page_urls[first_url]),
+            status="COMPLETED",
+        )
+        self.store.finish(t["id"], "COMPLETED")
+
+        tg_del = MagicMock(delete_pages=AsyncMock(return_value=3))
+        res = await self.service.delete("555", 1001, telegraph_client=tg_del)
+        self.assertEqual(res["deleted_telegraph_count"], 3)
+        deleted_urls = tg_del.delete_pages.await_args.args[0]
+        self.assertEqual(set(deleted_urls), {index_url, "https://telegra.ph/vol-1", "https://telegra.ph/vol-2"})
+
+    async def test_store_cancel_tasks_and_service_cancel_batch(self):
+        t_q = self.store.submit(Manga("jmcomic", "701", "排队", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        t_r = self.store.submit(Manga("jmcomic", "702", "运行", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        t_c = self.store.submit(Manga("jmcomic", "703", "完成", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        self.store.update(t_r["id"], status="DOWNLOADING")
+        self.store.finish(t_c["id"], "COMPLETED")
+        batch = self.store.create_batch(
+            1001,
+            1001,
+            99,
+            [{"ref": "701", "task_id": t_q["id"]}, {"ref": "702", "task_id": t_r["id"]}, {"ref": "703", "task_id": t_c["id"]}],
+        )
+
+        cancelled = self.service.cancel_batch(batch["id"], 1001)
+        self.assertEqual(cancelled, 2)
+        self.assertEqual(self.store.get(t_q["id"])["status"], "CANCELLED")
+        self.assertEqual(self.store.get(t_r["id"])["status"], "CANCEL_REQUESTED")
+        self.assertEqual(self.store.get(t_c["id"])["status"], "COMPLETED")
+
+    async def test_text_handler_routes_single_line_nh_reference(self):
+        nh = MagicMock(
+            source="nhentai",
+            get_manga=AsyncMock(
+                return_value=Manga("nhentai", "987654", "NH Work", chapters=(Chapter("https://nhentai.net/g/987654/", 1, "全本"),))
+            ),
+        )
+        svc = TaskService(self.store, self.provider, allowed_user_ids=frozenset({1001}), nhentai_provider=nh)
+        bot = Bot("123456:TEST_TOKEN")
+        self.addAsyncCleanup(bot.session.close)
+        dispatcher = create_dispatcher(svc, MagicMock(), MagicMock(), frozenset({1001}))
+        reply = SimpleNamespace(message_id=20, edit_text=AsyncMock())
+        msg = Message(
+            message_id=2,
+            date=datetime.now(UTC),
+            chat=Chat(id=1001, type="private"),
+            from_user=User(id=1001, is_bot=False, first_name="Admin"),
+            text="NH987654",
+        )
+        with patch.object(Message, "answer", new_callable=AsyncMock, return_value=reply):
+            await dispatcher.feed_update(bot, Update(update_id=2, message=msg))
+        nh.get_manga.assert_awaited_once_with("https://nhentai.net/g/987654/")
+        tasks = self.store.tasks()
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["source"], "nhentai")
+        self.assertEqual(tasks[0]["jm_id"], "987654")
+
+    async def test_progress_updater_marks_uneditable_finished_batch_completed(self):
+        t = self.store.submit(Manga("jmcomic", "704", "完成批次", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        self.store.finish(t["id"], "COMPLETED")
+        batch = self.store.create_batch(1001, 1001, 88, [{"ref": "704", "task_id": t["id"]}], completed=False)
+        bot = MagicMock()
+        bot.edit_message_text = AsyncMock(
+            side_effect=TelegramBadRequest(method=SendMessage(chat_id=1001, text="x"), message="Bad Request: message_too_long")
+        )
+        with (
+            patch("hentai_telegram.bot.app.asyncio.sleep", new_callable=AsyncMock, side_effect=asyncio.CancelledError),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await progress_updater(bot, self.store, "@ch")
+        self.assertEqual(self.store.get_batch(batch["id"])["completed"], 1)
+
+    def test_slice_tall_image_cleans_partial_slices_on_failure(self):
+        img_path = self.root / "tall.png"
+        Image.new("L", (100, 3200), color=128).save(img_path, "PNG")
+        call_count = 0
+
+        def flaky_save(im, temp_path, fmt, target_q, max_bytes=4_500_000):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise OSError("disk full")
+            Path(temp_path).write_bytes(b"slice-ok")
+
+        with patch("hentai_telegram.storage.optimizer._save_bounded_image", side_effect=flaky_save):
+            result = slice_tall_image(img_path, max_slice_height=1000)
+
+        self.assertEqual(result, [img_path])
+        self.assertTrue(img_path.exists())
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("tall")], ["tall.png"])
+
+    async def test_warm_telegraph_preview_handles_stream_reader_safely(self):
+        loop = asyncio.get_running_loop()
+
+        def make_reader(payload: bytes) -> aiohttp.StreamReader:
+            reader = aiohttp.StreamReader(MagicMock(), limit=65536, loop=loop)
+            reader.feed_data(payload)
+            reader.feed_eof()
+            return reader
+
+        html = (
+            b'<html><head><meta property="og:image" content="https://img.test/cover.jpg"></head>'
+            b'<body><img src="https://img.test/cover.jpg"></body></html>'
+        )
+        oversized_img = b"x" * (9 * 1024 * 1024)
+
+        class FakeResp:
+            def __init__(self, status: int, content: aiohttp.StreamReader, headers: dict[str, str]):
+                self.status = status
+                self.content = content
+                self.headers = headers
+                self.charset = "utf-8"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        session = MagicMock()
+        session.get.side_effect = [
+            FakeResp(200, make_reader(html), {"Content-Type": "text/html"}),
+            FakeResp(200, make_reader(oversized_img), {"Content-Type": "image/jpeg"}),
+        ]
+        ok = await warm_telegraph_preview(session, "https://telegra.ph/test-page", retry_delay=0)
+        self.assertTrue(ok)
 
 
 if __name__ == "__main__":

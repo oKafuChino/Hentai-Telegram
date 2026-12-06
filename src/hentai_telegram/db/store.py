@@ -15,7 +15,7 @@ _TASK_COLUMNS = frozenset({
     "status", "phase", "attempts", "next_at", "cancel_requested",
     "error_code", "error", "progress", "channel_message_id", "message_id", "updated_at",
 })
-_CHAPTER_COLUMNS = frozenset({"ordinal", "title", "pages", "telegraph_url", "status"})
+_CHAPTER_COLUMNS = frozenset({"ordinal", "title", "pages", "telegraph_url", "telegraph_urls", "status"})
 _MANGA_COLUMNS = frozenset({"title", "authors", "tags", "cover_url", "index_url"})
 
 
@@ -105,6 +105,7 @@ class Store:
                         title TEXT NOT NULL,
                         pages TEXT,
                         telegraph_url TEXT,
+                        telegraph_urls TEXT,
                         status TEXT NOT NULL DEFAULT 'PENDING',
                         UNIQUE(manga_id, source_id)
                     )
@@ -166,6 +167,10 @@ class Store:
                 """)
                 db.execute("CREATE INDEX IF NOT EXISTS active_batches_idx ON batches(completed, created_at)")
                 db.execute("PRAGMA user_version=21")
+        cols_chapters = {r[1] for r in self.connection.execute("PRAGMA table_info(chapters)").fetchall()}
+        if "telegraph_urls" not in cols_chapters:
+            with self.transaction() as db:
+                db.execute("ALTER TABLE chapters ADD COLUMN telegraph_urls TEXT")
 
     def close(self):
         self.connection.close()
@@ -258,7 +263,11 @@ class Store:
                             manga_id,
                         ),
                     )
-                    db.execute("UPDATE chapters SET telegraph_url=NULL, pages=NULL, status='PENDING' WHERE manga_id=?", (manga_id,))
+                    db.execute(
+                        "UPDATE chapters SET telegraph_url=NULL, telegraph_urls=NULL, pages=NULL, status='PENDING' "
+                        "WHERE manga_id=?",
+                        (manga_id,),
+                    )
                 else:
                     db.execute(
                         "UPDATE manga SET title=?, authors=?, tags=?, cover_url=? WHERE id=?",
@@ -337,6 +346,26 @@ class Store:
             self.update(task["id"], cancel_requested=1, status="CANCELLED", error_code="CANCELLED", error="任务已取消")
         else:
             self.update(task["id"], cancel_requested=1, status="CANCEL_REQUESTED")
+
+    def cancel_tasks(self, task_ids: list[str] | tuple[str, ...]) -> int:
+        clean_ids = [tid for tid in dict.fromkeys(task_ids) if tid]
+        if not clean_ids:
+            return 0
+        now = time.time()
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self.transaction() as db:
+            cur1 = db.execute(
+                f"UPDATE tasks SET cancel_requested=1, status='CANCELLED', error_code='CANCELLED', "
+                f"error='任务已取消', updated_at=? "
+                f"WHERE id IN ({placeholders}) AND status IN ('QUEUED', 'RETRY_WAIT', 'PAUSED_DISK')",
+                [now, *clean_ids],
+            )
+            cur2 = db.execute(
+                f"UPDATE tasks SET cancel_requested=1, status='CANCEL_REQUESTED', updated_at=? "
+                f"WHERE id IN ({placeholders}) AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'CANCEL_REQUESTED')",
+                [now, *clean_ids],
+            )
+            return cur1.rowcount + cur2.rowcount
 
     def next_task(self) -> dict | None:
         now = time.time()

@@ -7,24 +7,34 @@ from hentai_telegram.config import Settings
 
 class TestConfig(unittest.TestCase):
     def test_settings_rejects_missing_token(self):
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_ALLOWED_USER_IDS": "123"}, clear=True):
-            with self.assertRaises(ValueError):
-                Settings.from_env()
+        with (
+            patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_ALLOWED_USER_IDS": "123"}, clear=True),
+            self.assertRaises(ValueError),
+        ):
+            Settings.from_env()
 
     def test_settings_rejects_invalid_user(self):
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "valid_token", "TELEGRAM_ALLOWED_USER_IDS": "0"}, clear=True):
-            with self.assertRaises(ValueError):
-                Settings.from_env()
+        with (
+            patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "valid_token", "TELEGRAM_ALLOWED_USER_IDS": "0"}, clear=True),
+            self.assertRaises(ValueError),
+        ):
+            Settings.from_env()
 
     def test_settings_requires_higher_resume_threshold(self):
-        with patch.dict(os.environ, {
-            "TELEGRAM_BOT_TOKEN": "valid_token",
-            "TELEGRAM_ALLOWED_USER_IDS": "123",
-            "MIN_FREE_SPACE_GB": "10",
-            "RESUME_FREE_SPACE_GB": "10",
-        }, clear=True):
-            with self.assertRaises(ValueError):
-                Settings.from_env()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "TELEGRAM_BOT_TOKEN": "valid_token",
+                    "TELEGRAM_ALLOWED_USER_IDS": "123",
+                    "MIN_FREE_SPACE_GB": "10",
+                    "RESUME_FREE_SPACE_GB": "10",
+                },
+                clear=True,
+            ),
+            self.assertRaises(ValueError),
+        ):
+            Settings.from_env()
 
     def test_settings_valid(self):
         with patch.dict(os.environ, {

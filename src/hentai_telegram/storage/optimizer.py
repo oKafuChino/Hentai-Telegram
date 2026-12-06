@@ -1,4 +1,5 @@
 import logging
+from contextlib import ExitStack
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageStat
@@ -14,17 +15,27 @@ def is_grayscale_image(img: Image.Image, threshold: float = 3.5) -> bool:
     if img.mode in ("L", "1"):
         return True
 
-    thumb = img.resize((128, 128), Image.Resampling.BILINEAR)
-    if thumb.mode != "RGB":
-        thumb = thumb.convert("RGB")
+    with ExitStack() as stack:
+        thumb = img.resize((128, 128), Image.Resampling.BILINEAR)
+        stack.callback(thumb.close)
+        if thumb.mode != "RGB":
+            rgb_thumb = thumb.convert("RGB")
+            stack.callback(rgb_thumb.close)
+        else:
+            rgb_thumb = thumb
 
-    r, g, b = thumb.split()
-    diff_rg = ImageChops.difference(r, g)
-    diff_gb = ImageChops.difference(g, b)
+        r, g, b = rgb_thumb.split()
+        stack.callback(r.close)
+        stack.callback(g.close)
+        stack.callback(b.close)
+        diff_rg = ImageChops.difference(r, g)
+        diff_gb = ImageChops.difference(g, b)
+        stack.callback(diff_rg.close)
+        stack.callback(diff_gb.close)
 
-    mean_rg = ImageStat.Stat(diff_rg).mean[0]
-    mean_gb = ImageStat.Stat(diff_gb).mean[0]
-    avg_diff = (mean_rg + mean_gb) / 2.0
+        mean_rg = ImageStat.Stat(diff_rg).mean[0]
+        mean_gb = ImageStat.Stat(diff_gb).mean[0]
+        avg_diff = (mean_rg + mean_gb) / 2.0
 
     return avg_diff < threshold
 
@@ -216,6 +227,7 @@ def slice_tall_image(
     fmt, target_ext = _normalize_fmt(image_format)
     first_fmt, first_ext = _normalize_fmt(first_slice_format) if first_slice_format else (fmt, target_ext)
 
+    created: list[Path] = []
     try:
         with Image.open(image_path) as raw_im:
             if getattr(raw_im, "is_animated", False):
@@ -240,43 +252,50 @@ def slice_tall_image(
             if orig_h <= effective_slice_h:
                 return [image_path]
 
-            im = _flatten_alpha(raw_im)
-            is_bw = is_grayscale_image(im, threshold=grayscale_threshold)
-            im = im.convert("L" if is_bw else "RGB")
-            target_q = quality_bw if is_bw else quality_color
+            with ExitStack() as img_stack:
+                flat_im = _flatten_alpha(raw_im)
+                if flat_im is not raw_im:
+                    img_stack.callback(flat_im.close)
+                is_bw = is_grayscale_image(flat_im, threshold=grayscale_threshold)
+                im = flat_im.convert("L" if is_bw else "RGB")
+                if im is not raw_im and im is not flat_im:
+                    img_stack.callback(im.close)
+                target_q = quality_bw if is_bw else quality_color
 
-            cuts: list[tuple[int, int]] = []
-            y = 0
-            while y < orig_h:
-                next_y = min(y + effective_slice_h, orig_h)
-                remaining = orig_h - next_y
-                if 0 < remaining < 300:
-                    cuts.append((y, orig_h))
-                    break
-                cuts.append((y, next_y))
-                y = next_y
+                cuts: list[tuple[int, int]] = []
+                y = 0
+                while y < orig_h:
+                    next_y = min(y + effective_slice_h, orig_h)
+                    remaining = orig_h - next_y
+                    if 0 < remaining < 300:
+                        cuts.append((y, orig_h))
+                        break
+                    cuts.append((y, next_y))
+                    y = next_y
 
-            if len(cuts) <= 1:
-                return [image_path]
+                if len(cuts) <= 1:
+                    return [image_path]
 
-            created: list[Path] = []
-            for idx, (y0, y1) in enumerate(cuts, start=1):
-                part = im.crop((0, y0, orig_w, y1))
-                slice_fmt, slice_ext = (first_fmt, first_ext) if idx == 1 else (fmt, target_ext)
-                part_path = image_path.parent / f"{image_path.stem}_{idx:02d}{slice_ext}"
-                temp_path = image_path.parent / f"{image_path.stem}_{idx:02d}.tmp_slice{slice_ext}"
-                try:
-                    _save_bounded_image(part, temp_path, slice_fmt, target_q)
-                    temp_path.replace(part_path)
-                    created.append(part_path)
-                finally:
-                    temp_path.unlink(missing_ok=True)
-                    part.close()
+                for idx, (y0, y1) in enumerate(cuts, start=1):
+                    part = im.crop((0, y0, orig_w, y1))
+                    slice_fmt, slice_ext = (first_fmt, first_ext) if idx == 1 else (fmt, target_ext)
+                    part_path = image_path.parent / f"{image_path.stem}_{idx:02d}{slice_ext}"
+                    temp_path = image_path.parent / f"{image_path.stem}_{idx:02d}.tmp_slice{slice_ext}"
+                    try:
+                        _save_bounded_image(part, temp_path, slice_fmt, target_q)
+                        temp_path.replace(part_path)
+                        created.append(part_path)
+                    finally:
+                        temp_path.unlink(missing_ok=True)
+                        part.close()
 
             if image_path.exists() and image_path not in created:
                 image_path.unlink()
             logger.info("tall_image_sliced file=%s slices=%d (%dx%d)", image_path.name, len(created), orig_w, orig_h)
             return created
     except Exception as exc:  # noqa: BLE001
+        for orphan in created:
+            if orphan != image_path:
+                orphan.unlink(missing_ok=True)
         logger.warning("slice_tall_image_failed file=%s error=%s; using original", image_path.name, exc)
         return [image_path]

@@ -304,11 +304,11 @@ class TaskService:
         if not batch:
             raise ValueError("批量任务记录不存在或已清理")
         items = json.loads(batch["items"]) if isinstance(batch["items"], str) else batch["items"]
+        task_ids = [item["task_id"] for item in items if item.get("task_id")]
+        if hasattr(self.store, "cancel_tasks"):
+            return self.store.cancel_tasks(task_ids)
         cancelled = 0
-        for item in items:
-            task_id = item.get("task_id")
-            if not task_id:
-                continue
+        for task_id in task_ids:
             task = self.store.get(task_id)
             if not task or task["status"] in TERMINAL or task["status"] == "CANCEL_REQUESTED":
                 continue
@@ -482,6 +482,7 @@ class TaskService:
             telegraph_urls = _stored_telegraph_urls(manga_info.get("index_url"))
             for ch in chapters:
                 telegraph_urls.extend(_stored_telegraph_urls(ch.get("telegraph_url")))
+                telegraph_urls.extend(_stored_telegraph_urls(ch.get("telegraph_urls")))
 
             unique_telegraph_urls = list(dict.fromkeys(telegraph_urls))
             if unique_telegraph_urls:

@@ -33,7 +33,6 @@ from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id
 from hentai_telegram.providers.reference import (
     GALLERY_HOSTS,
     looks_like_submission_reference,
-    parse_gallery_reference,
     resolve_submission_reference,
 )
 from hentai_telegram.services.channel_push import ChannelPublisher
@@ -43,6 +42,17 @@ from hentai_telegram.services.tasks import TaskService
 logger = logging.getLogger(__name__)
 GALLERY_COMMANDS = {f"/{prefix.lower()}": source for source, (_, prefix) in GALLERY_SOURCES.items()}
 GALLERY_COMMANDS["/nhentai"] = "nhentai"
+
+
+def _batch_cancel_markup(batch_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(
+                text="⏹ 取消本批剩余任务",
+                callback_data=f"batch_cancel:{batch_id}",
+            )
+        ]]
+    )
 FORCE_FLAGS = frozenset({"force", "-f", "--force", "强制"})
 MAX_BATCH_ITEMS = 100
 BATCH_PROMPT_TTL_SECONDS = 600
@@ -633,20 +643,18 @@ def create_dispatcher(
                 items=batch_items,
                 completed=False,
             )
-            markup = InlineKeyboardMarkup(
-                inline_keyboard=[[
-                    InlineKeyboardButton(
-                        text="⏹ 取消本批剩余任务",
-                        callback_data=f"batch_cancel:{batch_row['id']}",
-                    )
-                ]]
-            )
+            markup = _batch_cancel_markup(batch_row["id"])
 
         try:
             await reply.edit_text(text, reply_markup=markup, parse_mode="HTML")
         except TelegramRetryAfter as exc:
             await asyncio.sleep(min(exc.retry_after, 30))
-            await reply.edit_text(text, reply_markup=markup, parse_mode="HTML")
+            try:
+                await reply.edit_text(text, reply_markup=markup, parse_mode="HTML")
+            except (TelegramBadRequest, TelegramRetryAfter) as retry_exc:
+                logger.debug("batch_final_edit_skipped error=%s", retry_exc)
+        except TelegramBadRequest as exc:
+            logger.debug("batch_final_edit_skipped error=%s", exc)
 
     @router.message(Command("batch"))
     async def batch_handler(message: Message):
@@ -741,15 +749,25 @@ def create_dispatcher(
         # If admin pastes a number or supported url in private chat
         ref, item_force = items[0]
         force = batch_force or item_force
-        for gallery_source in GALLERY_SOURCES:
-            try:
-                parse_gallery_reference(ref, gallery_source, allow_id=False)
-            except ValueError:
-                continue
-            await handle_submission(message, ref, force=force, gallery_source=gallery_source)
+        domains = service.domains if isinstance(getattr(service, "domains", None), tuple) else ()
+        try:
+            resolved_source, _, canonical_ref = resolve_submission_reference(ref, domains=domains)
+        except ValueError:
+            resolved_source, canonical_ref = None, ref
+        if resolved_source in GALLERY_SOURCES:
+            await handle_submission(message, canonical_ref, force=force, gallery_source=resolved_source)
             return
         lower = ref.lower()
-        if ref.isdigit() or lower.startswith("jm") or "comic" in lower or "album" in lower or "photo" in lower or "http" in lower:
+        if (
+            resolved_source == "jmcomic"
+            or looks_like_submission_reference(ref)
+            or ref.isdigit()
+            or lower.startswith("jm")
+            or "comic" in lower
+            or "album" in lower
+            or "photo" in lower
+            or "http" in lower
+        ):
             await handle_submission(message, ref, force=force)
 
     dispatcher = Dispatcher()
@@ -762,12 +780,18 @@ async def progress_updater(bot: Bot, store, channel_id: str):
     """Background task to update progress messages in admin chats."""
     last_text: dict[str, str] = {}
     last_batch_text: dict[str, str] = {}
-    completed_tasks: set[str] = set()
+    completed_tasks: dict[str, None] = {}
 
     while True:
         try:
             # 1. Update active tasks
-            for task in store.tasks(limit=30, active_only=True):
+            active_tasks = store.tasks(limit=30, active_only=True)
+            active_ids = {t["id"] for t in active_tasks}
+            for stale_id in [tid for tid in last_text if tid not in active_ids]:
+                del last_text[stale_id]
+
+            for task in active_tasks:
+                completed_tasks.pop(task["id"], None)
                 if not task.get("message_id") or not task.get("chat_id"):
                     continue
                 text = describe_task(task, channel_id)
@@ -789,8 +813,8 @@ async def progress_updater(bot: Bot, store, channel_id: str):
                 except TelegramBadRequest as exc:
                     if "message is not modified" in str(exc).lower():
                         last_text[task["id"]] = text
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("task_progress_edit_failed task=%s error=%s", task["id"], exc)
 
             # 2. Update recently finished tasks once
             for task in store.tasks(limit=20):
@@ -810,12 +834,18 @@ async def progress_updater(bot: Bot, store, channel_id: str):
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=retry_btn) if retry_btn else None,
                                 parse_mode="HTML",
                             )
-                        except Exception:
-                            pass
-                    completed_tasks.add(task["id"])
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("task_final_edit_failed task=%s error=%s", task["id"], exc)
+                    completed_tasks[task["id"]] = None
+                    if len(completed_tasks) > 200:
+                        completed_tasks.pop(next(iter(completed_tasks)))
 
             # 3. Update active batch summary messages
             active_batches = store.active_batches(limit=20) if hasattr(store, "active_batches") else []
+            active_batch_ids = {b["id"] for b in active_batches}
+            for stale_bid in [bid for bid in last_batch_text if bid not in active_batch_ids]:
+                del last_batch_text[stale_bid]
+
             for batch in active_batches:
                 if not batch.get("message_id") or not batch.get("chat_id"):
                     store.mark_batch_completed(batch["id"])
@@ -824,18 +854,7 @@ async def progress_updater(bot: Bot, store, channel_id: str):
                 task_ids = [item["task_id"] for item in items if item.get("task_id")]
                 tasks_by_id = store.get_tasks_by_ids(task_ids)
                 text, has_active = describe_batch(items, tasks_by_id, channel_id)
-                markup = (
-                    InlineKeyboardMarkup(
-                        inline_keyboard=[[
-                            InlineKeyboardButton(
-                                text="⏹ 取消本批剩余任务",
-                                callback_data=f"batch_cancel:{batch['id']}",
-                            )
-                        ]]
-                    )
-                    if has_active
-                    else None
-                )
+                markup = _batch_cancel_markup(batch["id"]) if has_active else None
                 render_key = f"{int(has_active)}:{text}"
                 if last_batch_text.get(batch["id"]) != render_key:
                     try:
@@ -854,7 +873,12 @@ async def progress_updater(bot: Bot, store, channel_id: str):
                         err_low = str(exc).lower()
                         if "message is not modified" in err_low:
                             last_batch_text[batch["id"]] = render_key
-                        elif "message to edit not found" in err_low:
+                        elif (
+                            not has_active
+                            or "message to edit not found" in err_low
+                            or "message can't be edited" in err_low
+                            or "chat not found" in err_low
+                        ):
                             store.mark_batch_completed(batch["id"])
                             last_batch_text.pop(batch["id"], None)
                             continue
@@ -863,7 +887,7 @@ async def progress_updater(bot: Bot, store, channel_id: str):
                 if not has_active and last_batch_text.get(batch["id"]) == render_key:
                     store.mark_batch_completed(batch["id"])
                     last_batch_text.pop(batch["id"], None)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("progress_updater_exception: %s", exc)
 
         await asyncio.sleep(3)

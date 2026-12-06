@@ -1,6 +1,7 @@
 import logging
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -36,9 +37,9 @@ async def configure_commands(bot: Bot):
     for scope in (BotCommandScopeDefault(), BotCommandScopeAllGroupChats()):
         try:
             await bot.delete_my_commands(scope=scope)
-        except Exception as exc:
+        except (TelegramAPIError, TimeoutError, OSError) as exc:
             logger.warning("clear_commands_failed scope=%s error=%s", scope.type, exc)
     try:
         await bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
-    except Exception as exc:
+    except (TelegramAPIError, TimeoutError, OSError) as exc:
         logger.warning("configure_commands_failed error=%s", exc)

@@ -12,6 +12,14 @@ from botocore.exceptions import ClientError
 
 logger = logging.getLogger(__name__)
 
+_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
 
 class S3StorageError(Exception):
     pass
@@ -140,14 +148,7 @@ class S3StorageClient:
         if local_path.is_symlink() or not local_path.is_file():
             raise FileNotFoundError(f"文件不存在: {local_path}")
 
-        ext = local_path.suffix.lower()
-        content_type = {
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".png": "image/png",
-            ".webp": "image/webp",
-            ".gif": "image/gif",
-        }.get(ext, "image/jpeg")
+        content_type = _CONTENT_TYPES.get(local_path.suffix.lower(), "image/jpeg")
 
         if not object_key:
             object_key = f"{self.key_prefix}{uuid.uuid4().hex[:16]}_{local_path.name}"

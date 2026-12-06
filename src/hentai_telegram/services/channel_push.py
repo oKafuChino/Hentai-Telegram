@@ -90,7 +90,7 @@ class ChannelPublisher:
         if not self.channel_id:
             raise ValueError("未配置 TELEGRAM_CHANNEL_ID")
 
-        target = int(self.channel_id) if self.channel_id.lstrip("-").isdigit() else self.channel_id
+        target = _normalize_chat_target(self.channel_id)
         chat = await self.bot.get_chat(target)
         if chat.type != "channel":
             raise ValueError(f"目标必须是频道 (Channel)，当前类型为: {chat.type}")
@@ -156,7 +156,7 @@ class ChannelPublisher:
         if not self.channel_id:
             raise ValueError("未配置 TELEGRAM_CHANNEL_ID，无法发布至频道")
 
-        target = int(self.channel_id) if self.channel_id.lstrip("-").isdigit() else self.channel_id
+        target = _normalize_chat_target(self.channel_id)
         raw_source = getattr(manga, "source", None) or "jmcomic"
         source = raw_source.lower()
         if source in {"jmcomic", "jm"}:
@@ -197,35 +197,24 @@ class ChannelPublisher:
             preview_url = str(manga.index_url).strip()
 
         chapter_lines: list[str] = []
-        # Include Telegraph URL entity in caption so single-chapter posts also bind preview + clickable fallback
-        if len(chapters) <= 1 and preview_url:
-            chapter_lines.append("")
-            chapter_lines.append(f'⚡ <b>即时阅读</b>：<a href="{escape(preview_url, quote=True)}">Telegraph 全文阅读</a>')
         # Chapter links in text (for multi-chapter manga)
-        elif len(chapters) > 1:
-            chapter_lines.append("")
-            chapter_lines.append("📑 <b>章节列表</b>：")
+        if len(chapters) > 1:
+            def _format_ch(ch: dict) -> str:
+                url = escape(ch.get("telegraph_url") or "#", quote=True)
+                ordinal = escape(str(ch.get("ordinal", 1)))
+                title = escape(_bound_text(str(ch.get("title", f"第 {ordinal} 话")), 80))
+                return f'• <a href="{url}">第 {ordinal} 话：{title}</a>'
+
+            chapter_lines.extend(["", "📑 <b>章节列表</b>："])
             if len(chapters) <= 12:
-                for ch in chapters:
-                    url = escape(ch.get("telegraph_url") or "#", quote=True)
-                    ordinal = escape(str(ch.get("ordinal", 1)))
-                    title = escape(_bound_text(str(ch.get("title", f"第 {ordinal} 话")), 80))
-                    chapter_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
+                chapter_lines.extend(_format_ch(ch) for ch in chapters)
             else:
                 if manga.index_url:
                     idx_url = escape(manga.index_url, quote=True)
                     chapter_lines.append(f'• <a href="{idx_url}">📑 查看全本完整目录（共 {len(chapters)} 话）</a>')
-                for ch in chapters[:5]:
-                    url = escape(ch.get("telegraph_url") or "#", quote=True)
-                    ordinal = escape(str(ch.get("ordinal", 1)))
-                    title = escape(_bound_text(str(ch.get("title", f"第 {ordinal} 话")), 80))
-                    chapter_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
+                chapter_lines.extend(_format_ch(ch) for ch in chapters[:5])
                 chapter_lines.append("• ... （更多章节请查看完整目录）")
-                for ch in chapters[-3:]:
-                    url = escape(ch.get("telegraph_url") or "#", quote=True)
-                    ordinal = escape(str(ch.get("ordinal", 1)))
-                    title = escape(_bound_text(str(ch.get("title", f"第 {ordinal} 话")), 80))
-                    chapter_lines.append(f'• <a href="{url}">第 {ordinal} 话：{title}</a>')
+                chapter_lines.extend(_format_ch(ch) for ch in chapters[-3:])
 
         # Safely constrain message length without dropping metadata lines or breaking HTML tags
         safe_lines = list(metadata_lines)

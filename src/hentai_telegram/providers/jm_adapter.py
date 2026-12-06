@@ -315,7 +315,7 @@ def handle(request, client):
         for field in ("actors", "characters", "works", "tags"):
             try:
                 values = normalize_tags(getattr(album, field, ()))
-            except Exception:
+            except Exception:  # noqa: BLE001, S112
                 continue  # One unavailable field must not discard the other labels.
             tags.extend(tag for tag in values if tag not in tags)
         tags = normalize_tags(tags)
@@ -366,7 +366,7 @@ def main():
             client = initialize_client(low_memory=True) if request.get('operation') == 'download_raw' else initialize_client()
             phase = request.get("operation", "unknown")
             result = handle(request, client)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         result = classify_error(exc, phase)
     sys.stdout.write(json.dumps(result, ensure_ascii=False))
 

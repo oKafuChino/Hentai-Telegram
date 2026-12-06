@@ -20,9 +20,8 @@ class TestReference(unittest.TestCase):
             "https:///album/42", "https://@example.test/album/42",
             "https://example.test/album/42extra", "https://example.test/album/12345678901234567",
         ]:
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    parse_reference(value, ("example.test",))
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_reference(value, ("example.test",))
 
 
 if __name__ == "__main__":

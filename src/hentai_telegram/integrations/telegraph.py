@@ -45,6 +45,41 @@ def _flood_wait_seconds(error_msg: str, attempt: int) -> int | None:
     return min(max(raw, 1), 120)
 
 
+_IMAGE_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _image_content_type(image_path: Path) -> str:
+    return _IMAGE_CONTENT_TYPES.get(image_path.suffix.lower(), "image/jpeg")
+
+
+async def _read_bounded_bytes(resp: Any, max_bytes: int) -> bytes:
+    """Read HTTP response body up to max_bytes when streaming, with mock compatibility."""
+    content = getattr(resp, "content", None)
+    if isinstance(content, aiohttp.StreamReader):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in content.iter_chunked(65536):
+            if not chunk:
+                continue
+            remaining = max_bytes - total
+            if remaining <= 0:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                total += remaining
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
+    return await resp.read()
+
+
 _TELEGRAM_BOT_UA = "TelegramBot (like TwitterBot)"
 _OG_IMAGE_RE = re.compile(
     r'<meta\b(?=[^>]*\bproperty=["\']og:image["\'])(?=[^>]*\bcontent=["\']([^"\']+)["\'])[^>]*>',
@@ -159,7 +194,12 @@ async def warm_telegraph_preview(
         try:
             async with session.get(page_url, headers=headers, timeout=timeout) as resp:
                 if resp.status == 200:
-                    html_text = await resp.text()
+                    if isinstance(getattr(resp, "content", None), aiohttp.StreamReader):
+                        raw_html = await _read_bounded_bytes(resp, 2 * 1024 * 1024)
+                        charset = getattr(resp, "charset", None) or "utf-8"
+                        html_text = raw_html.decode(charset, errors="replace")
+                    else:
+                        html_text = await resp.text()
                     page_ok = True
                     og_image_url = extract_og_image(html_text)
                     if og_image_url:
@@ -178,7 +218,7 @@ async def warm_telegraph_preview(
             try:
                 async with session.get(img_url, headers=headers, timeout=timeout) as img_resp:
                     content_type = (img_resp.headers.get("Content-Type") or "").lower()
-                    await img_resp.read()
+                    await _read_bounded_bytes(img_resp, 8 * 1024 * 1024)
                     if img_resp.status == 200 and (not content_type or content_type.startswith("image/")):
                         return True
                     logger.warning(
@@ -242,6 +282,7 @@ class TelegraphClient:
         self.catbox_userhash = catbox_userhash.strip()
         self.s3_client = s3_client
         self.max_images_per_page = max(1, int(max_images_per_page))
+        self.chapter_page_urls: dict[str, list[str]] = {}
         self._token_lock = asyncio.Lock()
 
     async def ensure_token(self, session: aiohttp.ClientSession) -> str:
@@ -357,14 +398,7 @@ class TelegraphClient:
         image_path: Path,
         endpoint: str = "https://catbox.moe/user/api.php",
     ) -> str:
-        ext = image_path.suffix.lower()
-        content_type = {
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".png": "image/png",
-            ".webp": "image/webp",
-            ".gif": "image/gif",
-        }.get(ext, "image/jpeg")
+        content_type = _image_content_type(image_path)
 
         for attempt in range(3):
             try:
@@ -403,14 +437,7 @@ class TelegraphClient:
         url: str,
         image_path: Path,
     ) -> str:
-        ext = image_path.suffix.lower()
-        content_type = {
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".png": "image/png",
-            ".webp": "image/webp",
-            ".gif": "image/gif",
-        }.get(ext, "image/jpeg")
+        content_type = _image_content_type(image_path)
 
         for attempt in range(3):
             try:
@@ -434,7 +461,7 @@ class TelegraphClient:
                             raise TelegraphError(f"HTTP {resp.status}: {text[:200]}")
                         try:
                             body = await resp.json(content_type=None)
-                        except Exception:  # noqa: BLE001
+                        except (ValueError, aiohttp.ClientError):
                             text = (await resp.text()).strip()
                             if text.startswith(("https://", "http://")) and not any(c.isspace() for c in text):
                                 return text
@@ -465,6 +492,53 @@ class TelegraphClient:
 
         raise TelegraphError("代理上传重试耗尽")
 
+    async def _post_api(
+        self,
+        session: aiohttp.ClientSession,
+        endpoint: str,
+        payload: dict[str, Any],
+        action_label: str,
+        *,
+        skip_errors: tuple[str, ...] = (),
+        retryable_on_error: bool | None = None,
+    ) -> dict[str, Any] | None:
+        for attempt in range(3):
+            try:
+                async with session.post(
+                    f"{self.api_url}/{endpoint}",
+                    data=payload,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                ) as resp:
+                    if resp.status != 200:
+                        text = await resp.text()
+                        if (resp.status == 429 or resp.status >= 500) and attempt < 2:
+                            await asyncio.sleep(1 + attempt)
+                            continue
+                        raise TelegraphError(f"HTTP {resp.status}: {text[:200]}")
+                    try:
+                        data = await resp.json(content_type=None)
+                    except (ValueError, aiohttp.ClientError) as exc:
+                        raise TelegraphError(f"{action_label}响应无效: {exc}") from exc
+                    if not isinstance(data, dict) or not data.get("ok"):
+                        error_msg = str(data.get("error", "未知错误")) if isinstance(data, dict) else "响应格式无效"
+                        if skip_errors and any(err in error_msg for err in skip_errors):
+                            logger.warning("edit_telegraph_page_skipped path=%s error=%s", payload.get("path", ""), error_msg)
+                            return None
+                        wait_sec = _flood_wait_seconds(error_msg, attempt)
+                        if wait_sec is not None and attempt < 2:
+                            logger.info("telegraph_flood_wait endpoint=%s wait=%s", endpoint, wait_sec)
+                            await asyncio.sleep(wait_sec)
+                            continue
+                        is_retryable = ("FLOOD_WAIT" in error_msg.upper()) if retryable_on_error is None else retryable_on_error
+                        raise TelegraphError(f"{action_label}失败: {error_msg}", retryable=is_retryable)
+                    return data
+            except (TimeoutError, aiohttp.ClientError) as exc:
+                if attempt == 2:
+                    raise TelegraphError(f"{action_label}网络失败: {exc}") from exc
+                await asyncio.sleep(1 + attempt)
+
+        raise TelegraphError(f"{action_label}重试耗尽")
+
     async def create_page(
         self,
         session: aiohttp.ClientSession,
@@ -482,39 +556,9 @@ class TelegraphClient:
             "content": json.dumps(content, ensure_ascii=False),
             "return_content": False,
         }
-
-        for attempt in range(3):
-            try:
-                async with session.post(
-                    f"{self.api_url}/createPage",
-                    data=payload,
-                    timeout=aiohttp.ClientTimeout(total=60),
-                ) as resp:
-                    if resp.status != 200:
-                        text = await resp.text()
-                        if (resp.status == 429 or resp.status >= 500) and attempt < 2:
-                            await asyncio.sleep(1 + attempt)
-                            continue
-                        raise TelegraphError(f"HTTP {resp.status}: {text[:200]}")
-                    try:
-                        data = await resp.json(content_type=None)
-                    except (ValueError, aiohttp.ClientError) as exc:
-                        raise TelegraphError(f"发布页面响应无效: {exc}") from exc
-                    if not isinstance(data, dict) or not data.get("ok"):
-                        error_msg = str(data.get("error", "未知错误")) if isinstance(data, dict) else "响应格式无效"
-                        wait_sec = _flood_wait_seconds(error_msg, attempt)
-                        if wait_sec is not None and attempt < 2:
-                            logger.info("telegraph_create_flood_wait wait=%s", wait_sec)
-                            await asyncio.sleep(wait_sec)
-                            continue
-                        raise TelegraphError(f"发布页面失败: {error_msg}", retryable="FLOOD_WAIT" in error_msg.upper())
-                    return data["result"]["url"]
-            except (TimeoutError, aiohttp.ClientError) as exc:
-                if attempt == 2:
-                    raise TelegraphError(f"发布页面网络失败: {exc}") from exc
-                await asyncio.sleep(1 + attempt)
-
-        raise TelegraphError("发布页面重试耗尽")
+        data = await self._post_api(session, "createPage", payload, "发布页面")
+        assert data is not None
+        return data["result"]["url"]
 
     async def edit_page(
         self,
@@ -543,42 +587,15 @@ class TelegraphClient:
             "content": json.dumps(content, ensure_ascii=False),
             "return_content": False,
         }
-
-        for attempt in range(3):
-            try:
-                async with session.post(
-                    f"{self.api_url}/editPage",
-                    data=payload,
-                    timeout=aiohttp.ClientTimeout(total=60),
-                ) as resp:
-                    if resp.status != 200:
-                        text = await resp.text()
-                        if (resp.status == 429 or resp.status >= 500) and attempt < 2:
-                            await asyncio.sleep(1 + attempt)
-                            continue
-                        raise TelegraphError(f"HTTP {resp.status}: {text[:200]}")
-                    try:
-                        data = await resp.json(content_type=None)
-                    except (ValueError, aiohttp.ClientError) as exc:
-                        raise TelegraphError(f"编辑页面响应无效: {exc}") from exc
-                    if not isinstance(data, dict) or not data.get("ok"):
-                        error_msg = str(data.get("error", "未知错误")) if isinstance(data, dict) else "响应格式无效"
-                        if any(err in error_msg for err in ("PAGE_NOT_FOUND", "ACCESS_DENIED", "PAGE_SAVE_FAILED")):
-                            logger.warning("edit_telegraph_page_skipped path=%s error=%s", clean_path, error_msg)
-                            return False
-                        wait_sec = _flood_wait_seconds(error_msg, attempt)
-                        if wait_sec is not None and attempt < 2:
-                            logger.info("telegraph_flood_wait path=%s wait=%s", clean_path, wait_sec)
-                            await asyncio.sleep(wait_sec)
-                            continue
-                        raise TelegraphError(f"编辑页面失败: {error_msg}")
-                    return True
-            except (TimeoutError, aiohttp.ClientError) as exc:
-                if attempt == 2:
-                    raise TelegraphError(f"编辑页面网络失败: {exc}") from exc
-                await asyncio.sleep(1 + attempt)
-
-        raise TelegraphError("编辑页面重试耗尽")
+        data = await self._post_api(
+            session,
+            "editPage",
+            payload,
+            "编辑页面",
+            skip_errors=("PAGE_NOT_FOUND", "ACCESS_DENIED", "PAGE_SAVE_FAILED"),
+            retryable_on_error=True,
+        )
+        return data is not None
 
     async def delete_page(
         self,
@@ -664,17 +681,18 @@ class TelegraphClient:
                 }
                 for url in image_urls
             ]
-            # Add a concise footer paragraph after the cover figure so og:description is non-empty
-            nodes.append({"tag": "p", "children": [f"共 {len(image_urls)} 页"]})
-            return await self.create_page(session, page_title, nodes)
+            page_url = await self.create_page(session, page_title, nodes)
+            self.chapter_page_urls[page_url] = [page_url]
+            return page_url
 
         num_pages = math.ceil(len(image_urls) / limit)
         if num_pages == 2:
-            subtitles = [f"{page_title} (上)", f"{page_title} (下)"]
+            vol_suffixes = [" (上)", " (下)"]
         elif num_pages == 3:
-            subtitles = [f"{page_title} (上)", f"{page_title} (中)", f"{page_title} (下)"]
+            vol_suffixes = [" (上)", " (中)", " (下)"]
         else:
-            subtitles = [f"{page_title} (第{i + 1}/{num_pages}卷)" for i in range(num_pages)]
+            vol_suffixes = [f" (第{i + 1}/{num_pages}卷)" for i in range(num_pages)]
+        subtitles = [_trim_to_slug_budget(page_title, suffix, 64, 180) for suffix in vol_suffixes]
 
         chunks = [image_urls[i * limit : (i + 1) * limit] for i in range(num_pages)]
         page_urls: list[str] = []
@@ -687,6 +705,8 @@ class TelegraphClient:
             page_urls.append(page_url)
             if idx < num_pages - 1:
                 await asyncio.sleep(0.3)
+
+        self.chapter_page_urls[page_urls[0]] = list(page_urls)
 
         for idx, (part_title, part_url, chunk) in enumerate(zip(subtitles, page_urls, chunks, strict=True)):
             nav_children: list[Any] = []
@@ -722,7 +742,12 @@ class TelegraphClient:
         source: str = "jmcomic",
     ) -> str:
         """Create a table of contents / index page for multi-chapter manga."""
-        page_title = f"{manga_title} - 目录".strip()
+        clean_manga = " ".join(str(manga_title or "").split())
+        page_title = (
+            _trim_to_slug_budget(clean_manga, " - 目录", 64, 180)
+            if clean_manga
+            else "目录"
+        )
         raw_sid = str(source_id).strip()
         display_id = manga_display_id(source, raw_sid)
         source_lower = (source or "jmcomic").lower()
