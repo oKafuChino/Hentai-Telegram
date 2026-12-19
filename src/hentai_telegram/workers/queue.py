@@ -17,6 +17,7 @@ from hentai_telegram.domain.errors import Cancelled, DiskLow, JobError
 from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, Page, manga_storage_id
 from hentai_telegram.integrations.telegraph import TelegraphClient
 from hentai_telegram.services.channel_push import ChannelPublisher
+from hentai_telegram.services.tasks import sync_library_to_r2
 from hentai_telegram.storage.cbz import contained, staged_pages, validate_image
 from hentai_telegram.storage.optimizer import optimize_image, slice_tall_image
 
@@ -35,6 +36,7 @@ class Worker:
         exhentai_provider=None,
         ehentai_provider=None,
         nhentai_provider=None,
+        s3_client=None,
     ):
         self.store = store
         self.provider = provider
@@ -44,6 +46,7 @@ class Worker:
         self.telegraph = telegraph
         self.publisher = publisher
         self.settings = settings
+        self.s3_client = s3_client
         self.root = Path(settings.storage_root).resolve()
         self.staging = self.root / "staging"
         self.staging.mkdir(parents=True, exist_ok=True)
@@ -92,6 +95,7 @@ class Worker:
         try:
             await self.execute(task)
             self.store.finish(task_id, "COMPLETED")
+            await sync_library_to_r2(self.store, self.s3_client)
         except Cancelled as exc:
             self.store.finish(task_id, "CANCELLED", exc.code, str(exc))
         except DiskLow as exc:
@@ -372,7 +376,18 @@ class Worker:
                 self.store.update_manga(manga_id, index_url=index_url)
                 manga = replace(manga, index_url=index_url)
 
-            # 4. Publish to Telegram Channel
+            # 4. Wait for Telegraph propagation, then publish to Telegram Channel
+            self.check(task_id)
+            publish_delay = max(0.0, float(getattr(self.settings, "telegraph_publish_delay", 15.0)))
+            if publish_delay > 0:
+                delay_label = int(publish_delay) if publish_delay.is_integer() else publish_delay
+                self.store.update(
+                    task_id,
+                    status="PUBLISHING",
+                    phase="publish",
+                    progress=f"已生成 Telegraph 页面，等待 {delay_label}s 后发布到频道",
+                )
+                await self.guarded(task_id, asyncio.sleep(publish_delay))
             self.check(task_id)
             self.store.update(
                 task_id,

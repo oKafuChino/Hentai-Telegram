@@ -3,12 +3,21 @@ import json
 import logging
 import re
 import shutil
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import aiohttp
+
 from hentai_telegram.db.store import TERMINAL, Store, decode_manga
-from hentai_telegram.domain.models import GALLERY_SOURCES, Manga, manga_display_id, manga_storage_id
+from hentai_telegram.domain.models import (
+    GALLERY_SOURCES,
+    Chapter,
+    Manga,
+    manga_display_id,
+    manga_storage_id,
+)
 from hentai_telegram.providers.reference import parse_gallery_reference, parse_reference
 from hentai_telegram.storage.cbz import id_component
 
@@ -171,6 +180,48 @@ async def _delete_channel_messages(bot, channel_id: str, msg_ids: list) -> tuple
     return deleted_count, failed_count, blocked_reason
 
 
+def _decode_json_str_tuple(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return ()
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(item).strip() for item in raw if str(item).strip())
+
+
+async def sync_library_to_r2(store: Store, s3_client) -> bool:
+    """Best-effort upload of full library metadata snapshot to S3/R2."""
+    if not s3_client or not s3_client.is_configured():
+        return False
+    try:
+        payload = store.export_library()
+        await s3_client.upload_json(s3_client.library_backup_key(), payload)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("r2_library_sync_failed error=%s", exc)
+        return False
+
+
+async def restore_library_if_empty(store: Store, s3_client) -> dict[str, int] | None:
+    """On an empty local DB, auto-restore manga library metadata from S3/R2 if present."""
+    if not s3_client or not s3_client.is_configured():
+        return None
+    if store.count_manga() > 0:
+        return None
+    try:
+        payload = await s3_client.download_json(s3_client.library_backup_key())
+        if not payload or not payload.get("mangas"):
+            return None
+        stats = store.import_library(payload, overwrite=False)
+        logger.info("library_restored_from_r2 %s", stats)
+        return stats
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("r2_library_auto_restore_failed error=%s", exc)
+        return None
+
+
 class TaskService:
     def __init__(
         self,
@@ -180,6 +231,7 @@ class TaskService:
         allowed_user_ids: frozenset[int] | None = None,
         telegraph=None,
         *,
+        s3_client=None,
         exhentai_provider=None,
         ehentai_provider=None,
         nhentai_provider=None,
@@ -192,14 +244,33 @@ class TaskService:
         self.domains = domains
         self.allowed_user_ids = allowed_user_ids or frozenset()
         self.telegraph = telegraph
+        self.s3_client = s3_client
         self._deleting: set[tuple[str, str]] = set()
         self._deleting_all: bool = False
+        self._republishing: set[tuple[str, str]] = set()
 
     def _ensure_not_deleting(self, source: str, source_id: str):
         if self._deleting_all:
             raise ValueError("正在清空漫画库，请稍后重试")
         if (source, source_id) in self._deleting:
             raise ValueError("该漫画正在删除，请稍后重试")
+        if (source, source_id) in self._republishing:
+            raise ValueError("该漫画正在重新生成 Telegraph 页面，请稍后重试")
+
+    def _parse_manga_target(self, reference: str) -> tuple[str, str]:
+        for source in GALLERY_SOURCES:
+            try:
+                source_id, _ = parse_gallery_reference(reference, source, allow_id=False)
+                return source, source_id
+            except ValueError:
+                continue
+        prefix_match = re.fullmatch(r"(eh|ex|nh)([1-9][0-9]{0,15})", reference.strip(), re.IGNORECASE)
+        if prefix_match:
+            prefix_map = {"eh": "ehentai", "ex": "exhentai", "nh": "nhentai"}
+            return prefix_map[prefix_match[1].lower()], prefix_match[2]
+        source_id = parse_reference(reference, self.domains)
+        source = getattr(self.provider, "source", "jmcomic")
+        return source, source_id
 
     def authorize(self, user_id: int):
         if (
@@ -374,28 +445,252 @@ class TaskService:
                 "deleted_local_files": 0,
             }
 
-        for source in GALLERY_SOURCES:
-            try:
-                source_id, _ = parse_gallery_reference(reference, source, allow_id=False)
-                break
-            except ValueError:
-                continue
-        else:
-            prefix_match = re.fullmatch(r"(eh|ex|nh)([1-9][0-9]{0,15})", reference.strip(), re.IGNORECASE)
-            if prefix_match:
-                prefix_map = {"eh": "ehentai", "ex": "exhentai", "nh": "nhentai"}
-                source = prefix_map[prefix_match[1].lower()]
-                source_id = prefix_match[2]
-            else:
-                source_id = parse_reference(reference, self.domains)
-                source = getattr(self.provider, "source", "jmcomic")
+        source, source_id = self._parse_manga_target(reference)
         self._ensure_not_deleting(source, source_id)
         key = (source, source_id)
         self._deleting.add(key)
         try:
-            return await self._delete_manga(source, source_id, bot, channel_id, s3_client, storage_root, active_telegraph)
+            res = await self._delete_manga(source, source_id, bot, channel_id, s3_client, storage_root, active_telegraph)
+            if res.get("found_in_db"):
+                await sync_library_to_r2(self.store, s3_client or self.s3_client)
+            return res
         finally:
             self._deleting.remove(key)
+
+    async def republish_telegraph(
+        self,
+        reference: str,
+        user_id: int,
+        *,
+        publisher,
+        channel_id: str = "",
+        telegraph_client=None,
+        chat_id: int | None = None,
+        publish_delay: float = 15.0,
+        on_progress: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict:
+        """Rebuild Telegraph pages from existing image URLs, wait, and republish to the channel."""
+        self.authorize(user_id)
+        active_telegraph = telegraph_client or self.telegraph
+        if not active_telegraph:
+            raise ValueError("未配置 Telegraph 客户端，无法重新生成页面")
+        if not publisher or not str(channel_id or "").strip():
+            raise ValueError("未配置 TELEGRAM_CHANNEL_ID，无法重新发布到频道")
+
+        source, source_id = self._parse_manga_target(reference)
+        self._ensure_not_deleting(source, source_id)
+        key = (source, source_id)
+        self._republishing.add(key)
+
+        async def _notify(text: str) -> None:
+            if on_progress is not None:
+                await on_progress(text)
+
+        try:
+            manga_info = self.store.get_manga_with_details(source, source_id)
+            if not manga_info:
+                raise ValueError("数据库中未找到该漫画，请先下载入库")
+
+            tasks = manga_info.get("tasks", [])
+            if any(task["status"] not in TERMINAL for task in tasks):
+                raise ValueError("该漫画还有未结束的任务，请先取消或等待任务结束")
+
+            chapters = sorted(
+                manga_info.get("chapters", []),
+                key=lambda ch: (ch.get("ordinal", 0), ch.get("id", 0)),
+            )
+            if not chapters:
+                raise ValueError("该漫画没有章节记录，请使用 force 重新下载")
+
+            chapter_old_urls: list[tuple[dict, list[str]]] = []
+            all_old_urls: list[str] = _stored_telegraph_urls(manga_info.get("index_url"))
+            for ch in chapters:
+                urls = list(
+                    dict.fromkeys(
+                        _stored_telegraph_urls(ch.get("telegraph_url"))
+                        + _stored_telegraph_urls(ch.get("telegraph_urls"))
+                    )
+                )
+                if not urls:
+                    raise ValueError(f"第 {ch.get('ordinal', '?')} 话尚未生成 Telegraph 页面，请使用 force 重新下载")
+                chapter_old_urls.append((ch, urls))
+                all_old_urls.extend(urls)
+
+            channel_str = str(channel_id).strip()
+            channel_url = f"https://t.me/{channel_str[1:]}" if channel_str.startswith("@") else ""
+            authors = _decode_json_str_tuple(manga_info.get("authors"))
+            tags = _decode_json_str_tuple(manga_info.get("tags"))
+            created_new_urls: list[str] = []
+            published = False
+
+            async with aiohttp.ClientSession(trust_env=True) as http_session:
+                await _notify(f"⏳ 正在从现有 Telegraph 页面读取 <code>{manga_display_id(source, source_id)}</code> 图片...")
+                chapter_images: list[tuple[dict, list[str]]] = []
+                for ch, urls in chapter_old_urls:
+                    images: list[str] = []
+                    for old_url in urls:
+                        fetched = await active_telegraph.get_page_images(http_session, old_url)
+                        for img_url in fetched:
+                            if img_url not in images:
+                                images.append(img_url)
+                    if not images:
+                        raise ValueError(
+                            f"无法从第 {ch.get('ordinal', '?')} 话现有 Telegraph 页面读取图片（可能已被删除），"
+                            "请使用 force 重新下载"
+                        )
+                    chapter_images.append((ch, images))
+
+                try:
+                    await _notify(
+                        f"⏳ 正在重新生成 <code>{manga_display_id(source, source_id)}</code> "
+                        f"的 Telegraph 页面（共 {len(chapter_images)} 话）..."
+                    )
+                    new_chapters: list[dict[str, Any]] = []
+                    domain_chapters: list[Chapter] = []
+                    for ch, images in chapter_images:
+                        page_url = await active_telegraph.create_chapter_page(
+                            http_session,
+                            manga_title=manga_info["title"],
+                            chapter_title=ch["title"],
+                            ordinal=ch["ordinal"],
+                            image_urls=images,
+                            channel_url=channel_url,
+                        )
+                        all_page_urls = getattr(active_telegraph, "chapter_page_urls", {}).pop(page_url, None)
+                        volume_urls = list(all_page_urls) if all_page_urls else [page_url]
+                        created_new_urls.extend(volume_urls)
+                        new_chapters.append({
+                            "id": ch["id"],
+                            "source_id": ch["source_id"],
+                            "ordinal": ch["ordinal"],
+                            "title": ch["title"],
+                            "telegraph_url": page_url,
+                            "telegraph_urls": volume_urls,
+                        })
+                        domain_chapters.append(
+                            Chapter(
+                                source_id=ch["source_id"],
+                                ordinal=ch["ordinal"],
+                                title=ch["title"],
+                                telegraph_url=page_url,
+                            )
+                        )
+
+                    new_index_url: str | None = None
+                    if len(new_chapters) > 1:
+                        new_index_url = await active_telegraph.create_index_page(
+                            http_session,
+                            manga_title=manga_info["title"],
+                            authors=authors,
+                            tags=tags,
+                            source_id=source_id,
+                            chapters=new_chapters,
+                            channel_url=channel_url,
+                            source=source,
+                        )
+                        created_new_urls.append(new_index_url)
+
+                    delay = max(0.0, float(publish_delay))
+                    new_page_count = len(dict.fromkeys(created_new_urls))
+                    if delay > 0:
+                        delay_label = int(delay) if delay.is_integer() else delay
+                        await _notify(
+                            f"⏳ 已重新生成 {new_page_count} 篇 Telegraph 页面，等待 {delay_label}s 后发布到频道..."
+                        )
+                        await asyncio.sleep(delay)
+
+                    await _notify("⏳ 正在发布新链接到频道...")
+                    updated_manga = Manga(
+                        source=source,
+                        source_id=source_id,
+                        title=manga_info["title"],
+                        authors=authors,
+                        chapters=tuple(domain_chapters),
+                        cover_url=manga_info.get("cover_url"),
+                        tags=tags,
+                        index_url=new_index_url,
+                    )
+                    new_channel_msg_id = await publisher.publish(
+                        manga=updated_manga,
+                        chapters=new_chapters,
+                        prewarm_chat_id=chat_id,
+                        http_session=http_session,
+                    )
+                    published = True
+                except BaseException:
+                    if not published and created_new_urls and hasattr(active_telegraph, "delete_pages"):
+                        try:
+                            await active_telegraph.delete_pages(
+                                list(dict.fromkeys(created_new_urls)),
+                                session=http_session,
+                            )
+                        except Exception as cleanup_exc:  # noqa: BLE001
+                            logger.warning("cleanup_new_telegraph_pages_failed error=%s", cleanup_exc)
+                    raise
+
+                old_msg_ids = list(
+                    dict.fromkeys(
+                        c_msg_id
+                        for t in tasks
+                        if (c_msg_id := t.get("channel_message_id")) and c_msg_id != new_channel_msg_id
+                    )
+                )
+                for ch_data in new_chapters:
+                    self.store.update_chapter(
+                        ch_data["id"],
+                        telegraph_url=ch_data["telegraph_url"],
+                        telegraph_urls=json.dumps(ch_data["telegraph_urls"]) if len(ch_data["telegraph_urls"]) > 1 else None,
+                        status="COMPLETED",
+                    )
+                self.store.update_manga(manga_info["id"], index_url=new_index_url)
+                if tasks:
+                    latest_task = max(tasks, key=lambda t: (t.get("created_at") or 0, t.get("id") or ""))
+                    self.store.update(latest_task["id"], channel_message_id=new_channel_msg_id)
+
+                deleted_channel_msgs, failed_channel_msgs, channel_delete_reason = await _delete_channel_messages(
+                    getattr(publisher, "bot", None),
+                    channel_str,
+                    old_msg_ids,
+                )
+
+                old_urls_to_delete = [u for u in dict.fromkeys(all_old_urls) if u not in set(created_new_urls)]
+                deleted_telegraph_count = 0
+                kept_old_telegraph = False
+                if old_urls_to_delete:
+                    if failed_channel_msgs == 0:
+                        try:
+                            if hasattr(active_telegraph, "delete_pages"):
+                                deleted_telegraph_count = await active_telegraph.delete_pages(
+                                    old_urls_to_delete,
+                                    session=http_session,
+                                )
+                            elif hasattr(active_telegraph, "delete_page"):
+                                for old_url in old_urls_to_delete:
+                                    if await active_telegraph.delete_page(old_url, session=http_session):
+                                        deleted_telegraph_count += 1
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("删除旧 Telegraph 页面异常 (source_id=%s): %s", source_id, exc)
+                    else:
+                        kept_old_telegraph = True
+
+                await sync_library_to_r2(self.store, self.s3_client)
+
+                return {
+                    "source": source,
+                    "source_id": source_id,
+                    "title": manga_info["title"],
+                    "new_telegraph_count": len(dict.fromkeys(created_new_urls)),
+                    "new_preview_url": new_chapters[0]["telegraph_url"],
+                    "new_index_url": new_index_url,
+                    "new_channel_message_id": new_channel_msg_id,
+                    "deleted_channel_msgs": deleted_channel_msgs,
+                    "failed_channel_msgs": failed_channel_msgs,
+                    "channel_delete_reason": channel_delete_reason,
+                    "deleted_telegraph_count": deleted_telegraph_count,
+                    "kept_old_telegraph": kept_old_telegraph,
+                }
+        finally:
+            self._republishing.discard(key)
 
     async def delete_all(
         self,
@@ -409,6 +704,8 @@ class TaskService:
         self.authorize(user_id)
         if self._deleting_all or self._deleting:
             raise ValueError("当前有删除操作正在进行，请稍后重试")
+        if self._republishing:
+            raise ValueError("当前有重新生成 Telegraph 页面的操作正在进行，请稍后重试")
         active_count = self.store.count_active_tasks()
         if active_count:
             raise ValueError(f"当前还有 {active_count} 个未结束的任务，请先取消或等待任务结束")
@@ -456,6 +753,7 @@ class TaskService:
             if storage_root:
                 totals["deleted_local_files"] += _clear_storage_subdirs(Path(storage_root).resolve())
             self.store.clear_batches()
+            await sync_library_to_r2(self.store, s3_client or self.s3_client)
             return totals
         finally:
             self._deleting_all = False
@@ -529,4 +827,45 @@ class TaskService:
             "deleted_chapters": len(chapters),
             "deleted_tasks": len(tasks),
             "deleted_local_files": deleted_local_files,
+        }
+
+    async def backup_library_to_r2(self, user_id: int, *, s3_client=None) -> dict[str, Any]:
+        """Export all manga records in the database and upload the snapshot to S3/R2."""
+        self.authorize(user_id)
+        active_s3 = s3_client or self.s3_client
+        if not active_s3 or not active_s3.is_configured():
+            raise ValueError("未配置 S3 / R2 对象存储，无法保存漫画库信息")
+        payload = self.store.export_library()
+        key = active_s3.library_backup_key()
+        url = await active_s3.upload_json(key, payload)
+        return {
+            "key": key,
+            "url": url,
+            "manga_count": payload["manga_count"],
+            "exported_at": payload["exported_at"],
+        }
+
+    async def restore_library_from_r2(
+        self,
+        user_id: int,
+        *,
+        s3_client=None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Download the manga library snapshot from S3/R2 and import it into the database."""
+        self.authorize(user_id)
+        active_s3 = s3_client or self.s3_client
+        if not active_s3 or not active_s3.is_configured():
+            raise ValueError("未配置 S3 / R2 对象存储，无法从 R2 恢复")
+        if self._deleting_all or self._deleting or self._republishing:
+            raise ValueError("当前有删除或重新生成操作正在进行，请稍后重试")
+        key = active_s3.library_backup_key()
+        payload = await active_s3.download_json(key)
+        if payload is None:
+            raise ValueError(f"R2 存储中未找到漫画库备份：{key}")
+        stats = self.store.import_library(payload, overwrite=overwrite)
+        return {
+            "key": key,
+            "manga_count": len(payload.get("mangas", [])),
+            **stats,
         }

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 import threading
@@ -154,6 +155,73 @@ class S3StorageClient:
             object_key = f"{self.key_prefix}{uuid.uuid4().hex[:16]}_{local_path.name}"
 
         return await asyncio.to_thread(self.upload_file_sync, local_path, object_key, content_type)
+
+    def library_backup_key(self) -> str:
+        """Return the deterministic S3/R2 key for the manga library backup snapshot."""
+        return f"{self.key_prefix}_backup/library.json"
+
+    def upload_bytes_sync(
+        self,
+        object_key: str,
+        body: bytes,
+        *,
+        content_type: str = "application/json; charset=utf-8",
+        cache_control: str = "no-store",
+    ) -> str:
+        """Synchronously upload raw bytes to S3/R2/B2."""
+        try:
+            self.client.put_object(
+                Bucket=self.bucket_name,
+                Key=object_key,
+                Body=body,
+                ContentType=content_type,
+                CacheControl=cache_control,
+            )
+        except Exception as exc:
+            logger.error("s3_upload_bytes_failed key=%s error=%s", object_key, exc)
+            raise S3StorageError(f"上传数据至存储桶失败: {exc}") from exc
+
+        base = self.public_url or f"{self.endpoint_url}/{self.bucket_name}"
+        return f"{base}/{object_key.lstrip('/')}"
+
+    async def upload_json(self, object_key: str, data: dict[str, Any]) -> str:
+        """Serialize a dict as UTF-8 JSON and upload it to S3/R2/B2."""
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        return await asyncio.to_thread(
+            self.upload_bytes_sync,
+            object_key,
+            payload,
+            content_type="application/json; charset=utf-8",
+            cache_control="no-store",
+        )
+
+    def download_json_sync(self, object_key: str) -> dict[str, Any] | None:
+        """Synchronously download and parse a JSON object from S3/R2/B2, returning None if missing."""
+        try:
+            resp = self.client.get_object(Bucket=self.bucket_name, Key=object_key)
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", "") or "")
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in {"NoSuchKey", "NotFound", "404"} or status == 404:
+                return None
+            logger.error("s3_download_json_failed key=%s error=%s", object_key, exc)
+            raise S3StorageError(f"从存储桶读取备份失败: {exc}") from exc
+        except Exception as exc:
+            logger.error("s3_download_json_failed key=%s error=%s", object_key, exc)
+            raise S3StorageError(f"从存储桶读取备份失败: {exc}") from exc
+
+        raw_body = resp["Body"].read()
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise S3StorageError(f"R2 备份文件 JSON 格式无效: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise S3StorageError("R2 备份文件根节点必须是 JSON 对象")
+        return parsed
+
+    async def download_json(self, object_key: str) -> dict[str, Any] | None:
+        """Asynchronously download and parse a JSON object from S3/R2/B2."""
+        return await asyncio.to_thread(self.download_json_sync, object_key)
 
     def delete_manga_objects_sync(self, source_id: str) -> int:
         """Synchronously delete all objects associated with a manga source_id."""

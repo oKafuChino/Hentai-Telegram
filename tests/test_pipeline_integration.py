@@ -21,6 +21,7 @@ class TestPipelineModules(unittest.TestCase):
             telegraph_author_name="TestAuthor",
             telegraph_access_token="test_token_123",
             telegraph_max_images_per_page=100,
+            telegraph_publish_delay=0.0,
             tg_bot_token="123456:ABC-DEF",
             tg_main_chat_id="-1002222",
         )
@@ -110,18 +111,25 @@ class TestPipelineModules(unittest.TestCase):
             self.assertEqual(first_call_args[0][1]["path"], "page-1")
             self.assertEqual(first_call_args[0][1]["title"], "已删除")
 
-    def test_telegraph_create_page_raw_uses_final_title(self):
+    def test_telegraph_create_page_raw_uses_uuid_then_final_title(self):
+        import uuid as _uuid
+
         pub = TelegraphPublisher(self.settings)
         content_nodes = [{"tag": "p", "children": ["hello"]}]
-        page = {"path": "manga-11-15", "url": "https://telegra.ph/manga-11-15"}
+        page = {"path": "uuid-11-15", "url": "https://telegra.ph/uuid-11-15"}
         with patch.object(pub, "_call_api_sync", return_value=page) as mock_call:
             result = pub._create_page_raw("真实漫画标题", content_nodes)
         self.assertEqual(result, page)
-        mock_call.assert_called_once()
-        method, payload = mock_call.call_args.args
-        self.assertEqual(method, "createPage")
-        self.assertEqual(payload["title"], "真实漫画标题")
-        self.assertEqual(payload["content"], content_nodes)
+        self.assertEqual(mock_call.call_count, 2)
+        create_method, create_payload = mock_call.call_args_list[0].args
+        edit_method, edit_payload = mock_call.call_args_list[1].args
+        self.assertEqual(create_method, "createPage")
+        self.assertEqual(str(_uuid.UUID(create_payload["title"])), create_payload["title"])
+        self.assertEqual(create_payload["content"], content_nodes)
+        self.assertEqual(edit_method, "editPage")
+        self.assertEqual(edit_payload["path"], "uuid-11-15")
+        self.assertEqual(edit_payload["title"], "真实漫画标题")
+        self.assertEqual(edit_payload["content"], content_nodes)
 
     def test_r2_storage_delete_sanitizes_id(self):
         with patch("boto3.client"):

@@ -25,6 +25,7 @@ class Settings:
     disk_space_check_enabled: bool = False
     provider_command: str = ""
     provider_domains: tuple[str, ...] = ()
+    update_command: str = ""
     exhentai_cookie: str = field(default="", repr=False)
     operation_timeout: int = 300
     max_page_bytes: int = 30 * 1024 * 1024
@@ -38,6 +39,7 @@ class Settings:
     telegraph_author_url: str = ""
     telegraph_max_images_per_page: int = 100
     telegraph_cover_jpeg: bool = True
+    telegraph_publish_delay: float = 15.0
     telegram_cache_chat_id: str = ""
     instant_view_prewarm_delay: float = 3.0
     catbox_userhash: str = field(default="", repr=False)
@@ -151,6 +153,11 @@ class Settings:
             gray_th = 3.5
         telegraph_max_images = _int("TELEGRAPH_MAX_IMAGES_PER_PAGE", 100)
         telegraph_cover_jpeg = os.getenv("TELEGRAPH_COVER_JPEG", "true").lower() in {"true", "1", "yes"}
+        try:
+            publish_delay = float(os.getenv("TELEGRAPH_PUBLISH_DELAY", "15.0"))
+        except ValueError:
+            publish_delay = 15.0
+        publish_delay = min(max(publish_delay, 0.0), 120.0)
         cache_chat_id = (os.getenv("TELEGRAM_CACHE_CHAT_ID") or os.getenv("TG_CACHE_CHAT_ID") or "").strip()
         try:
             prewarm_delay = float(os.getenv("INSTANT_VIEW_PREWARM_DELAY", "3.0"))
@@ -171,6 +178,7 @@ class Settings:
             disk_space_check_enabled=os.getenv("DISK_SPACE_CHECK_ENABLED", "false").lower() in {"true", "1", "yes"},
             provider_command=os.getenv("PROVIDER_COMMAND") or json.dumps([sys.executable, "-m", "hentai_telegram.providers.jm_adapter"]),
             provider_domains=tuple(x.strip().lower() for x in os.getenv("PROVIDER_DOMAINS", "").split(",") if x.strip()),
+            update_command=os.getenv("UPDATE_COMMAND", "").strip(),
             exhentai_cookie=os.getenv("EXHENTAI_COOKIE", "").strip(),
             nhentai_api_key=os.getenv("NHENTAI_API_KEY", "").strip(),
             operation_timeout=_int("OPERATION_TIMEOUT", 300),
@@ -185,6 +193,7 @@ class Settings:
             telegraph_author_url=os.getenv("TELEGRAPH_AUTHOR_URL", "").strip(),
             telegraph_max_images_per_page=telegraph_max_images,
             telegraph_cover_jpeg=telegraph_cover_jpeg,
+            telegraph_publish_delay=publish_delay,
             telegram_cache_chat_id=cache_chat_id,
             instant_view_prewarm_delay=prewarm_delay,
             catbox_userhash=os.getenv("CATBOX_USERHASH", "").strip(),
@@ -221,5 +230,7 @@ class Settings:
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须为正整数")
+        if self.telegraph_publish_delay < 0:
+            raise ValueError("telegraph_publish_delay 不能为负数")
         if self.instant_view_prewarm_delay < 0:
             raise ValueError("instant_view_prewarm_delay 不能为负数")

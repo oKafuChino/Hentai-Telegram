@@ -1,0 +1,236 @@
+import asyncio
+import json
+import logging
+import shlex
+import shutil
+import sys
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import hentai_telegram
+from hentai_telegram.db.store import Store
+from hentai_telegram.services.tasks import sync_library_to_r2
+
+logger = logging.getLogger(__name__)
+
+
+def find_repo_root(start: Path | None = None) -> Path | None:
+    """Locate the enclosing git repository root, if present."""
+    candidates = [start] if start is not None else [Path.cwd(), Path(__file__).resolve().parent]
+    for base in candidates:
+        resolved = base.resolve()
+        for directory in (resolved, *resolved.parents):
+            if (directory / ".git").exists():
+                return directory
+    return None
+
+
+async def _run_cmd(args: list[str], cwd: Path, timeout: float = 120.0) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.communicate()
+        raise RuntimeError(f"命令执行超时: {' '.join(args)}") from exc
+    return (
+        proc.returncode or 0,
+        stdout.decode("utf-8", errors="replace").strip(),
+        stderr.decode("utf-8", errors="replace").strip(),
+    )
+
+
+def _is_running_from_repo_src(repo_root: Path) -> bool:
+    pkg_file = getattr(hentai_telegram, "__file__", None)
+    if not pkg_file:
+        return False
+    try:
+        Path(pkg_file).resolve().relative_to((repo_root / "src").resolve())
+        return True
+    except ValueError:
+        return False
+
+
+class SelfUpdater:
+    """Handle /update self-updates via git pull (+ restart) or custom UPDATE_COMMAND."""
+
+    def __init__(
+        self,
+        store: Store,
+        *,
+        repo_root: Path | None = None,
+        update_command: str = "",
+        request_restart: Callable[[], None] | None = None,
+        s3_client: Any = None,
+    ):
+        self.store = store
+        self.repo_root = repo_root
+        self.update_command = update_command.strip()
+        self.request_restart = request_restart
+        self.s3_client = s3_client
+        self._lock = asyncio.Lock()
+
+    def trigger_restart(self) -> bool:
+        if self.request_restart is None:
+            return False
+        self.request_restart()
+        return True
+
+    async def run_update(
+        self,
+        *,
+        chat_id: int,
+        message_id: int | None = None,
+        force: bool = False,
+        on_progress: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        if self._lock.locked():
+            raise ValueError("已有更新操作正在执行，请稍候")
+
+        async def _notify(text: str) -> None:
+            if on_progress is not None:
+                await on_progress(text)
+
+        async with self._lock:
+            active_count = self.store.count_active_tasks()
+            if active_count and not force:
+                raise ValueError(
+                    f"当前还有 {active_count} 个未结束的任务，请等待任务完成后更新，或发送 /update force 强制更新"
+                )
+
+            if self.update_command:
+                try:
+                    cmd_args = shlex.split(self.update_command)
+                except ValueError as exc:
+                    raise ValueError(f"UPDATE_COMMAND 格式无效: {exc}") from exc
+                if not cmd_args:
+                    raise ValueError("UPDATE_COMMAND 为空")
+                await sync_library_to_r2(self.store, self.s3_client)
+                await _notify("⏳ 正在执行自定义更新命令...")
+                cwd = self.repo_root if self.repo_root is not None else (find_repo_root() or Path.cwd())
+                rc, out, err = await _run_cmd(cmd_args, cwd, timeout=300.0)
+                if rc != 0:
+                    detail = (err or out or f"退出码 {rc}")[-1200:]
+                    raise RuntimeError(f"自定义更新命令执行失败：{detail}")
+                output = (out or err)[-1200:]
+                return {
+                    "mode": "command",
+                    "updated": True,
+                    "restarting": False,
+                    "output": output,
+                }
+
+            root = self.repo_root if self.repo_root is not None else find_repo_root()
+            if root is None or not (root / ".git").exists():
+                raise ValueError(
+                    "当前运行环境不包含 Git 仓库（例如 Docker 容器内），无法通过 Bot 直接拉取代码；"
+                    "请在宿主机执行 bash update.sh，或配置 UPDATE_COMMAND"
+                )
+
+            if not shutil.which("git"):
+                raise ValueError("未找到 git 命令，请先安装 git")
+
+            await _notify("⏳ 正在检查本地仓库与远程更新...")
+            rc, status_out, status_err = await _run_cmd(
+                ["git", "status", "--porcelain", "--untracked-files=normal"],
+                root,
+            )
+            if rc != 0:
+                raise RuntimeError(f"检查仓库状态失败：{status_err or status_out}")
+            if status_out:
+                raise ValueError("项目存在本地未提交改动或未跟踪文件，已中止自动更新以避免覆盖本地文件")
+
+            rc, _, up_err = await _run_cmd(
+                ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+                root,
+            )
+            if rc != 0:
+                raise ValueError(f"当前分支未配置远程跟踪分支（upstream），无法自动更新：{up_err}".rstrip("："))
+
+            rc, old_commit, err = await _run_cmd(["git", "rev-parse", "HEAD"], root)
+            if rc != 0:
+                raise RuntimeError(f"读取当前提交失败：{err}")
+
+            rc, fetch_out, fetch_err = await _run_cmd(["git", "fetch"], root, timeout=60.0)
+            if rc != 0:
+                raise RuntimeError(f"git fetch 失败：{fetch_err or fetch_out}")
+
+            rc, upstream_commit, err = await _run_cmd(["git", "rev-parse", "@{upstream}"], root)
+            if rc != 0:
+                raise RuntimeError(f"读取远程分支提交失败：{err}")
+
+            if old_commit == upstream_commit:
+                return {
+                    "mode": "git",
+                    "updated": False,
+                    "restarting": False,
+                    "old_commit": old_commit,
+                    "new_commit": old_commit,
+                    "commits": [],
+                }
+
+            _, log_out, _ = await _run_cmd(["git", "log", "--oneline", "-n", "10", "HEAD..@{upstream}"], root)
+            commits = [line for line in log_out.splitlines() if line.strip()]
+            _, diff_out, _ = await _run_cmd(["git", "diff", "--name-only", "HEAD", "@{upstream}"], root)
+            changed_files = {line.strip() for line in diff_out.splitlines() if line.strip()}
+
+            await sync_library_to_r2(self.store, self.s3_client)
+            await _notify(f"⏳ 发现 {len(commits) or 1} 个新提交，正在拉取代码...")
+
+            rc, pull_out, pull_err = await _run_cmd(["git", "pull", "--ff-only"], root, timeout=120.0)
+            if rc != 0:
+                raise RuntimeError(f"git pull 失败：{pull_err or pull_out}")
+
+            rc, new_commit, err = await _run_cmd(["git", "rev-parse", "HEAD"], root)
+            if rc != 0:
+                new_commit = upstream_commit
+
+            deps_changed = bool(changed_files & {"pyproject.toml", "requirements.txt"})
+            editable_src = _is_running_from_repo_src(root)
+            if deps_changed or not editable_src:
+                await _notify("⏳ 正在同步 Python 包与依赖...")
+                if deps_changed and (root / "requirements.txt").is_file():
+                    pip_args = [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"]
+                    rc, pip_out, pip_err = await _run_cmd(pip_args, root, timeout=300.0)
+                    if rc != 0:
+                        raise RuntimeError(f"依赖安装失败：{(pip_err or pip_out)[-1200:]}")
+                if deps_changed or not editable_src:
+                    pkg_args = [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--no-deps",
+                        "--no-build-isolation",
+                        *(["-e", "."] if editable_src else ["."]),
+                    ]
+                    rc, pip_out, pip_err = await _run_cmd(pkg_args, root, timeout=180.0)
+                    if rc != 0:
+                        raise RuntimeError(f"包安装失败：{(pip_err or pip_out)[-1200:]}")
+
+            self.store.set_setting(
+                "pending_update_notify",
+                json.dumps(
+                    {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "old_commit": old_commit[:7],
+                        "new_commit": new_commit[:7],
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            return {
+                "mode": "git",
+                "updated": True,
+                "restarting": self.request_restart is not None,
+                "old_commit": old_commit,
+                "new_commit": new_commit,
+                "commits": commits,
+            }

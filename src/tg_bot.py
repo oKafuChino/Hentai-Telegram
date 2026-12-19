@@ -29,6 +29,7 @@ class TelegramNotifier:
         self.main_chat_id = settings.tg_main_chat_id
         self.cache_chat_id = str(getattr(settings, "tg_cache_chat_id", "") or "").strip()
         self.prewarm_delay = max(0.0, float(getattr(settings, "instant_view_prewarm_delay", 3.0)))
+        self.publish_delay = max(0.0, float(getattr(settings, "telegraph_publish_delay", 15.0)))
 
     def is_configured(self) -> bool:
         """Check if Telegram Bot token and main channel are provided."""
@@ -87,6 +88,11 @@ class TelegramNotifier:
             prefer_large_media=True,
             show_above_text=True,
         )
+
+        if primary_url and self.publish_delay > 0:
+            delay_label = int(self.publish_delay) if self.publish_delay.is_integer() else self.publish_delay
+            logger.info(f"等待 {delay_label}s 后再向正式频道 [{self.main_chat_id}] 发布链接...")
+            await asyncio.sleep(self.publish_delay)
 
         logger.info(f"向正式频道 [{self.main_chat_id}] 直接推送消息并生成 Instant View...")
         if primary_url and self.cache_chat_id and self.cache_chat_id != str(self.main_chat_id).strip():

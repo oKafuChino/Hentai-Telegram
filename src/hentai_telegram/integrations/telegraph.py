@@ -5,6 +5,7 @@ import math
 import os
 import re
 import tempfile
+import uuid
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,30 @@ def _extract_img_srcs(page_html: str) -> list[str]:
         candidate = unescape(raw).strip()
         if candidate.startswith(("http://", "https://")) and candidate not in seen:
             seen.append(candidate)
+    return seen
+
+
+def _extract_node_images(nodes: Any) -> list[str]:
+    """Recursively collect unique HTTP(S) image URLs from Telegraph API Node trees."""
+    seen: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        if str(node.get("tag", "")).lower() == "img":
+            attrs = node.get("attrs")
+            if isinstance(attrs, dict):
+                src = str(attrs.get("src") or "").strip()
+                if src.startswith(("http://", "https://")) and src not in seen:
+                    seen.append(src)
+        if "children" in node:
+            _walk(node["children"])
+
+    _walk(nodes)
     return seen
 
 
@@ -547,18 +572,63 @@ class TelegraphClient:
         author_name: str = "",
         author_url: str = "",
     ) -> str:
+        """Create a Telegraph page with a random UUID slug, then replace its title via editPage."""
         token = await self.ensure_token(session)
+        final_title = (title or "").strip()[:250] or "Manga"
+        temp_title = str(uuid.uuid4())
+        eff_author = (author_name or self.author_name)[:128]
+        eff_author_url = (author_url or self.author_url)[:512]
         payload = {
             "access_token": token,
-            "title": (title or "").strip()[:250] or "Manga",
-            "author_name": (author_name or self.author_name)[:128],
-            "author_url": (author_url or self.author_url)[:512],
+            "title": temp_title,
+            "author_name": eff_author,
+            "author_url": eff_author_url,
             "content": json.dumps(content, ensure_ascii=False),
             "return_content": False,
         }
         data = await self._post_api(session, "createPage", payload, "发布页面")
         assert data is not None
-        return data["result"]["url"]
+        result = data["result"]
+        page_url = result["url"]
+        page_path = result.get("path") or page_url
+        edited = await self.edit_page(
+            session=session,
+            path=page_path,
+            title=final_title,
+            content=content,
+            author_name=eff_author,
+            author_url=eff_author_url,
+        )
+        if not edited:
+            logger.warning("telegraph_title_replace_failed url=%s title=%s", page_url, final_title)
+        return page_url
+
+    async def get_page_images(
+        self,
+        session: aiohttp.ClientSession,
+        path_or_url: str,
+    ) -> list[str]:
+        """Fetch ordered unique image URLs from an existing Telegraph page via getPage API."""
+        clean_path = _extract_telegraph_path(path_or_url)
+        if not clean_path:
+            return []
+        payload = {
+            "path": clean_path,
+            "return_content": "true",
+        }
+        data = await self._post_api(
+            session,
+            "getPage",
+            payload,
+            "读取页面",
+            skip_errors=("PAGE_NOT_FOUND",),
+            retryable_on_error=True,
+        )
+        if not data:
+            return []
+        result = data.get("result") or {}
+        content = result.get("content") or []
+        return _extract_node_images(content)
 
     async def edit_page(
         self,

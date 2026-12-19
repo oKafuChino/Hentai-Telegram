@@ -294,8 +294,10 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
         flood_resp = AsyncMock(status=200)
         flood_resp.json.return_value = {"ok": False, "error": "FLOOD_WAIT_1"}
         ok_resp = AsyncMock(status=200)
-        ok_resp.json.return_value = {"ok": True, "result": {"url": "https://telegra.ph/ok"}}
-        session.post.return_value.__aenter__.side_effect = [flood_resp, ok_resp]
+        ok_resp.json.return_value = {"ok": True, "result": {"path": "ok", "url": "https://telegra.ph/ok"}}
+        edit_ok_resp = AsyncMock(status=200)
+        edit_ok_resp.json.return_value = {"ok": True, "result": {"path": "ok", "url": "https://telegra.ph/ok"}}
+        session.post.return_value.__aenter__.side_effect = [flood_resp, ok_resp, edit_ok_resp]
         with patch("hentai_telegram.integrations.telegraph.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
             url = await client.create_page(session, "Title", [{"tag": "p", "children": ["hi"]}])
         self.assertEqual(url, "https://telegra.ph/ok")
@@ -429,6 +431,7 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
             disk_space_check_enabled=True,
             min_free_space_gb=1,
             resume_free_space_gb=2,
+            telegraph_publish_delay=0.0,
         )
         worker = Worker(self.store, provider, telegraph, publisher, settings)
 
@@ -497,6 +500,7 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
     async def test_telegraph_multi_volume_tracks_all_urls_slug_budget_and_deletes_on_del(self):
         client = TelegraphClient(access_token="tok", max_images_per_page=2)
         created_titles: list[str] = []
+        edited_titles: list[str] = []
         counter = 0
 
         async def fake_post_api(session, endpoint, payload, action_label, **kwargs):
@@ -504,7 +508,9 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
             if endpoint == "createPage":
                 counter += 1
                 created_titles.append(payload["title"])
-                return {"ok": True, "result": {"url": f"https://telegra.ph/vol-{counter}"}}
+                return {"ok": True, "result": {"path": f"vol-{counter}", "url": f"https://telegra.ph/vol-{counter}"}}
+            if endpoint == "editPage":
+                edited_titles.append(payload["title"])
             return {"ok": True, "result": {}}
 
         long_title = "超长汉字漫画标题测试文本" * 8
@@ -531,12 +537,16 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_url, "https://telegra.ph/vol-1")
         self.assertEqual(client.chapter_page_urls[first_url], ["https://telegra.ph/vol-1", "https://telegra.ph/vol-2"])
         self.assertEqual(len(created_titles), 3)
+        import uuid as _uuid
+
         for title in created_titles:
+            _uuid.UUID(title)
+        for title in edited_titles:
             self.assertLessEqual(len(title), 64)
             self.assertLessEqual(len(quote(title, safe="-_~")), 180)
-        self.assertTrue(created_titles[0].endswith("(上)"))
-        self.assertTrue(created_titles[1].endswith("(下)"))
-        self.assertTrue(created_titles[2].endswith(" - 目录"))
+        self.assertTrue(edited_titles[0].endswith("(上)"))
+        self.assertTrue(edited_titles[1].endswith("(下)"))
+        self.assertTrue(edited_titles[-1].endswith(" - 目录"))
 
         # Simulate DB storage with multi-volume telegraph_urls and verify /del deletes all volumes
         manga = Manga("jmcomic", "555", long_title, chapters=(Chapter("c1", 1, "一"),))

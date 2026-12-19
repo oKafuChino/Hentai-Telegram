@@ -154,7 +154,7 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
         telegraph.create_chapter_page = AsyncMock(return_value="https://telegra.ph/example")
         publisher = MagicMock()
         publisher.publish = AsyncMock(return_value=99)
-        settings = Settings("token", frozenset({1001}), "@channel", storage_root=str(self.root))
+        settings = Settings("token", frozenset({1001}), "@channel", storage_root=str(self.root), telegraph_publish_delay=0.0)
         worker = Worker(self.store, self.jm, telegraph, publisher, settings, exhentai_provider=self.provider)
         self.assertTrue(await worker.run_once())
         self.assertEqual(self.store.get(task["id"])["status"], "COMPLETED")
@@ -192,7 +192,7 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
         telegraph.upload_image = AsyncMock(return_value="https://example.com/image")
         telegraph.create_chapter_page = AsyncMock(return_value="https://telegra.ph/example")
         publisher = MagicMock(publish=AsyncMock(return_value=99))
-        settings = Settings("token", frozenset({1001}), "@channel", storage_root=str(self.root))
+        settings = Settings("token", frozenset({1001}), "@channel", storage_root=str(self.root), telegraph_publish_delay=0.0)
         worker = Worker(
             self.store, self.jm, telegraph, publisher, settings,
             ehentai_provider=public_provider, exhentai_provider=self.provider,

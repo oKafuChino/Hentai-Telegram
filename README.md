@@ -234,12 +234,16 @@ python main.py --dir ./downloads/1001/01 --id 1001 --ch 1 --title "示例漫画 
 | `/tasks` | 查看当前正在下载、压缩上传或排队中的任务列表及实时进度 |
 | `/cancel <任务ID>` | 取消正在进行或排队中的任务 |
 | `/retry <任务ID>` | 重试之前失败的任务 |
+| `/rp <漫画ID或链接>` | 从现有 Telegraph 页面提取图片重新生成（随机 UUID 路径后替换标题），等待 15s 后重新发布到频道（防止 Instant View 未生成） |
 | `/del <漫画ID/链接/Telegraph链接>` | 移除指定漫画或页面：全量清空Telegraph页面、撤回频道消息、清理R2存储文件、本地缓存与数据库记录（别名 `/delete`、`/rm`） |
 | `/list` | 调试指令：导出所有在库漫画信息为 Excel 表格（`.xlsx`） |
 | `/delall` | 调试指令：移除在库的所有漫画、数据库记录、本地缓存、R2存储、Telegraph页面与频道消息 |
 | `/channel` | 检查并验证当前配置的 Telegram 频道连通性与 Bot 管理权限 |
 | `/status` | 查看服务运行时长、Worker 心跳、磁盘缓存与任务总量统计 |
 | `/logs` | 查看最近 100 条脱敏系统运行日志 |
+| `/backup` | 立即将当前所有漫画信息（元数据、章节与频道消息 ID）保存至 R2 存储（入库/删除/重发后也会自动同步；新环境空库启动时自动恢复） |
+| `/restore` | 从 R2 存储恢复漫画库信息（支持 `/restore overwrite` 覆盖本地记录） |
+| `/update` | 自动拉取最新 Git 代码并重启机器人（支持 `/update force` 强制更新或配置 `UPDATE_COMMAND`） |
 
 ---
 

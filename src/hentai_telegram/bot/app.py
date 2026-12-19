@@ -35,7 +35,7 @@ from hentai_telegram.providers.reference import (
     looks_like_submission_reference,
     resolve_submission_reference,
 )
-from hentai_telegram.services.channel_push import ChannelPublisher
+from hentai_telegram.services.channel_push import ChannelPublisher, channel_post_link
 from hentai_telegram.services.diagnostics import Diagnostics
 from hentai_telegram.services.tasks import TaskService
 
@@ -149,6 +149,8 @@ def create_dispatcher(
     s3_client=None,
     storage_root=None,
     telegraph=None,
+    publish_delay: float = 15.0,
+    updater=None,
 ) -> Dispatcher:
     router = Router()
     router.message.outer_middleware(AdminAuthorization(allowed_user_ids))
@@ -186,13 +188,17 @@ def create_dispatcher(
             "• <code>/eh &lt;画廊链接&gt;</code>：将公开的 E-Hentai 画廊入库并发布到频道\n"
             "• <code>/nh &lt;ID或画廊链接&gt;</code>：下载 nHentai 画廊并发布到频道\n"
             "• <code>/batch</code>：批量下载，输入指令后每行一个车牌号或链接（支持多图源混用）\n"
+            "• <code>/rp &lt;ID或链接&gt;</code>：重新生成 Telegraph 页面并延迟发布到频道（防止 Instant View 未生成）\n"
             "• <code>/del &lt;ID或链接&gt;</code>：删除漫画（清理缓存、R2存储、Telegraph页面与频道消息）\n"
             "• <code>/tasks</code>：查看正在处理和排队的任务\n"
             "• <code>/cancel &lt;任务ID&gt;</code>：取消指定任务\n"
             "• <code>/retry &lt;任务ID&gt;</code>：重试失败的任务\n"
             "• <code>/channel</code>：检查目标频道状态与发布权限\n"
             "• <code>/status</code>：查看系统运行状态与任务统计\n"
-            "• <code>/logs</code>：查看最近系统日志\n\n"
+            "• <code>/logs</code>：查看最近系统日志\n"
+            "• <code>/backup</code>：立即将当前所有漫画信息备份至 R2 对象存储\n"
+            "• <code>/restore</code>：从 R2 对象存储恢复漫画库记录（迁移后恢复）\n"
+            "• <code>/update</code>：自动拉取最新代码并重启机器人\n\n"
             "🛠 <b>调试指令</b>：\n"
             "• <code>/list</code>：导出所有在库漫画信息的 Excel 表格\n"
             "• <code>/delall</code>：移除在库的所有内容\n\n"
@@ -255,6 +261,104 @@ def create_dispatcher(
         logs = diagnostics.recent_logs(message.from_user.id)
         await message.answer(f"<pre>{_tail_logs_html(logs)}</pre>", parse_mode="HTML")
 
+    @router.message(Command("backup"))
+    async def backup_command_handler(message: Message):
+        status_msg = await message.answer("⏳ 正在将当前所有漫画信息备份到 R2 存储...", parse_mode="HTML")
+        try:
+            res = await service.backup_library_to_r2(message.from_user.id, s3_client=s3_client)
+            await status_msg.edit_text(
+                "✅ <b>漫画库已备份至 R2</b>\n\n"
+                f"• <b>漫画数量</b>：{res['manga_count']} 本\n"
+                f"• <b>存储路径</b>：<code>{escape(res['key'])}</code>",
+                parse_mode="HTML",
+            )
+        except Exception as exc:  # noqa: BLE001
+            await status_msg.edit_text(f"❌ <b>备份失败</b>\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
+
+    @router.message(Command("restore"))
+    async def restore_command_handler(message: Message):
+        _, _, arg = parse_command(message.text or "")
+        tokens = {tok.lower() for tok in arg.split() if tok.strip()}
+        overwrite = bool(tokens & {"overwrite", "force", "-f", "--force", "覆盖"})
+        status_msg = await message.answer("⏳ 正在从 R2 存储拉取并恢复漫画库信息...", parse_mode="HTML")
+        try:
+            res = await service.restore_library_from_r2(
+                message.from_user.id,
+                s3_client=s3_client,
+                overwrite=overwrite,
+            )
+            await status_msg.edit_text(
+                "✅ <b>R2 漫画库恢复完成</b>\n\n"
+                f"• <b>备份总计</b>：{res['manga_count']} 本\n"
+                f"• <b>本次恢复</b>：{res['imported_manga']} 本（{res['imported_chapters']} 话 / {res['imported_tasks']} 条任务）\n"
+                f"• <b>已存在跳过</b>：{res['skipped_manga']} 本\n"
+                f"• <b>来源路径</b>：<code>{escape(res['key'])}</code>",
+                parse_mode="HTML",
+            )
+        except Exception as exc:  # noqa: BLE001
+            await status_msg.edit_text(f"❌ <b>恢复失败</b>\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
+
+    @router.message(Command("update"))
+    async def update_command_handler(message: Message):
+        if updater is None:
+            await message.answer("⚠️ 当前运行模式未启用自动更新服务。", parse_mode="HTML")
+            return
+        _, _, arg = parse_command(message.text or "")
+        tokens = {tok.lower() for tok in arg.split() if tok.strip()}
+        force = bool(tokens & FORCE_FLAGS)
+        status_msg = await message.answer("⏳ 正在检查更新...", parse_mode="HTML")
+        last_status = ""
+
+        async def _update_status(text: str) -> None:
+            nonlocal last_status
+            if text == last_status:
+                return
+            last_status = text
+            try:
+                await status_msg.edit_text(text, parse_mode="HTML")
+            except (TelegramBadRequest, TelegramRetryAfter):
+                pass
+
+        try:
+            res = await updater.run_update(
+                chat_id=message.chat.id,
+                message_id=status_msg.message_id,
+                force=force,
+                on_progress=_update_status,
+            )
+            if res.get("mode") == "command":
+                output = res.get("output") or ""
+                extra = f"\n<pre>{escape(output)}</pre>" if output else ""
+                await status_msg.edit_text(f"✅ <b>更新命令执行完成</b>{extra}", parse_mode="HTML")
+                return
+            if not res.get("updated"):
+                short_rev = escape(str(res.get("new_commit", ""))[:7] or "unknown")
+                await status_msg.edit_text(
+                    f"✅ <b>当前已是最新版本</b>\n• 当前提交：<code>{short_rev}</code>",
+                    parse_mode="HTML",
+                )
+                return
+
+            old_short = escape(str(res.get("old_commit", ""))[:7])
+            new_short = escape(str(res.get("new_commit", ""))[:7])
+            commits = res.get("commits") or []
+            lines = [
+                "✅ <b>代码更新成功</b>\n",
+                f"• <b>版本变化</b>：<code>{old_short}</code> → <code>{new_short}</code>",
+            ]
+            if commits:
+                lines.append("• <b>更新内容</b>：")
+                for line in commits[:5]:
+                    lines.append(f"  <code>{escape(line[:120])}</code>")
+            if res.get("restarting"):
+                lines.append("\n🔄 <b>正在重启机器人以应用更新...</b>")
+            await status_msg.edit_text("\n".join(lines), parse_mode="HTML")
+            if res.get("restarting"):
+                await asyncio.sleep(0.3)
+                updater.trigger_restart()
+        except Exception as exc:  # noqa: BLE001
+            await status_msg.edit_text(f"❌ <b>更新失败</b>\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
+
     @router.message(Command("tasks"))
     async def tasks_handler(message: Message):
         tasks = service.list_tasks(message.from_user.id, limit=10, active_only=True)
@@ -303,6 +407,72 @@ def create_dispatcher(
             await message.answer(f"🔄 任务已重新入队：<code>{escape(new_task['id'])}</code>", parse_mode="HTML")
         except Exception as exc:  # noqa: BLE001
             await message.answer(f"❌ 重试失败: {escape(_safe_error(exc))}", parse_mode="HTML")
+
+    @router.message(Command("rp"))
+    async def rp_command_handler(message: Message):
+        _, _, arg = parse_command(message.text or "")
+        if not arg.strip():
+            delay_label = int(publish_delay) if float(publish_delay).is_integer() else publish_delay
+            await message.answer(
+                "请输入要重新生成 Telegraph 页面的漫画 ID 或链接，例如：\n"
+                "<code>/rp 123456</code>、<code>/rp NH123456</code> 或画廊链接\n"
+                f"将从现有 Telegraph 页面提取图片重新生成（随机 UUID 路径 + 标题替换），等待 {delay_label}s 后重新发布到频道。",
+                parse_mode="HTML",
+            )
+            return
+
+        ref = arg.strip()
+        status_msg = await message.answer(
+            f"⏳ 正在准备重新生成 <code>{escape(ref)}</code> 的 Telegraph 页面...",
+            parse_mode="HTML",
+        )
+        last_status = ""
+
+        async def _update_status(text: str) -> None:
+            nonlocal last_status
+            if text == last_status:
+                return
+            last_status = text
+            try:
+                await status_msg.edit_text(text, parse_mode="HTML")
+            except (TelegramBadRequest, TelegramRetryAfter):
+                pass
+
+        try:
+            res = await service.republish_telegraph(
+                reference=ref,
+                user_id=message.from_user.id,
+                publisher=publisher,
+                channel_id=channel_id,
+                telegraph_client=telegraph,
+                chat_id=message.chat.id,
+                publish_delay=publish_delay,
+                on_progress=_update_status,
+            )
+            source_id = manga_display_id(res.get("source", "jmcomic"), res["source_id"])
+            preview_url = escape(res["new_preview_url"], quote=True)
+            lines = [
+                "✅ <b>Telegraph 页面已重新生成并发布</b>\n",
+                f"• <b>目标名称</b>：{escape(res['title'])}",
+                f"• <b>漫画 ID</b>：<code>{escape(source_id)}</code>",
+                f"• <b>新生成页面</b>：{res['new_telegraph_count']} 篇",
+                f'• <b>阅读链接</b>：<a href="{preview_url}">点击预览</a>',
+            ]
+            if res.get("new_channel_message_id") and channel_id:
+                post_link = escape(channel_post_link(channel_id, res["new_channel_message_id"]), quote=True)
+                lines.append(f'• <b>频道消息</b>：<a href="{post_link}">查看新推文</a>')
+            if res.get("deleted_channel_msgs") or res.get("failed_channel_msgs"):
+                lines.append(_format_channel_delete_line(res).replace("频道消息", "旧频道消息"))
+            if res.get("kept_old_telegraph"):
+                lines.append("• <b>旧 Telegraph 页面</b>：因旧频道消息未能删除，已暂留防失效")
+            elif res.get("deleted_telegraph_count"):
+                lines.append(f"• <b>旧 Telegraph 页面</b>：已清空 {res['deleted_telegraph_count']} 篇")
+            await status_msg.edit_text("\n".join(lines), parse_mode="HTML")
+        except (ValueError, JobError) as exc:
+            await status_msg.edit_text(f"❌ <b>重新生成失败</b>\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
+        except Exception as exc:
+            logger.exception("republish_telegraph_failed ref=%s", ref)
+            await status_msg.edit_text(f"❌ <b>重新生成失败</b>\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
 
     @router.message(Command("del", "delete", "rm"))
     async def del_command_handler(message: Message):

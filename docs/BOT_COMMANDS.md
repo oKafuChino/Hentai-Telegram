@@ -19,6 +19,7 @@
 | `/eh <画廊链接>` | 将公开的 E-Hentai 画廊写入数据库，排队下载图片并发布到频道 | `/eh https://e-hentai.org/g/123456/0123456789/` |
 | `/nh <画廊ID或链接>` | 下载 nHentai 画廊并发布到频道 | `/nh 123456` 或 `/nh https://nhentai.net/g/123456/` |
 | `/batch` | 批量下载：输入指令后每行一个车牌号或链接（支持 JM/EX/EH/NH 混用） | `/batch` 后换行每行一条 |
+| `/rp <ID或链接>` | 重新生成指定漫画的 Telegraph 页面（随机 UUID 路径后替换标题），等待 15s 后重发频道 | `/rp 123456` |
 | **直接发送数字 ID 或链接** | 在管理员与机器人的私聊中直接发送纯数字 ID 或链接（支持多行批量粘贴），自动识别入队 | `123456` |
 | `/tasks` | 列出当前正在下载、正在上传或排队中的任务，附带快捷取消按钮 | `/tasks` |
 | `/cancel <任务ID>` | 取消正在进行或排队中的任务 | `/cancel a1b2c3d4` |
@@ -26,6 +27,9 @@
 | `/channel` | 检查并验证目标 Telegram 频道配置及 Bot 发帖管理员权限 | `/channel` |
 | `/status` | 查看服务运行时长、Worker 状态、缓存磁盘与任务统计 | `/status` |
 | `/logs` | 获取最近 100 条系统运行日志（敏感信息自动脱敏） | `/logs` |
+| `/backup` | 将当前所有漫画信息（元数据、章节链接与频道推文 ID）备份至 R2 存储 | `/backup` |
+| `/restore` | 从 R2 存储恢复漫画库记录（迁移后新环境可用 `/restore overwrite` 覆盖） | `/restore` |
+| `/update` | 通过 Git 拉取最新代码并自动重启机器人（支持 `/update force` 或 `UPDATE_COMMAND`） | `/update` |
 | `/list` | 调试指令：导出所有在库漫画信息为 Excel 表格（`.xlsx`） | `/list` |
 | `/delall` | 调试指令：移除在库的所有内容（数据库、缓存、R2存储、Telegraph页面与频道消息） | `/delall` |
 

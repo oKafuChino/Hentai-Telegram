@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     telegraph_author_name: str = Field(default="漫画频道", description="Telegraph 作者名称")
     telegraph_access_token: str = Field(default="", description="Telegraph Access Token")
     telegraph_max_images_per_page: int = Field(default=100, description="单页最大切片图片数量")
+    telegraph_publish_delay: float = Field(default=15.0, description="Telegraph 页面生成后等待多少秒再发布到频道")
 
     # --- Telegram Bot 配置 ---
     tg_bot_token: str = Field(default="", description="Telegram Bot Token")

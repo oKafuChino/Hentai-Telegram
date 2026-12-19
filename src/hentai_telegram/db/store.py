@@ -507,6 +507,222 @@ class Store:
             result.append(manga_data)
         return result
 
+    def count_manga(self) -> int:
+        row = self.connection.execute("SELECT COUNT(*) FROM manga").fetchone()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _decode_json_field(raw, default):
+        if raw is None or raw == "":
+            return default
+        if isinstance(raw, str):
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                return default
+        return raw
+
+    def export_library(self) -> dict:
+        """Export all manga, chapters, and tasks into a portable JSON-serializable snapshot."""
+        mangas = self.list_manga_with_details()
+        exported: list[dict] = []
+        for m in mangas:
+            chapters = [
+                {
+                    "source_id": ch["source_id"],
+                    "ordinal": ch["ordinal"],
+                    "title": ch["title"],
+                    "pages": self._decode_json_field(ch.get("pages"), None),
+                    "telegraph_url": ch.get("telegraph_url"),
+                    "telegraph_urls": self._decode_json_field(ch.get("telegraph_urls"), None),
+                    "status": ch.get("status", "PENDING"),
+                }
+                for ch in m.get("chapters", [])
+            ]
+            tasks = [
+                {
+                    "id": t["id"],
+                    "snapshot": self._decode_json_field(t.get("snapshot"), {}),
+                    "user_id": t["user_id"],
+                    "chat_id": t["chat_id"],
+                    "message_id": t.get("message_id"),
+                    "channel_message_id": t.get("channel_message_id"),
+                    "status": t["status"],
+                    "phase": t.get("phase", "queued"),
+                    "attempts": t.get("attempts", 0),
+                    "next_at": t.get("next_at", 0),
+                    "cancel_requested": t.get("cancel_requested", 0),
+                    "error_code": t.get("error_code"),
+                    "error": t.get("error"),
+                    "progress": t.get("progress", ""),
+                    "created_at": t["created_at"],
+                    "updated_at": t["updated_at"],
+                }
+                for t in m.get("tasks", [])
+            ]
+            exported.append({
+                "source": m["source"],
+                "source_id": m["source_id"],
+                "title": m["title"],
+                "authors": self._decode_json_field(m.get("authors"), []),
+                "tags": self._decode_json_field(m.get("tags"), []),
+                "cover_url": m.get("cover_url"),
+                "index_url": m.get("index_url"),
+                "created_at": m["created_at"],
+                "chapters": chapters,
+                "tasks": tasks,
+            })
+        return {
+            "version": 1,
+            "exported_at": time.time(),
+            "manga_count": len(exported),
+            "mangas": exported,
+        }
+
+    def import_library(self, payload: dict, *, overwrite: bool = False) -> dict[str, int]:
+        """Import manga, chapters, and tasks from a backup snapshot into the local database."""
+        mangas = payload.get("mangas") if isinstance(payload, dict) else None
+        if not isinstance(mangas, list):
+            raise TypeError("无效的漫画库备份格式")
+        version = payload.get("version", 1)
+        if version != 1:
+            raise ValueError(f"不支持的备份版本: {version}")
+
+        now = time.time()
+        imported_manga = 0
+        skipped_manga = 0
+        imported_chapters = 0
+        imported_tasks = 0
+
+        with self.transaction() as db:
+            for entry in payload["mangas"]:
+                if not isinstance(entry, dict):
+                    continue
+                source = str(entry.get("source") or "").strip()
+                source_id = str(entry.get("source_id") or "").strip()
+                title = str(entry.get("title") or "").strip()
+                if not source or not source_id or not title:
+                    continue
+
+                existing = db.execute(
+                    "SELECT id FROM manga WHERE source=? AND source_id=?",
+                    (source, source_id),
+                ).fetchone()
+                if existing:
+                    if not overwrite:
+                        skipped_manga += 1
+                        continue
+                    active = db.execute(
+                        "SELECT 1 FROM tasks WHERE manga_id=? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') LIMIT 1",
+                        (existing["id"],),
+                    ).fetchone()
+                    if active:
+                        skipped_manga += 1
+                        continue
+                    db.execute("DELETE FROM tasks WHERE manga_id=?", (existing["id"],))
+                    db.execute("DELETE FROM chapters WHERE manga_id=?", (existing["id"],))
+                    db.execute("DELETE FROM manga WHERE id=?", (existing["id"],))
+
+                authors = entry.get("authors") if isinstance(entry.get("authors"), list) else []
+                tags = entry.get("tags") if isinstance(entry.get("tags"), list) else []
+                created_at = float(entry.get("created_at") or now)
+                cursor = db.execute(
+                    "INSERT INTO manga(source, source_id, title, authors, tags, cover_url, index_url, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        source,
+                        source_id,
+                        title,
+                        json.dumps(authors, ensure_ascii=False),
+                        json.dumps(tags, ensure_ascii=False),
+                        entry.get("cover_url"),
+                        entry.get("index_url"),
+                        created_at,
+                    ),
+                )
+                manga_id = cursor.lastrowid
+                imported_manga += 1
+
+                for ch in entry.get("chapters") or ():
+                    if not isinstance(ch, dict) or not ch.get("source_id"):
+                        continue
+                    pages_val = ch.get("pages")
+                    pages_str = json.dumps(pages_val, ensure_ascii=False) if isinstance(pages_val, list) else pages_val
+                    tg_urls_val = ch.get("telegraph_urls")
+                    tg_urls_str = (
+                        json.dumps(tg_urls_val, ensure_ascii=False)
+                        if isinstance(tg_urls_val, list)
+                        else tg_urls_val
+                    )
+                    db.execute(
+                        "INSERT INTO chapters(manga_id, source_id, ordinal, title, pages, telegraph_url, telegraph_urls, status) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(manga_id, source_id) DO UPDATE SET "
+                        "ordinal=excluded.ordinal, title=excluded.title, pages=excluded.pages, "
+                        "telegraph_url=excluded.telegraph_url, telegraph_urls=excluded.telegraph_urls, status=excluded.status",
+                        (
+                            manga_id,
+                            str(ch["source_id"]),
+                            int(ch.get("ordinal") or 1),
+                            str(ch.get("title") or ""),
+                            pages_str,
+                            ch.get("telegraph_url"),
+                            tg_urls_str,
+                            str(ch.get("status") or "PENDING"),
+                        ),
+                    )
+                    imported_chapters += 1
+
+                for t in entry.get("tasks") or ():
+                    if not isinstance(t, dict):
+                        continue
+                    raw_tid = str(t.get("id") or "").strip()
+                    if not raw_tid or db.execute("SELECT 1 FROM tasks WHERE id=?", (raw_tid,)).fetchone():
+                        task_id = uuid.uuid4().hex
+                    else:
+                        task_id = raw_tid
+                    raw_snap = t.get("snapshot")
+                    if isinstance(raw_snap, dict):
+                        snap_str = json.dumps(raw_snap, ensure_ascii=False)
+                    elif isinstance(raw_snap, str) and raw_snap.strip():
+                        snap_str = raw_snap
+                    else:
+                        snap_str = encode_manga(Manga(source=source, source_id=source_id, title=title))
+                    raw_status = str(t.get("status") or "COMPLETED")
+                    status = raw_status if raw_status in TERMINAL else "CANCELLED"
+                    db.execute(
+                        "INSERT INTO tasks(id, manga_id, snapshot, user_id, chat_id, message_id, channel_message_id, "
+                        "status, phase, attempts, next_at, cancel_requested, error_code, error, progress, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            task_id,
+                            manga_id,
+                            snap_str,
+                            int(t.get("user_id") or 0),
+                            int(t.get("chat_id") or 0),
+                            t.get("message_id"),
+                            t.get("channel_message_id"),
+                            status,
+                            str(t.get("phase") or "publish"),
+                            int(t.get("attempts") or 0),
+                            float(t.get("next_at") or 0),
+                            0,
+                            t.get("error_code"),
+                            t.get("error"),
+                            str(t.get("progress") or ""),
+                            float(t.get("created_at") or created_at),
+                            float(t.get("updated_at") or created_at),
+                        ),
+                    )
+                    imported_tasks += 1
+
+        return {
+            "imported_manga": imported_manga,
+            "skipped_manga": skipped_manga,
+            "imported_chapters": imported_chapters,
+            "imported_tasks": imported_tasks,
+        }
+
     def count_active_tasks(self) -> int:
         row = self.connection.execute(
             "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')"

@@ -3,6 +3,7 @@
 import math
 import re
 import time
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -90,17 +91,22 @@ class TelegraphPublisher:
         return self.access_token
 
     def _create_page_raw(self, title: str, content_nodes: list[dict[str, Any]]) -> dict[str, str]:
-        """Create a Telegraph page with its final title and return its path and URL."""
+        """Create a Telegraph page with a random UUID slug, then replace it with the final title."""
         token = self.ensure_account()
+        final_title = (title or "").strip()[:64] or "Manga"
+        temp_title = str(uuid.uuid4())
         payload = {
             "access_token": token,
-            "title": title[:64] or "Manga",
+            "title": temp_title,
             "author_name": self.author_name,
             "content": content_nodes,
             "return_content": False,
         }
         res = self._call_api_sync("createPage", payload)
-        return {"path": res["path"], "url": res["url"]}
+        page_path = res["path"]
+        page_url = res["url"]
+        self._edit_page_raw(page_path, final_title, content_nodes)
+        return {"path": page_path, "url": page_url}
 
     def _edit_page_raw(self, path: str, title: str, content_nodes: list[dict[str, Any]]) -> None:
         """Edit an existing Telegraph page."""

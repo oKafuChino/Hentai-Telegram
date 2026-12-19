@@ -1,7 +1,9 @@
 import argparse
 import asyncio
+import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -17,14 +19,15 @@ from hentai_telegram.providers.nhentai import NHentaiProvider
 from hentai_telegram.runtime import JsonFormatter, backup_database, database_path, instance_lock
 from hentai_telegram.services.channel_push import ChannelPublisher
 from hentai_telegram.services.diagnostics import Diagnostics, RecentLogs
-from hentai_telegram.services.tasks import TaskService
+from hentai_telegram.services.tasks import TaskService, restore_library_if_empty, sync_library_to_r2
+from hentai_telegram.services.updater import SelfUpdater
 from hentai_telegram.services.users import UserService
 from hentai_telegram.workers.queue import Worker
 
 logger = logging.getLogger(__name__)
 
 
-async def run(settings: Settings, db_path, recent_logs):
+async def run(settings: Settings, db_path, recent_logs) -> bool:
     from aiogram import Bot
 
     from hentai_telegram.bot.app import create_dispatcher, progress_updater
@@ -53,6 +56,7 @@ async def run(settings: Settings, db_path, recent_logs):
             region_name=settings.s3_region_name,
             key_prefix=settings.s3_key_prefix,
         )
+        await restore_library_if_empty(store, s3_client)
 
     telegraph = TelegraphClient(
         api_url=settings.telegraph_api_url,
@@ -76,7 +80,7 @@ async def run(settings: Settings, db_path, recent_logs):
     worker = Worker(
         store, provider, telegraph, publisher, settings,
         exhentai_provider=exhentai_provider, ehentai_provider=ehentai_provider,
-        nhentai_provider=nhentai_provider,
+        nhentai_provider=nhentai_provider, s3_client=s3_client,
     )
     users = UserService(settings.allowed_user_ids)
     task_service = TaskService(
@@ -85,11 +89,19 @@ async def run(settings: Settings, db_path, recent_logs):
         settings.provider_domains,
         settings.allowed_user_ids,
         telegraph=telegraph,
+        s3_client=s3_client,
         exhentai_provider=exhentai_provider,
         ehentai_provider=ehentai_provider,
         nhentai_provider=nhentai_provider,
     )
     diagnostics = Diagnostics(users, worker, recent_logs, publisher)
+    restart_event = asyncio.Event()
+    updater = SelfUpdater(
+        store,
+        update_command=settings.update_command,
+        request_restart=restart_event.set,
+        s3_client=s3_client,
+    )
 
     dispatcher = create_dispatcher(
         service=task_service,
@@ -100,7 +112,25 @@ async def run(settings: Settings, db_path, recent_logs):
         s3_client=s3_client,
         storage_root=Path(settings.storage_root),
         telegraph=telegraph,
+        publish_delay=settings.telegraph_publish_delay,
+        updater=updater,
     )
+
+    pending_update_raw = store.get_setting("pending_update_notify")
+    if pending_update_raw:
+        store.set_setting("pending_update_notify", "")
+        try:
+            pending_info = json.loads(pending_update_raw)
+            notify_chat = pending_info.get("chat_id")
+            new_rev = str(pending_info.get("new_commit") or "")
+            if notify_chat:
+                await bot.send_message(
+                    chat_id=notify_chat,
+                    text=f"✅ <b>机器人更新并重启完成</b>\n• 当前版本：<code>{new_rev}</code>",
+                    parse_mode="HTML",
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("send_update_notify_failed error=%s", exc)
 
     heartbeat = db_path.parent / "heartbeat"
 
@@ -115,6 +145,7 @@ async def run(settings: Settings, db_path, recent_logs):
         asyncio.create_task(progress_updater(bot, store, settings.telegram_channel_id)),
         asyncio.create_task(health()),
         asyncio.create_task(dispatcher.start_polling(bot)),
+        asyncio.create_task(restart_event.wait()),
     ]
 
     try:
@@ -122,6 +153,7 @@ async def run(settings: Settings, db_path, recent_logs):
         done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
         for job in done:
             job.result()
+        return restart_event.is_set()
     finally:
         for job in jobs:
             job.cancel()
@@ -135,12 +167,16 @@ def main():
     parser = argparse.ArgumentParser(description="Hentai-Telegram: Manga to Telegraph Channel Uploader")
     parser.add_argument(
         "command",
-        choices=["run", "check-config", "check-channel", "check-storage", "check-source", "health", "backup"],
+        choices=[
+            "run", "check-config", "check-channel", "check-storage",
+            "check-source", "health", "backup", "backup-r2", "restore-r2",
+        ],
         nargs="?",
         default="run",
     )
     parser.add_argument("--destination")
     parser.add_argument("--manga-id")
+    parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
     db_path = database_path(os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./data/app/hentai_telegram.db"))
@@ -191,6 +227,7 @@ def main():
             else:
                 print("• Image Optimization: Disabled")
             print(f"• Telegraph Max Images/Page: {settings.telegraph_max_images_per_page}")
+            print(f"• Telegraph Publish Delay: {settings.telegraph_publish_delay}s")
             print(f"• Instant View Prewarm Delay: {settings.instant_view_prewarm_delay}s")
             print(f"• Storage Root: {settings.storage_root}")
             return
@@ -235,6 +272,55 @@ def main():
             asyncio.run(test_ch())
             return
 
+        if args.command == "backup-r2":
+            from hentai_telegram.storage.s3 import S3StorageClient
+
+            if not settings.s3_endpoint_url or not settings.s3_bucket_name:
+                parser.exit(2, "未配置 S3 / R2 对象存储\n")
+            s3 = S3StorageClient(
+                endpoint_url=settings.s3_endpoint_url,
+                bucket_name=settings.s3_bucket_name,
+                access_key_id=settings.s3_access_key_id,
+                secret_access_key=settings.s3_secret_access_key,
+                public_url=settings.s3_public_url,
+                region_name=settings.s3_region_name,
+                key_prefix=settings.s3_key_prefix,
+            )
+            store = Store(db_path)
+            try:
+                ok = asyncio.run(sync_library_to_r2(store, s3))
+                if not ok:
+                    parser.exit(2, "R2 漫画库备份失败\n")
+                print(f"Library backed up to R2 key: {s3.library_backup_key()} ({store.count_manga()} manga)")
+            finally:
+                store.close()
+            return
+
+        if args.command == "restore-r2":
+            from hentai_telegram.storage.s3 import S3StorageClient
+
+            if not settings.s3_endpoint_url or not settings.s3_bucket_name:
+                parser.exit(2, "未配置 S3 / R2 对象存储\n")
+            s3 = S3StorageClient(
+                endpoint_url=settings.s3_endpoint_url,
+                bucket_name=settings.s3_bucket_name,
+                access_key_id=settings.s3_access_key_id,
+                secret_access_key=settings.s3_secret_access_key,
+                public_url=settings.s3_public_url,
+                region_name=settings.s3_region_name,
+                key_prefix=settings.s3_key_prefix,
+            )
+            store = Store(db_path)
+            try:
+                payload = asyncio.run(s3.download_json(s3.library_backup_key()))
+                if payload is None:
+                    parser.exit(2, f"R2 中未找到备份文件: {s3.library_backup_key()}\n")
+                stats = store.import_library(payload, overwrite=args.overwrite)
+                print(f"Library restored from R2: {stats}")
+            finally:
+                store.close()
+            return
+
         if args.command == "check-source":
             from hentai_telegram.providers.reference import parse_reference
 
@@ -250,8 +336,12 @@ def main():
             print(f"数据源元数据查询成功: 《{manga.title}》 共 {len(manga.chapters)} 个章节。")
             return
 
+        should_restart = False
         with instance_lock(db_path.parent / "instance.lock"):
-            asyncio.run(run(settings, db_path, recent_logs))
+            should_restart = asyncio.run(run(settings, db_path, recent_logs))
+        if should_restart:
+            logger.info("restarting_process_after_update")
+            os.execv(sys.executable, [sys.executable, "-m", "hentai_telegram.main", *sys.argv[1:]])
 
     except JobError as exc:
         parser.exit(2, f"检查失败 [{exc.code}]：{exc}\n")

@@ -153,7 +153,9 @@ class TestNHentai(unittest.IsolatedAsyncioTestCase):
             create_chapter_page=AsyncMock(return_value="https://telegra.ph/sample"),
         )
         publisher = MagicMock(publish=AsyncMock(return_value=99))
-        settings = Settings("token", admins, "@channel", storage_root=str(root), image_optimize_enabled=False)
+        settings = Settings(
+            "token", admins, "@channel", storage_root=str(root), image_optimize_enabled=False, telegraph_publish_delay=0.0,
+        )
         worker = Worker(store, jm, telegraph, publisher, settings, nhentai_provider=self.provider)
         self.assertTrue(await worker.run_once())
         self.assertEqual(store.get(task["id"])["status"], "COMPLETED")
