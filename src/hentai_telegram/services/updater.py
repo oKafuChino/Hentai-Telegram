@@ -138,13 +138,32 @@ class SelfUpdater:
 
             await _notify("⏳ 正在检查本地仓库与远程更新...")
             rc, status_out, status_err = await _run_cmd(
-                ["git", "status", "--porcelain", "--untracked-files=normal"],
+                ["git", "-c", "core.filemode=false", "status", "--porcelain", "--untracked-files=normal"],
                 root,
             )
             if rc != 0:
                 raise RuntimeError(f"检查仓库状态失败：{status_err or status_out}")
             if status_out:
-                raise ValueError("项目存在本地未提交改动或未跟踪文件，已中止自动更新以避免覆盖本地文件")
+                if not force:
+                    raise ValueError(
+                        "项目存在本地未提交改动或未跟踪文件，已中止自动更新（可发送 /update force 自动暂存并更新）"
+                    )
+                await _notify("⏳ 检测到本地改动，正在自动暂存 (git stash)...")
+                rc, stash_out, stash_err = await _run_cmd(
+                    [
+                        "git",
+                        "-c",
+                        "core.filemode=false",
+                        "stash",
+                        "push",
+                        "--include-untracked",
+                        "-m",
+                        "auto-stash before /update force",
+                    ],
+                    root,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"自动暂存本地改动失败：{stash_err or stash_out}")
 
             rc, _, up_err = await _run_cmd(
                 ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
@@ -183,7 +202,11 @@ class SelfUpdater:
             await sync_library_to_r2(self.store, self.s3_client)
             await _notify(f"⏳ 发现 {len(commits) or 1} 个新提交，正在拉取代码...")
 
-            rc, pull_out, pull_err = await _run_cmd(["git", "pull", "--ff-only"], root, timeout=120.0)
+            rc, pull_out, pull_err = await _run_cmd(
+                ["git", "-c", "core.filemode=false", "pull", "--ff-only"],
+                root,
+                timeout=120.0,
+            )
             if rc != 0:
                 raise RuntimeError(f"git pull 失败：{pull_err or pull_out}")
 

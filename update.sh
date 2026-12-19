@@ -5,12 +5,28 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 trap 'echo "更新未完成（行 $LINENO）。配置和数据未删除；请检查错误后重新运行。" >&2' ERR
 [[ $(uname -s) == Linux ]] || { echo '仅支持 Linux VPS。' >&2; exit 1; }
 [[ -f .env ]] || { echo '未找到 .env，请先运行 bash install.sh。' >&2; exit 1; }
+FORCE_UPDATE=0
+for arg in "$@"; do
+  case "$arg" in
+    -f|--force) FORCE_UPDATE=1 ;;
+    *) echo "未知参数: $arg (支持 -f / --force)" >&2; exit 1 ;;
+  esac
+done
+
 command -v git >/dev/null
 git rev-parse --is-inside-work-tree >/dev/null
-if [[ -n $(git status --porcelain --untracked-files=normal) ]]; then
-  echo '项目存在本地代码改动或未跟踪文件，请先提交或妥善保存后更新。不会自动覆盖或清理文件。' >&2
-  git status --short
-  exit 1
+dirty_status=$(git -c core.filemode=false status --porcelain --untracked-files=normal)
+if [[ -n "$dirty_status" ]]; then
+  if [[ "$FORCE_UPDATE" == 1 ]]; then
+    echo '检测到本地改动，已通过 git stash 自动暂存后再更新：'
+    echo "$dirty_status"
+    git -c core.filemode=false stash push --include-untracked -m "auto-stash before update.sh ($(date -u +%Y%m%dT%H%M%SZ))"
+  else
+    echo '项目存在本地代码改动或未跟踪文件，请先提交或妥善保存后更新。不会自动覆盖或清理文件。' >&2
+    echo "$dirty_status" >&2
+    echo '提示：如需自动暂存本地改动并强制继续更新，请运行：bash update.sh --force' >&2
+    exit 1
+  fi
 fi
 git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1 || {
   echo '当前分支未配置上游，请先配置 Git 跟踪分支。' >&2; exit 1;
@@ -19,7 +35,7 @@ if [[ $EUID == 0 ]]; then SUDO=(); else SUDO=(sudo); command -v sudo >/dev/null;
 "${SUDO[@]}" docker compose version >/dev/null
 "${SUDO[@]}" docker info >/dev/null
 old_commit=$(git rev-parse HEAD)
-git pull --ff-only
+git -c core.filemode=false pull --ff-only
 "${SUDO[@]}" docker compose config --quiet
 
 "${SUDO[@]}" docker compose build --pull app

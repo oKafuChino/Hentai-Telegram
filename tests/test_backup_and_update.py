@@ -227,16 +227,36 @@ class TestR2LibraryBackupAndUpdate(unittest.IsolatedAsyncioTestCase):
 
         updater = SelfUpdater(self.store, repo_root=repo, request_restart=mark_restart, s3_client=self.s3)
 
-        # 1. Dirty worktree rejected
+        # 1. Dirty worktree rejected without force; stashed automatically with force
         with (
             patch("hentai_telegram.services.updater.shutil.which", return_value="git"),
             patch(
                 "hentai_telegram.services.updater._run_cmd",
                 new=AsyncMock(return_value=(0, " M README.md", "")),
             ),
-            self.assertRaisesRegex(ValueError, "未提交改动"),
+            self.assertRaisesRegex(ValueError, "/update force"),
         ):
             await updater.run_update(chat_id=1001, message_id=1)
+
+        responses_stash_uptodate = [
+            (0, " M src/hentai_telegram/main.py", ""),  # git status
+            (0, "Saved working directory", ""),         # git stash push
+            (0, "origin/main", ""),                     # upstream
+            (0, "aaaaaaa1111111", ""),                  # HEAD
+            (0, "", ""),                                # fetch
+            (0, "aaaaaaa1111111", ""),                  # @{upstream}
+        ]
+        with (
+            patch("hentai_telegram.services.updater.shutil.which", return_value="git"),
+            patch(
+                "hentai_telegram.services.updater._run_cmd",
+                new=AsyncMock(side_effect=responses_stash_uptodate),
+            ) as mock_git,
+        ):
+            res_stash = await updater.run_update(chat_id=1001, message_id=1, force=True)
+        self.assertFalse(res_stash["updated"])
+        self.assertEqual(mock_git.await_args_list[0].args[0][:3], ["git", "-c", "core.filemode=false"])
+        self.assertIn("stash", mock_git.await_args_list[1].args[0])
 
         # 2. Up-to-date repository returns updated=False
         responses_uptodate = [
