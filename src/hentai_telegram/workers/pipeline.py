@@ -249,12 +249,19 @@ async def download_and_upload_manga(
                             task_id,
                             provider.download(p, partial, policy.max_page_bytes),
                         )
-                        ext = validate_image(partial, policy.max_page_bytes, policy.max_pixels)
+                        ext = await asyncio.to_thread(validate_image, partial, policy.max_page_bytes, policy.max_pixels)
                         partial.replace(stage / f"{p.number:06d}{ext}")
                     finally:
                         partial.unlink(missing_ok=True)
 
-            await asyncio.gather(*(download_one(p) for p in pages))
+            download_tasks = [asyncio.create_task(download_one(p)) for p in pages]
+            try:
+                await asyncio.gather(*download_tasks)
+            except BaseException:
+                for task in download_tasks:
+                    task.cancel()
+                await asyncio.gather(*download_tasks, return_exceptions=True)
+                raise
 
         await _report(
             "UPLOADING",
@@ -274,7 +281,8 @@ async def download_and_upload_manga(
             page_format = "JPEG" if (is_first_image and policy.telegraph_cover_jpeg) else policy.image_format
 
             if policy.image_optimize_enabled:
-                img_file = optimize_image(
+                img_file = await asyncio.to_thread(
+                    optimize_image,
                     img_file,
                     max_width_bw=policy.max_width_bw,
                     max_width_color=policy.max_width_color,
@@ -284,7 +292,8 @@ async def download_and_upload_manga(
                     min_bytes=policy.image_min_compress_bytes,
                     image_format=page_format,
                 )
-                upload_files = slice_tall_image(
+                upload_files = await asyncio.to_thread(
+                    slice_tall_image,
                     img_file,
                     max_slice_height=policy.max_slice_height,
                     quality_bw=policy.quality_bw,
@@ -295,7 +304,8 @@ async def download_and_upload_manga(
                 )
             else:
                 if is_first_image and policy.telegraph_cover_jpeg and img_file.suffix.lower() == ".webp":
-                    img_file = optimize_image(
+                    img_file = await asyncio.to_thread(
+                        optimize_image,
                         img_file,
                         max_width_bw=0,
                         max_width_color=0,
@@ -310,7 +320,7 @@ async def download_and_upload_manga(
             for slice_idx, upload_file in enumerate(upload_files, start=1):
                 if capture_cover and cover_path is None and p.number == 1:
                     candidate_cover = task_stage / f"cover{upload_file.suffix}"
-                    shutil.copy2(upload_file, candidate_cover)
+                    await asyncio.to_thread(shutil.copy2, upload_file, candidate_cover)
                     cover_path = candidate_cover
 
                 img_url = await guarded_call(
@@ -341,6 +351,6 @@ async def download_and_upload_manga(
                 telegraph_url=None,
             )
         )
-        shutil.rmtree(chapter_stage, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, chapter_stage, ignore_errors=True)
 
     return results, cover_path

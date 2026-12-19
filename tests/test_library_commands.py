@@ -197,6 +197,7 @@ class TestLibraryDebugService(unittest.IsolatedAsyncioTestCase):
         s3 = MagicMock()
         s3.is_configured.return_value = True
         s3.delete_manga_objects = AsyncMock(side_effect=[10, 5, 0])
+        s3.upload_json = AsyncMock(return_value="https://r2.test/backup.json")
         telegraph = AsyncMock()
         telegraph.delete_pages = AsyncMock(side_effect=[3, 1])
 
@@ -403,7 +404,7 @@ class TestLibraryBotCommands(unittest.IsolatedAsyncioTestCase):
         self.bot.get_me = AsyncMock(
             return_value=User(id=123456, is_bot=True, first_name="Test", username="test_bot")
         )
-        self.s3 = MagicMock()
+        self.s3 = MagicMock(upload_json=AsyncMock(return_value="https://r2.test/backup.json"))
         self.telegraph = AsyncMock()
         self.dispatcher = create_dispatcher(
             self.service,

@@ -196,6 +196,26 @@ impl AgentRunner {
     async fn execute_claimed(&self, claimed: ClaimResponse) {
         let task_id = claimed.task.id.clone();
         let lease_token = claimed.task.lease_token.clone();
+        if task_id.is_empty()
+            || task_id.len() > 128
+            || !task_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            let _ = self
+                .client
+                .fail_task(
+                    &task_id,
+                    &lease_token,
+                    "INVALID_TASK_ID",
+                    "无效的任务 ID 格式",
+                    false,
+                    0.0,
+                    false,
+                )
+                .await;
+            return;
+        }
         let task_stage = self.staging.join(&task_id);
         let _ = tokio::fs::create_dir_all(&task_stage).await;
 
@@ -243,6 +263,7 @@ impl AgentRunner {
             .await;
 
         keepalive.abort();
+        let _ = keepalive.await;
         let _ = tokio::fs::remove_dir_all(&task_stage).await;
 
         match result {
@@ -252,11 +273,23 @@ impl AgentRunner {
                     .complete_task(&task_id, &lease_token, &chapters_payload)
                     .await
                 {
-                    eprintln!("{{\"level\":\"WARNING\",\"event\":\"complete_failed\",\"task\":\"{task_id}\",\"error\":\"{err}\"}}");
+                    let log = serde_json::json!({
+                        "level": "WARNING",
+                        "event": "complete_failed",
+                        "task": task_id,
+                        "error": err.to_string(),
+                    });
+                    eprintln!("{log}");
                 }
             }
             Err(AgentError::LeaseLost(msg)) => {
-                eprintln!("{{\"level\":\"WARNING\",\"event\":\"lease_lost\",\"task\":\"{task_id}\",\"error\":\"{msg}\"}}");
+                let log = serde_json::json!({
+                    "level": "WARNING",
+                    "event": "lease_lost",
+                    "task": task_id,
+                    "error": msg,
+                });
+                eprintln!("{log}");
             }
             Err(AgentError::Cancelled) => {
                 let _ = self
@@ -298,8 +331,8 @@ impl AgentRunner {
         &self,
         claimed: &ClaimResponse,
         task_stage: &Path,
-        cancel: &AtomicBool,
-        lost: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
+        lost: &Arc<AtomicBool>,
     ) -> Result<Vec<CompleteChapterPayload>, AgentError> {
         let task_id = &claimed.task.id;
         let lease_token = &claimed.task.lease_token;

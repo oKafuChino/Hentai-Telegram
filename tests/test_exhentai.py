@@ -175,7 +175,10 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Cookie", headers)
 
         await self.service.download("123456", 1001, 1001)
-        s3 = MagicMock(delete_manga_objects=AsyncMock(return_value=2))
+        s3 = MagicMock(
+            delete_manga_objects=AsyncMock(return_value=2),
+            upload_json=AsyncMock(return_value="https://r2.test/backup.json"),
+        )
         await self.service.delete(GALLERY, 1001, s3_client=s3)
         s3.delete_manga_objects.assert_awaited_once_with("exhentai-123456")
         self.assertIsNone(self.store.get_manga("exhentai", "123456"))
@@ -218,7 +221,10 @@ class TestExHentai(unittest.IsolatedAsyncioTestCase):
         ])
 
         await service.download_exhentai(GALLERY, 1001, 1001)
-        s3 = MagicMock(delete_manga_objects=AsyncMock(return_value=2))
+        s3 = MagicMock(
+            delete_manga_objects=AsyncMock(return_value=2),
+            upload_json=AsyncMock(return_value="https://r2.test/backup.json"),
+        )
         await service.delete(PUBLIC_GALLERY, 1001, s3_client=s3)
         s3.delete_manga_objects.assert_awaited_once_with("ehentai-123456")
         self.assertIsNone(self.store.get_manga("ehentai", "123456"))

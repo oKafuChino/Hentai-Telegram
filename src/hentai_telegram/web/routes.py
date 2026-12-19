@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -12,6 +13,7 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiogram.types import BufferedInputFile
 from aiohttp import web
@@ -36,6 +38,7 @@ from hentai_telegram.providers.reference import (
     resolve_submission_reference,
 )
 from hentai_telegram.services.channel_push import channel_post_link
+from hentai_telegram.services.diagnostics import redact_secrets
 from hentai_telegram.services.tasks import sync_library_to_r2
 from hentai_telegram.web.auth import TG_SESSION_KEY, USER_ID_KEY, WORKER_NODE_KEY
 from hentai_telegram.workers.pipeline import ImagePolicy
@@ -44,7 +47,13 @@ logger = logging.getLogger(__name__)
 
 
 def _safe_error(exc: BaseException) -> str:
-    return re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", str(exc))[:500]
+    return redact_secrets(exc, max_len=500)
+
+
+def _strict_bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{name} 必须是布尔值")
 
 
 def _json_ok(data: Any = None, *, status: int = 200) -> web.Response:
@@ -391,7 +400,7 @@ class MiniAppHandlers:
         duplicate_count = 0
         invalid_count = 0
 
-        for idx, (raw_ref, line_force) in enumerate(items, 1):
+        for idx, (raw_ref, line_force) in enumerate(items[:MAX_BATCH_ITEMS], 1):
             eff_force = global_force or line_force
             try:
                 target_source, source_id, canonical_ref = resolve_submission_reference(
@@ -691,7 +700,7 @@ class MiniAppHandlers:
             active_only = False
 
         try:
-            page = max(1, int(request.query.get("page", "1")))
+            page = max(1, min(int(request.query.get("page", "1")), 1_000_000))
             page_size = max(1, min(int(request.query.get("page_size", "20")), 50))
         except ValueError:
             return _json_error("分页参数无效", status=400)
@@ -795,12 +804,14 @@ class MiniAppHandlers:
         if raw_caps is not None and not isinstance(raw_caps, list):
             return _json_error("capabilities 必须是数组", status=400)
         try:
+            drain_req = _strict_bool(body["drain_requested"], "drain_requested") if "drain_requested" in body else None
+            enabled_val = _strict_bool(body["enabled"], "enabled") if "enabled" in body else None
             row = self.store.update_node_config(
                 node_id,
                 name=body.get("name") if "name" in body else None,
                 capabilities=raw_caps,
-                drain_requested=bool(body["drain_requested"]) if "drain_requested" in body else None,
-                enabled=bool(body["enabled"]) if "enabled" in body else None,
+                drain_requested=drain_req,
+                enabled=enabled_val,
                 affinity_mode=body.get("affinity_mode") if "affinity_mode" in body else None,
             )
         except ValueError as exc:
@@ -864,7 +875,7 @@ class MiniAppHandlers:
         status = request.query.get("status", "")
         sort = request.query.get("sort", "newest")
         try:
-            page = max(1, int(request.query.get("page", "1")))
+            page = max(1, min(int(request.query.get("page", "1")), 1_000_000))
             page_size = max(1, min(int(request.query.get("page_size", "20")), 100))
         except ValueError:
             return _json_error("分页参数无效", status=400)
@@ -1222,14 +1233,44 @@ def _validate_image_urls(raw_urls: Any) -> list[str]:
         if not isinstance(raw, str):
             raise TypeError("image_urls 必须全为字符串")
         url = raw.strip()
+        if not url or len(url) > 2048 or re.search(r"[\s\x00-\x1f\x7f]", url):
+            raise ValueError(f"无效的图片 URL: {url[:80]}")
+        try:
+            parsed = urlsplit(url)
+        except ValueError as exc:
+            raise ValueError(f"无效的图片 URL: {url[:80]}") from exc
         if (
-            not url
-            or len(url) > 2048
-            or re.search(r"[\s\x00-\x1f\x7f]", url)
-            or not url.startswith(("http://", "https://"))
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
         ):
             raise ValueError(f"无效的图片 URL: {url[:80]}")
         cleaned.append(url)
+    return cleaned
+
+
+def _validate_pages(raw_pages: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_pages, list):
+        raise TypeError("pages 必须是数组")
+    if len(raw_pages) > 5000:
+        raise ValueError("单章节 pages 数量超出上限")
+    cleaned: list[dict[str, Any]] = []
+    for entry in raw_pages:
+        if not isinstance(entry, dict):
+            raise TypeError("pages 条目必须是对象")
+        number = entry.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("pages.number 必须是正整数")
+        url = entry.get("url")
+        if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+            raise ValueError("pages.url 必须是非空字符串")
+        item: dict[str, Any] = {"number": number, "url": url.strip()}
+        if "expected_name" in entry and entry["expected_name"] is not None:
+            if not isinstance(entry["expected_name"], str) or len(entry["expected_name"]) > 256:
+                raise ValueError("pages.expected_name 格式无效")
+            item["expected_name"] = entry["expected_name"]
+        cleaned.append(item)
     return cleaned
 
 
@@ -1358,9 +1399,12 @@ class WorkerApiHandlers:
         body = await _read_json(request)
         lease_token = str(body.get("lease_token") or "").strip()
 
-        pages = body.get("pages") if "pages" in body else None
-        if pages is not None and not isinstance(pages, list):
-            return _json_error("pages 必须是数组", status=400)
+        pages = None
+        if "pages" in body and body["pages"] is not None:
+            try:
+                pages = _validate_pages(body["pages"])
+            except (TypeError, ValueError) as exc:
+                return _json_error(str(exc), status=400)
 
         image_urls = None
         if "image_urls" in body and body["image_urls"] is not None:
@@ -1399,11 +1443,19 @@ class WorkerApiHandlers:
             for entry in raw_chapters:
                 if not isinstance(entry, dict) or "chapter_id" not in entry:
                     return _json_error("chapters 条目格式无效", status=400)
-                item: dict[str, Any] = {"chapter_id": int(entry["chapter_id"])}
+                raw_cid = entry["chapter_id"]
+                if isinstance(raw_cid, bool):
+                    return _json_error("chapter_id 必须是整数", status=400)
+                try:
+                    cid = int(raw_cid)
+                except (TypeError, ValueError):
+                    return _json_error("chapter_id 必须是整数", status=400)
+                item: dict[str, Any] = {"chapter_id": cid}
                 if entry.get("pages") is not None:
-                    if not isinstance(entry["pages"], list):
-                        return _json_error("pages 必须是数组", status=400)
-                    item["pages"] = entry["pages"]
+                    try:
+                        item["pages"] = _validate_pages(entry["pages"])
+                    except (TypeError, ValueError) as exc:
+                        return _json_error(str(exc), status=400)
                 if entry.get("image_urls") is not None:
                     try:
                         item["image_urls"] = _validate_image_urls(entry["image_urls"])
@@ -1431,15 +1483,25 @@ class WorkerApiHandlers:
         body = await _read_json(request)
         lease_token = str(body.get("lease_token") or "").strip()
         try:
+            retryable = _strict_bool(body.get("retryable", False), "retryable")
+            cancelled = _strict_bool(body.get("cancelled", False), "cancelled")
+            raw_delay = body.get("delay")
+            delay = 0.0 if raw_delay is None else float(raw_delay)
+            if not math.isfinite(delay):
+                raise ValueError("delay 必须是有限数字")
+            delay = max(0.0, min(delay, 3600.0))
+        except (TypeError, ValueError) as exc:
+            return _json_error(f"参数无效: {exc}", status=400)
+        try:
             task = self.store.fail_task_lease(
                 task_id,
                 node["id"],
                 lease_token,
                 error_code=str(body.get("error_code") or "WORKER_ERROR"),
                 error=str(body.get("error") or "工作节点下载失败"),
-                retryable=bool(body.get("retryable", False)),
-                delay=float(body.get("delay") or 0.0),
-                cancelled=bool(body.get("cancelled", False)),
+                retryable=retryable,
+                delay=delay,
+                cancelled=cancelled,
                 retry_max_attempts=int(getattr(self.settings, "retry_max_attempts", 3)),
             )
         except LeaseConflictError as exc:
@@ -1454,15 +1516,10 @@ class WorkerApiHandlers:
         body = await _read_json(request)
         task_id = str(body.get("task_id") or "").strip()
         lease_token = str(body.get("lease_token") or "").strip()
-        task = self.store.get(task_id)
-        if (
-            not task
-            or task.get("assigned_node_id") != node["id"]
-            or not lease_token
-            or task.get("lease_token") != lease_token
-            or task.get("status") not in {"DOWNLOADING", "UPLOADING", "CANCEL_REQUESTED"}
-        ):
-            return _json_error("任务租约已失效或不存在", status=409, code="LEASE_CONFLICT")
+        try:
+            task = self.store.verify_task_lease(task_id, node["id"], lease_token)
+        except LeaseConflictError as exc:
+            return _json_error(str(exc), status=409, code="LEASE_CONFLICT")
 
         snap = self.store._decode_json_field(task.get("snapshot"), {})
         source = str(snap.get("source") or "jmcomic")
@@ -1478,12 +1535,17 @@ class WorkerApiHandlers:
         if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 100:
             return _json_error("items 必须是 1-100 条上传请求", status=400)
 
-        results: list[dict[str, Any]] = []
+        key_specs: list[tuple[str, str]] = []
         for entry in raw_items:
             if not isinstance(entry, dict):
                 return _json_error("presign 条目格式无效", status=400)
             try:
-                ordinal = int(entry["chapter_ordinal"])
+                raw_ordinal = entry["chapter_ordinal"]
+                if isinstance(raw_ordinal, bool):
+                    raise TypeError("invalid chapter_ordinal")
+                ordinal = int(raw_ordinal)
+                if ordinal < 0 or ordinal > 100_000:
+                    raise ValueError("chapter_ordinal 超出有效范围")
                 page_token = entry["page_token"]
                 if isinstance(page_token, bool):
                     raise TypeError("invalid page_token")
@@ -1499,9 +1561,12 @@ class WorkerApiHandlers:
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 return _json_error(f"预签名参数无效: {exc}", status=400)
+            key_specs.append((key, ext))
 
-            signed = await self.s3_client.generate_presigned_put(key, ext)
-            results.append(signed)
+        def _sign_all():
+            return [self.s3_client.generate_presigned_put_sync(key, ext) for key, ext in key_specs]
+
+        results = await asyncio.to_thread(_sign_all)
 
         if "items" in body:
             return _json_ok({"items": results})

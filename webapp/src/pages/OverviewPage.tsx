@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api/client";
 import {
   ConfirmModal,
@@ -26,6 +26,19 @@ export function OverviewPage({
   const [error, setError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const updatePollRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (updatePollRef.current !== null) {
+        window.clearInterval(updatePollRef.current);
+        updatePollRef.current = null;
+      }
+    };
+  }, []);
 
   const load = async (silent = false) => {
     if (!silent) setLoading(true);
@@ -97,11 +110,18 @@ export function OverviewPage({
       const job = await api.triggerUpdate(false);
       setConfirmUpdate(false);
       onToast(job.progress || "已触发更新检查...");
-      const poll = window.setInterval(async () => {
+      if (updatePollRef.current !== null) {
+        window.clearInterval(updatePollRef.current);
+      }
+      updatePollRef.current = window.setInterval(async () => {
         try {
           const latest = await api.getJob(job.id);
           if (latest.status !== "RUNNING") {
-            window.clearInterval(poll);
+            if (updatePollRef.current !== null) {
+              window.clearInterval(updatePollRef.current);
+              updatePollRef.current = null;
+            }
+            if (!mountedRef.current) return;
             setBusyAction(null);
             if (latest.status === "COMPLETED") {
               hapticNotify("success");
@@ -112,8 +132,11 @@ export function OverviewPage({
             }
           }
         } catch {
-          window.clearInterval(poll);
-          setBusyAction(null);
+          if (updatePollRef.current !== null) {
+            window.clearInterval(updatePollRef.current);
+            updatePollRef.current = null;
+          }
+          if (mountedRef.current) setBusyAction(null);
         }
       }, 1500);
     } catch (err) {

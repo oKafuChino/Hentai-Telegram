@@ -14,7 +14,8 @@ export function sourceLabel(source: string): string {
 }
 
 export function sourceShort(source: string): string {
-  return SOURCE_META[(source || "").toLowerCase()]?.short || source.toUpperCase() || "?";
+  const safe = (source || "").toLowerCase();
+  return SOURCE_META[safe]?.short || safe.toUpperCase() || "?";
 }
 
 const STATUS_MAP: Record<string, { text: string; tone: string }> = {

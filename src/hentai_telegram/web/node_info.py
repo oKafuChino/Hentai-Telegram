@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +14,7 @@ from typing import Any
 
 import aiohttp
 
+from hentai_telegram.services.diagnostics import redact_secrets
 from hentai_telegram.services.updater import find_repo_root
 
 NODE_STALE_SECONDS = 90.0
@@ -73,7 +73,7 @@ def _read_git_revision() -> str:
 
 
 def _safe_error(exc: BaseException) -> str:
-    return re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", str(exc))[:300]
+    return redact_secrets(exc, max_len=300)
 
 
 class NodeInspector:
@@ -375,9 +375,11 @@ class NodeInspector:
 
     async def _probe_telegraph(self) -> dict[str, Any]:
         api_url = (self.telegraph.api_url if self.telegraph else self.settings.telegraph_api_url).rstrip("/")
+        token_file = self.telegraph.token_file if self.telegraph else None
+        token_file_exists = await asyncio.to_thread(token_file.is_file) if token_file else False
         token_ready = bool(
             (self.telegraph and self.telegraph.access_token)
-            or (self.telegraph and self.telegraph.token_file and self.telegraph.token_file.is_file())
+            or token_file_exists
             or self.settings.telegraph_access_token
         )
         t0 = time.monotonic()

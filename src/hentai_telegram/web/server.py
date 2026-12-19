@@ -139,10 +139,16 @@ def create_miniapp_app(
 
             rel_path = request.match_info.get("tail", "").lstrip("/")
             if rel_path:
-                candidate = (resolved_static / rel_path).resolve()
+                if "\x00" in rel_path:
+                    raise web.HTTPNotFound()
+                try:
+                    candidate = (resolved_static / rel_path).resolve()
+                except (ValueError, OSError) as exc:
+                    raise web.HTTPNotFound() from exc
                 if candidate.is_relative_to(resolved_static) and candidate.is_file():
+                    rel_parts = candidate.relative_to(resolved_static).parts
                     headers = {}
-                    if rel_path.startswith("assets/"):
+                    if rel_parts[:1] == ("assets",):
                         headers["Cache-Control"] = "public, max-age=31536000, immutable"
                     else:
                         headers["Cache-Control"] = "no-cache"

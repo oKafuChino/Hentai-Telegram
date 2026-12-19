@@ -584,6 +584,7 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         mock_s3 = MagicMock()
         mock_s3.is_configured.return_value = True
         mock_s3.delete_manga_objects = AsyncMock(return_value=12)
+        mock_s3.upload_json = AsyncMock(return_value="https://r2.test/backup.json")
         mock_telegraph = AsyncMock()
         mock_telegraph.delete_pages = AsyncMock(return_value=3)
 

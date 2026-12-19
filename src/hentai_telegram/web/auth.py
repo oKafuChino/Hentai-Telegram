@@ -133,7 +133,13 @@ def create_security_headers_middleware():
 
     @web.middleware
     async def security_headers(request: web.Request, handler):
-        response = await handler(request)
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            exc.headers.setdefault("X-Content-Type-Options", "nosniff")
+            exc.headers.setdefault("Referrer-Policy", "no-referrer")
+            exc.headers.setdefault("Content-Security-Policy", csp)
+            raise
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Content-Security-Policy", csp)

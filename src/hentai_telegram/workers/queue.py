@@ -246,8 +246,9 @@ class Worker:
 
     async def _lease_heartbeat_loop(self, task_id: str, lease_token: str, interval: float):
         lease_sec = float(getattr(self.settings, "node_lease_seconds", 120))
+        safe_interval = max(1.0, float(interval))
         while True:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(safe_interval)
             self.heartbeat = time.monotonic()
             try:
                 res = self.store.renew_task_lease(

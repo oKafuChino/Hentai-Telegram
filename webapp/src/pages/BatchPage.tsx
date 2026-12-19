@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api/client";
 import { StatusBadge, formatTimestamp, isTerminalStatus, sourceShort } from "../components/common";
 import { hapticLight, hapticNotify, openExternalUrl } from "../telegram";
@@ -24,21 +24,32 @@ export function BatchPage({
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [loadingList, setLoadingList] = useState(true);
+  const reqIdRef = useRef(0);
+
+  const hasRunning =
+    subTab === "tasks"
+      ? tasks.some((t) => !isTerminalStatus(t.status))
+      : batches.some((b) => b.has_active || b.submit_state === "SUBMITTING");
 
   const loadList = async (silent = false) => {
+    const reqId = ++reqIdRef.current;
     if (!silent) setLoadingList(true);
     try {
       if (subTab === "tasks") {
         const res = await api.listTasks(false, 50);
+        if (reqId !== reqIdRef.current) return;
         setTasks(res);
       } else {
         const res = await api.listBatches(subTab, 1, 20);
+        if (reqId !== reqIdRef.current) return;
         setBatches(res.items);
       }
     } catch (err) {
-      if (!silent) onToast(err instanceof Error ? err.message : "加载任务列表失败");
+      if (reqId === reqIdRef.current && !silent) {
+        onToast(err instanceof Error ? err.message : "加载任务列表失败");
+      }
     } finally {
-      setLoadingList(false);
+      if (reqId === reqIdRef.current) setLoadingList(false);
     }
   };
 
@@ -47,17 +58,13 @@ export function BatchPage({
   }, [subTab]);
 
   useEffect(() => {
-    const hasRunning =
-      subTab === "tasks"
-        ? tasks.some((t) => !isTerminalStatus(t.status))
-        : batches.some((b) => b.has_active || b.submit_state === "SUBMITTING");
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         loadList(true);
       }
     }, hasRunning ? 2000 : 10000);
     return () => window.clearInterval(timer);
-  }, [subTab, batches, tasks]);
+  }, [subTab, hasRunning]);
 
   const handlePreview = async () => {
     if (!rawText.trim()) {
@@ -348,7 +355,7 @@ export function BatchPage({
         batches.map((b) => {
           const isOpen = !!expandedIds[b.id];
           const doneCount = b.stats.completed + b.stats.skipped + b.stats.submit_failed + b.stats.failed + b.stats.cancelled;
-          const pct = b.stats.total > 0 ? Math.round((doneCount / b.stats.total) * 100) : 0;
+          const pct = b.stats.total > 0 ? Math.min(100, Math.max(0, Math.round((doneCount / b.stats.total) * 100))) : 0;
           const hasRetryable = b.stats.submit_failed > 0 || b.stats.failed > 0;
 
           return (

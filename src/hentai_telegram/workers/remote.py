@@ -315,7 +315,7 @@ class RemoteWorkerRunner:
         page_token: int | str,
     ) -> str:
         ext = upload_file.suffix.lower() or ".webp"
-        file_bytes = upload_file.read_bytes()
+        file_bytes = await asyncio.to_thread(upload_file.read_bytes)
         signed = await client.presign_upload(
             task_id,
             lease_token,
@@ -361,8 +361,9 @@ class RemoteWorkerRunner:
         interval: float,
     ) -> None:
         failures = 0
+        safe_interval = max(1.0, float(interval))
         while True:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(safe_interval)
             self.heartbeat = time.monotonic()
             try:
                 res = await client.report_progress(task_id, lease_token)
@@ -552,12 +553,10 @@ class RemoteWorkerRunner:
                 capture_cover=False,
             )
 
+            # Chapters were already checkpointed individually via on_chapter_uploaded;
+            # avoid re-sending full pages/image_urls arrays against the 2 MiB body limit.
             chapters_payload = [
-                {
-                    "chapter_id": r.chapter_id,
-                    "pages": r.pages,
-                    "image_urls": r.image_urls,
-                }
+                {"chapter_id": r.chapter_id}
                 for r in results
                 if not r.telegraph_url
             ]
@@ -591,9 +590,32 @@ class RemoteWorkerRunner:
             await _safe_fail(
                 error_code=code,
                 error=msg,
-                retryable=(code != "DISK_FULL"),
+                retryable=True,
+            )
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            attempts = int(task_info.get("attempts") or 0) + 1
+            delay = min(300.0, 2**attempts + random.random())
+            await _safe_fail(
+                error_code="NETWORK",
+                error=f"与主节点或图床通信失败: {exc}",
+                retryable=True,
+                delay=delay,
             )
         except asyncio.CancelledError:
+            try:
+                await asyncio.shield(
+                    asyncio.wait_for(
+                        _safe_fail(
+                            error_code="WORKER_SHUTDOWN",
+                            error="工作节点关闭，释放任务租约",
+                            retryable=True,
+                            delay=1.0,
+                        ),
+                        timeout=3.0,
+                    )
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
             raise
         except Exception as exc:
             logger.exception("remote_worker_failure task=%s", task_id)

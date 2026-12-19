@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import re
 import time
 from datetime import datetime
 from html import escape
@@ -37,7 +36,7 @@ from hentai_telegram.providers.reference import (
     resolve_submission_reference,
 )
 from hentai_telegram.services.channel_push import ChannelPublisher, channel_post_link
-from hentai_telegram.services.diagnostics import Diagnostics
+from hentai_telegram.services.diagnostics import Diagnostics, redact_secrets
 from hentai_telegram.services.tasks import TaskService
 
 logger = logging.getLogger(__name__)
@@ -80,7 +79,7 @@ def parse_batch_lines(text: str) -> tuple[list[tuple[str, bool]], bool]:
 
 
 def _safe_error(exc: BaseException) -> str:
-    return re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", str(exc))
+    return redact_secrets(exc)
 
 
 def _format_channel_delete_line(res: dict) -> str:
@@ -374,8 +373,8 @@ def create_dispatcher(
                 on_progress=_update_status,
             )
             if res.get("mode") == "command":
-                output = res.get("output") or ""
-                extra = f"\n<pre>{escape(output)}</pre>" if output else ""
+                output = redact_secrets(res.get("output") or "")
+                extra = f"\n<pre>{_tail_logs_html(output)}</pre>" if output else ""
                 await status_msg.edit_text(f"✅ <b>更新命令执行完成</b>{extra}", parse_mode="HTML")
                 return
             if not res.get("updated"):
@@ -399,7 +398,10 @@ def create_dispatcher(
                     lines.append(f"  <code>{escape(line[:120])}</code>")
             if res.get("restarting"):
                 lines.append("\n🔄 <b>正在重启机器人以应用更新...</b>")
-            await status_msg.edit_text("\n".join(lines), parse_mode="HTML")
+            try:
+                await status_msg.edit_text("\n".join(lines), parse_mode="HTML")
+            except (TelegramBadRequest, TelegramRetryAfter):
+                logger.debug("update_status_edit_skipped")
             if res.get("restarting"):
                 await asyncio.sleep(0.3)
                 updater.trigger_restart()
@@ -584,7 +586,7 @@ def create_dispatcher(
             await status_msg.edit_text("\n".join(lines), parse_mode="HTML")
         except Exception as exc:
             logger.exception("delete_manga_failed ref=%s", ref)
-            await status_msg.edit_text(f"❌ <b>删除失败</b>\n原因：{escape(str(exc))}", parse_mode="HTML")
+            await status_msg.edit_text(f"❌ <b>删除失败</b>\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
 
     @router.message(Command("list"))
     async def list_command_handler(message: Message):
@@ -653,7 +655,7 @@ def create_dispatcher(
             await status_msg.edit_text(f"❌ <b>全部删除失败</b>\n原因：{escape(str(exc))}", parse_mode="HTML")
         except Exception as exc:
             logger.exception("delete_all_manga_failed")
-            await status_msg.edit_text(f"❌ <b>全部删除失败</b>\n原因：{escape(str(exc))}", parse_mode="HTML")
+            await status_msg.edit_text(f"❌ <b>全部删除失败</b>\n原因：{escape(_safe_error(exc))}", parse_mode="HTML")
 
 
     @router.callback_query(F.data.startswith("cancel:"))
@@ -1089,7 +1091,15 @@ async def progress_updater(bot: Bot, store, channel_id: str):
             for batch in active_batches:
                 if batch.get("submit_state") == "SUBMITTING":
                     continue
-                items = json.loads(batch["items"]) if isinstance(batch["items"], str) else batch["items"]
+                try:
+                    items = json.loads(batch["items"]) if isinstance(batch["items"], str) else batch["items"]
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    logger.warning("progress_updater_invalid_batch_items batch=%s", batch.get("id"))
+                    store.mark_batch_completed(batch["id"])
+                    continue
+                if not isinstance(items, list):
+                    store.mark_batch_completed(batch["id"])
+                    continue
                 task_ids = [item["task_id"] for item in items if item.get("task_id")]
                 tasks_by_id = store.get_tasks_by_ids(task_ids)
                 text, has_active = describe_batch(items, tasks_by_id, channel_id)

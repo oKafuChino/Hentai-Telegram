@@ -191,17 +191,41 @@ def _decode_json_str_tuple(raw: Any) -> tuple[str, ...]:
     return tuple(str(item).strip() for item in raw if str(item).strip())
 
 
+_SYNC_LOCKS: dict[tuple[int, int, int], tuple[object, object]] = {}
+
+
+def _get_sync_lock(store: Store, s3_client):
+    import asyncio
+    import weakref
+
+    loop = asyncio.get_running_loop()
+    key = (id(loop), id(store), id(s3_client))
+    entry = _SYNC_LOCKS.get(key)
+    if entry is not None:
+        loop_ref, lock = entry
+        if loop_ref() is loop:
+            return lock
+    # Prune dead loops opportunistically
+    for k in [k for k, (ref, _) in _SYNC_LOCKS.items() if ref() is None]:
+        _SYNC_LOCKS.pop(k, None)
+    lock = asyncio.Lock()
+    _SYNC_LOCKS[key] = (weakref.ref(loop), lock)
+    return lock
+
+
 async def sync_library_to_r2(store: Store, s3_client) -> bool:
-    """Best-effort upload of full library metadata snapshot to S3/R2."""
+    """Best-effort serialized upload of full library metadata snapshot to S3/R2."""
     if not s3_client or not s3_client.is_configured():
         return False
-    try:
-        payload = store.export_library()
-        await s3_client.upload_json(s3_client.library_backup_key(), payload)
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("r2_library_sync_failed error=%s", exc)
-        return False
+    lock = _get_sync_lock(store, s3_client)
+    async with lock:
+        try:
+            payload = store.export_library()
+            await s3_client.upload_json(s3_client.library_backup_key(), payload)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("r2_library_sync_failed error=%s", exc)
+            return False
 
 
 async def restore_library_if_empty(store: Store, s3_client) -> dict[str, int] | None:

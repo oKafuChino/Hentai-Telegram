@@ -10,6 +10,7 @@ from typing import Any
 
 import hentai_telegram
 from hentai_telegram.db.store import Store
+from hentai_telegram.services.diagnostics import redact_secrets
 from hentai_telegram.services.tasks import sync_library_to_r2
 
 logger = logging.getLogger(__name__)
@@ -35,9 +36,15 @@ async def _run_cmd(args: list[str], cwd: Path, timeout: float = 120.0) -> tuple[
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        raise
     except TimeoutError as exc:
-        proc.kill()
-        await proc.communicate()
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
         raise RuntimeError(f"命令执行超时: {' '.join(args)}") from exc
     return (
         proc.returncode or 0,
@@ -116,9 +123,9 @@ class SelfUpdater:
                 cwd = self.repo_root if self.repo_root is not None else (find_repo_root() or Path.cwd())
                 rc, out, err = await _run_cmd(cmd_args, cwd, timeout=300.0)
                 if rc != 0:
-                    detail = (err or out or f"退出码 {rc}")[-1200:]
+                    detail = redact_secrets((err or out or f"退出码 {rc}")[-1200:])
                     raise RuntimeError(f"自定义更新命令执行失败：{detail}")
-                output = (out or err)[-1200:]
+                output = redact_secrets((out or err)[-1200:])
                 return {
                     "mode": "command",
                     "updated": True,
@@ -194,21 +201,21 @@ class SelfUpdater:
                     "commits": [],
                 }
 
-            _, log_out, _ = await _run_cmd(["git", "log", "--oneline", "-n", "10", "HEAD..@{upstream}"], root)
+            _, log_out, _ = await _run_cmd(["git", "log", "--oneline", "-n", "10", f"HEAD..{upstream_commit}"], root)
             commits = [line for line in log_out.splitlines() if line.strip()]
-            _, diff_out, _ = await _run_cmd(["git", "diff", "--name-only", "HEAD", "@{upstream}"], root)
+            _, diff_out, _ = await _run_cmd(["git", "diff", "--name-only", "HEAD", upstream_commit], root)
             changed_files = {line.strip() for line in diff_out.splitlines() if line.strip()}
 
             await sync_library_to_r2(self.store, self.s3_client)
             await _notify(f"⏳ 发现 {len(commits) or 1} 个新提交，正在拉取代码...")
 
             rc, pull_out, pull_err = await _run_cmd(
-                ["git", "-c", "core.filemode=false", "pull", "--ff-only"],
+                ["git", "-c", "core.filemode=false", "merge", "--ff-only", upstream_commit],
                 root,
                 timeout=120.0,
             )
             if rc != 0:
-                raise RuntimeError(f"git pull 失败：{pull_err or pull_out}")
+                raise RuntimeError(f"git merge 失败：{pull_err or pull_out}")
 
             rc, new_commit, err = await _run_cmd(["git", "rev-parse", "HEAD"], root)
             if rc != 0:

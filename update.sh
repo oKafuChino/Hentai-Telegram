@@ -49,12 +49,14 @@ backup_items=(.env)
 for directory in data/app; do
   [[ ! -d "$directory" ]] || backup_items+=("$directory")
 done
-"${SUDO[@]}" tar -czf "$backup_dir/state.tar.gz" -- "${backup_items[@]}"
+(umask 077 && "${SUDO[@]}" tar -czf "$backup_dir/state.tar.gz" -- "${backup_items[@]}")
 "${SUDO[@]}" chmod 600 "$backup_dir/state.tar.gz"
 echo '已备份配置和服务数据库。'
 
 read -r APP_UID APP_GID < <(python3 scripts/configure.py ids)
-for directory in data data/app data/storage; do
+"${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" data
+"${SUDO[@]}" chown "$APP_UID:$APP_GID" data
+for directory in data/app data/storage; do
   "${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" "$directory"
   "${SUDO[@]}" chown -R "$APP_UID:$APP_GID" "$directory"
 done

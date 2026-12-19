@@ -171,7 +171,10 @@ class TestNHentai(unittest.IsolatedAsyncioTestCase):
         self.assertIn("JM123456", await send("123456", "private"))
         tasks = {item["source"]: item for item in store.tasks(active_only=True)}
         service.cancel(tasks["nhentai"]["id"], 1001)
-        s3 = MagicMock(delete_manga_objects=AsyncMock(return_value=2))
+        s3 = MagicMock(
+            delete_manga_objects=AsyncMock(return_value=2),
+            upload_json=AsyncMock(return_value="https://r2.test/backup.json"),
+        )
         await service.delete(GALLERY, 1001, s3_client=s3)
         s3.delete_manga_objects.assert_awaited_once_with("nhentai-123456")
         self.assertIsNone(store.get_manga("nhentai", "123456"))

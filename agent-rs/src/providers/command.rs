@@ -62,7 +62,8 @@ impl CommandProvider {
         cmd.args(&self.argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| {
             AgentError::job("PROVIDER_SPAWN", format!("启动外部图源命令失败: {e}"), false)

@@ -237,12 +237,13 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
   };
 
   const buildWorkerStartCommand = (info: { node: NodeItem; token: string }) => {
+    const shQuote = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
     const masterUrl = nodesData?.summary.public_url || window.location.origin;
     const sources = info.node.capabilities.join(",");
     return (
-      `MASTER_URL="${masterUrl}" \\\n` +
-      `WORKER_TOKEN="${info.token}" \\\n` +
-      `WORKER_SOURCES="${sources}" \\\n` +
+      `MASTER_URL=${shQuote(masterUrl)} \\\n` +
+      `WORKER_TOKEN=${shQuote(info.token)} \\\n` +
+      `WORKER_SOURCES=${shQuote(sources)} \\\n` +
       `python -m hentai_telegram.main worker-node`
     );
   };
@@ -350,7 +351,10 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                     <span class="mono">{disk?.used_percent != null ? `${disk.used_percent}%` : "--"}</span>
                   </div>
                   <div class="progress-track">
-                    <div class="progress-fill" style={{ width: `${disk?.used_percent ?? 0}%` }} />
+                    <div
+                      class="progress-fill"
+                      style={{ width: `${Math.min(100, Math.max(0, disk?.used_percent ?? 0))}%` }}
+                    />
                   </div>
                 </div>
                 <div>
@@ -371,7 +375,10 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                 <span>页并发：{node.download_concurrency ?? "--"}</span>
                 {node.meta.image_format && <span>图片格式：{node.meta.image_format}</span>}
                 <span>
-                  运行环境：{node.meta.platform || "--"} / Python {node.meta.python_version || "--"}
+                  运行环境：{node.meta.platform || "--"} /{" "}
+                  {node.meta.python_version?.startsWith("rust")
+                    ? node.meta.python_version
+                    : `Python ${node.meta.python_version || "--"}`}
                 </span>
                 {node.meta.git_revision && <span class="mono">版本：{node.meta.git_revision}</span>}
                 {node.token_prefix && <span class="mono">令牌：{node.token_prefix}…</span>}

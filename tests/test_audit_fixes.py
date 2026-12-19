@@ -683,6 +683,205 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
         ok = await warm_telegraph_preview(session, "https://telegra.ph/test-page", retry_delay=0)
         self.assertTrue(ok)
 
+    def test_export_import_library_preserves_image_urls(self):
+        manga = Manga("jmcomic", "801", "备份测试", chapters=(Chapter("c1", 1, "一"),))
+        task = self.store.submit(manga, 1001, 1001)
+        ch = self.store.chapters(task["manga_id"])[0]
+        urls = ["https://img.example/1.webp", "https://img.example/2.webp"]
+        self.store.update_chapter(ch["id"], image_urls=json.dumps(urls), status="COMPLETED")
+        self.store.finish(task["id"], "COMPLETED")
+
+        snapshot = self.store.export_library()
+        self.assertEqual(snapshot["mangas"][0]["chapters"][0]["image_urls"], urls)
+
+        self.store.import_library(snapshot, overwrite=True)
+        restored = self.store.get_manga_with_details("jmcomic", "801")
+        self.assertEqual(json.loads(restored["chapters"][0]["image_urls"]), urls)
+
+    def test_claim_task_sql_filter_avoids_head_of_line_starvation(self):
+        node, _ = self.store.create_worker_node("ex-only", capabilities=("exhentai",))
+        for i in range(105):
+            self.store.submit(Manga("jmcomic", str(10000 + i), f"JM {i}", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        ex_task = self.store.submit(
+            Manga("exhentai", "999", "EX Target", chapters=(Chapter("https://exhentai.org/g/999/abc/", 1, "全本"),)),
+            1001,
+            1001,
+        )
+        claimed = self.store.claim_task(node["id"], worker_capabilities=("exhentai",), lease_seconds=60.0)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], ex_task["id"])
+
+    def test_verify_lease_rejects_expired_and_fail_bounds_disk_low_and_delay(self):
+        from hentai_telegram.domain.errors import LeaseConflictError
+
+        node, _ = self.store.create_worker_node("w1", capabilities=("jmcomic",))
+        t1 = self.store.submit(Manga("jmcomic", "802", "租约", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        claimed = self.store.claim_task(node["id"], lease_seconds=60.0)
+        self.store.connection.execute("UPDATE tasks SET lease_expires_at=? WHERE id=?", (1.0, t1["id"]))
+        with self.assertRaises(LeaseConflictError):
+            self.store.verify_task_lease(t1["id"], node["id"], claimed["lease_token"])
+        self.store.finish(t1["id"], "CANCELLED")
+
+        # Non-finite delay must not strand task in RETRY_WAIT with NaN/inf next_at
+        t2 = self.store.submit(Manga("jmcomic", "803", "延迟", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        c2 = self.store.claim_task(node["id"], lease_seconds=60.0)
+        failed = self.store.fail_task_lease(
+            t2["id"], node["id"], c2["lease_token"],
+            error_code="NETWORK", error="err", retryable=True, delay=float("inf"), retry_max_attempts=3,
+        )
+        self.assertEqual(failed["status"], "RETRY_WAIT")
+        self.assertLess(failed["next_at"], 1e12)
+
+        # Repeated DISK_LOW pauses task instead of looping forever
+        t3 = self.store.submit(Manga("jmcomic", "804", "磁盘", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        for _ in range(5):
+            self.store.connection.execute("UPDATE tasks SET status='QUEUED', next_at=0, assigned_node_id=NULL WHERE id=?", (t3["id"],))
+            c3 = self.store.claim_task(node["id"], lease_seconds=60.0)
+            res = self.store.fail_task_lease(
+                t3["id"], node["id"], c3["lease_token"],
+                error_code="DISK_LOW", error="low", retryable=True, pause_on_disk_low=False, retry_max_attempts=3,
+            )
+        self.assertEqual(res["status"], "PAUSED_DISK")
+        self.assertEqual(res["attempts"], 5)
+
+    async def test_sync_library_to_r2_serializes_concurrent_calls(self):
+        from hentai_telegram.services.tasks import sync_library_to_r2
+
+        in_flight = 0
+        max_in_flight = 0
+
+        async def slow_upload(key, payload):
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.03)
+            in_flight -= 1
+            return "https://r2.test/ok"
+
+        s3 = MagicMock(
+            is_configured=MagicMock(return_value=True),
+            library_backup_key=MagicMock(return_value="manga/_backup/library.json"),
+            upload_json=AsyncMock(side_effect=slow_upload),
+        )
+        results = await asyncio.gather(
+            sync_library_to_r2(self.store, s3),
+            sync_library_to_r2(self.store, s3),
+            sync_library_to_r2(self.store, s3),
+        )
+        self.assertEqual(results, [True, True, True])
+        self.assertEqual(max_in_flight, 1)
+
+    def test_s3_key_validation_and_download_json_closes_body_and_limits_size(self):
+        from hentai_telegram.storage.s3 import S3StorageError
+
+        s3 = S3StorageClient(
+            endpoint_url="https://example.r2.cloudflarestorage.com",
+            bucket_name="bkt",
+            access_key_id="ak",
+            secret_access_key="sk",
+        )
+        with self.assertRaises(ValueError):
+            s3.build_key("123", -1, 1, ".webp")
+        with self.assertRaises(ValueError):
+            s3.build_key("123", True, 1, ".webp")
+        with self.assertRaises(ValueError):
+            s3.build_key("123", 1, 1, ".webp;evil")
+
+        fake_body = MagicMock()
+        fake_body.read.return_value = b"a" * (64 * 1024 * 1024 + 1)
+        s3._s3_client = MagicMock(get_object=MagicMock(return_value={"Body": fake_body}))
+        with self.assertRaises(S3StorageError):
+            s3.download_json_sync("manga/_backup/library.json")
+        fake_body.close.assert_called_once()
+
+    async def test_web_security_headers_on_http_exception_and_worker_validation(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        from hentai_telegram.services.diagnostics import redact_secrets
+        from hentai_telegram.services.updater import _run_cmd
+        from hentai_telegram.web.auth import create_security_headers_middleware
+        from hentai_telegram.web.routes import _strict_bool, _validate_image_urls, _validate_pages
+
+        # Redaction helper handles bot tokens, Bearer tokens, and env secrets
+        with patch.dict(os.environ, {"S3_SECRET_ACCESS_KEY": "super-secret-r2-key"}):
+            red = redact_secrets("tok=123456:ABCDEFGHIJKLMNOPQRSTUVWX Authorization: Bearer abcdef super-secret-r2-key")
+        self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWX", red)
+        self.assertNotIn("super-secret-r2-key", red)
+        self.assertNotIn("abcdef", red)
+
+        # URL & pages validation
+        with self.assertRaises(ValueError):
+            _validate_image_urls(["https://"])
+        with self.assertRaises(ValueError):
+            _validate_image_urls(["https://user:pass@example.com/1.jpg"])
+        with self.assertRaises(TypeError):
+            _validate_pages([{"number": 1, "url": "jm:1:0"}][0])
+        with self.assertRaises(ValueError):
+            _validate_pages([{"number": True, "url": "jm:1:0"}])
+        with self.assertRaises(ValueError):
+            _validate_pages([{"number": 1, "url": ""}])
+        with self.assertRaises(ValueError):
+            _strict_bool("false", "enabled")
+        self.assertFalse(_strict_bool(False, "enabled"))
+
+        # Security headers attached even on raised HTTPException
+        app = web.Application(middlewares=[create_security_headers_middleware()])
+
+        async def boom(_request):
+            raise web.HTTPNotFound()
+
+        app.router.add_get("/missing", boom)
+        async with TestClient(TestServer(app)) as tc:
+            resp = await tc.get("/missing")
+            self.assertEqual(resp.status, 404)
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+            self.assertIn("Content-Security-Policy", resp.headers)
+
+        # Subprocess killed on cancellation in updater._run_cmd
+        proc = MagicMock(returncode=None, kill=MagicMock())
+        proc.communicate = AsyncMock(side_effect=[asyncio.CancelledError(), (b"", b"")])
+        with (
+            patch("hentai_telegram.services.updater.asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=proc),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await _run_cmd(["git", "status"], self.root, timeout=10.0)
+        proc.kill.assert_called_once()
+
+    def test_config_rejects_nan_float_and_non_positive_worker_limits(self):
+        from hentai_telegram.config import WorkerNodeSettings
+
+        with patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "tok",
+                "TELEGRAM_ALLOWED_USER_IDS": "1001",
+                "TELEGRAPH_PUBLISH_DELAY": "nan",
+                "INSTANT_VIEW_PREWARM_DELAY": "inf",
+                "GRAYSCALE_THRESHOLD": "nan",
+            },
+            clear=True,
+        ):
+            cfg = Settings.from_env()
+        self.assertEqual(cfg.telegraph_publish_delay, 15.0)
+        self.assertEqual(cfg.instant_view_prewarm_delay, 3.0)
+        self.assertEqual(cfg.grayscale_threshold, 3.5)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "MASTER_URL": "https://master.example.com",
+                    "WORKER_TOKEN": "secret-tok",
+                    "MAX_PAGE_BYTES": "0",
+                },
+                clear=True,
+            ),
+            self.assertRaises(ValueError),
+        ):
+            WorkerNodeSettings.from_env()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -120,7 +120,11 @@ class S3StorageClient:
             object_name = f"{clean_version}_{page_token}"
         else:
             object_name = page_token
+        if isinstance(chapter_ordinal, bool) or not isinstance(chapter_ordinal, int) or chapter_ordinal < 0:
+            raise ValueError("Invalid chapter_ordinal for S3 key")
         ext = ext if ext.startswith(".") else f".{ext}"
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext.lower()):
+            raise ValueError("Invalid extension for S3 key")
         prefix = self.key_prefix
         return f"{prefix}{clean_id}/{chapter_ordinal:04d}/{object_name}{ext}"
 
@@ -261,7 +265,16 @@ class S3StorageClient:
             logger.error("s3_download_json_failed key=%s error=%s", object_key, exc)
             raise S3StorageError(f"从存储桶读取备份失败: {exc}") from exc
 
-        raw_body = resp["Body"].read()
+        max_bytes = 64 * 1024 * 1024
+        body_stream = resp["Body"]
+        try:
+            raw_body = body_stream.read(max_bytes + 1)
+        finally:
+            close = getattr(body_stream, "close", None)
+            if callable(close):
+                close()
+        if len(raw_body) > max_bytes:
+            raise S3StorageError("R2 备份文件体积超出上限 (64 MiB)")
         try:
             parsed = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -301,6 +314,14 @@ class S3StorageClient:
                             Delete={"Objects": chunk},
                         )
                         deleted_count += len(res.get("Deleted", []))
+                        errors = res.get("Errors") or []
+                        if errors:
+                            logger.warning(
+                                "delete_manga_objects_partial_errors prefix=%s count=%d sample=%s",
+                                prefix,
+                                len(errors),
+                                errors[:3],
+                            )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("delete_manga_objects_failed prefix=%s error=%s", prefix, exc)
         return deleted_count

@@ -66,7 +66,17 @@ export function initTelegramApp(): () => void {
   };
 }
 
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export function openExternalUrl(url: string): void {
+  if (!isSafeHttpUrl(url)) return;
   const tg = getWebApp();
   if (url.startsWith("https://t.me/") && tg?.openTelegramLink) {
     tg.openTelegramLink(url);

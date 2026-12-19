@@ -59,7 +59,13 @@ export function App() {
   useEffect(() => {
     const cleanup = initTelegramApp();
     bootstrap();
-    return cleanup;
+    return () => {
+      cleanup();
+      if (toastTimer.current !== null) {
+        window.clearTimeout(toastTimer.current);
+        toastTimer.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {

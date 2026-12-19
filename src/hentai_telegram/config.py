@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -18,6 +19,24 @@ def _bool(name: str, default: bool) -> bool:
     if value is None or value == "":
         return default
     return value.strip().lower() in {"true", "1", "yes"}
+
+
+def _float(name: str, default: float, *, low: float | None = None, high: float | None = None) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        value = default
+    else:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = default
+        if not math.isfinite(value):
+            value = default
+    if low is not None:
+        value = max(low, value)
+    if high is not None:
+        value = min(high, value)
+    return value
 
 
 _WORKER_SOURCE_ALIASES = {
@@ -201,23 +220,12 @@ class Settings:
         max_slice_h = max(0, _int("MAX_SLICE_HEIGHT", 2400))
         q_bw = _int("QUALITY_BW", 75)
         q_color = _int("QUALITY_COLOR", 80)
-        try:
-            gray_th = float(os.getenv("GRAYSCALE_THRESHOLD", "3.5"))
-        except ValueError:
-            gray_th = 3.5
+        gray_th = _float("GRAYSCALE_THRESHOLD", 3.5, low=0.0)
         telegraph_max_images = _int("TELEGRAPH_MAX_IMAGES_PER_PAGE", 100)
         telegraph_cover_jpeg = os.getenv("TELEGRAPH_COVER_JPEG", "true").lower() in {"true", "1", "yes"}
-        try:
-            publish_delay = float(os.getenv("TELEGRAPH_PUBLISH_DELAY", "15.0"))
-        except ValueError:
-            publish_delay = 15.0
-        publish_delay = min(max(publish_delay, 0.0), 120.0)
+        publish_delay = _float("TELEGRAPH_PUBLISH_DELAY", 15.0, low=0.0, high=120.0)
         cache_chat_id = (os.getenv("TELEGRAM_CACHE_CHAT_ID") or os.getenv("TG_CACHE_CHAT_ID") or "").strip()
-        try:
-            prewarm_delay = float(os.getenv("INSTANT_VIEW_PREWARM_DELAY", "3.0"))
-        except ValueError:
-            prewarm_delay = 3.0
-        prewarm_delay = min(max(prewarm_delay, 0.0), 15.0)
+        prewarm_delay = _float("INSTANT_VIEW_PREWARM_DELAY", 3.0, low=0.0, high=15.0)
         miniapp_enabled = os.getenv("MINIAPP_ENABLED", "false").lower() in {"true", "1", "yes"}
         miniapp_host = os.getenv("MINIAPP_HOST", "127.0.0.1").strip() or "127.0.0.1"
         miniapp_port = _int("MINIAPP_PORT", 8080)
@@ -328,10 +336,10 @@ class Settings:
                 raise ValueError("MINIAPP_PUBLIC_URL 必须是合法的 https:// 公网地址")
         elif self.miniapp_enabled:
             raise ValueError("启用 MINIAPP_ENABLED 时必须配置以 https:// 开头的 MINIAPP_PUBLIC_URL")
-        if self.telegraph_publish_delay < 0:
-            raise ValueError("telegraph_publish_delay 不能为负数")
-        if self.instant_view_prewarm_delay < 0:
-            raise ValueError("instant_view_prewarm_delay 不能为负数")
+        if not math.isfinite(self.telegraph_publish_delay) or self.telegraph_publish_delay < 0:
+            raise ValueError("telegraph_publish_delay 不能为负数或无效值")
+        if not math.isfinite(self.instant_view_prewarm_delay) or self.instant_view_prewarm_delay < 0:
+            raise ValueError("instant_view_prewarm_delay 不能为负数或无效值")
         if self.node_lease_seconds < 30:
             raise ValueError("NODE_LEASE_SECONDS 不能小于 30")
         if self.node_heartbeat_interval < 5 or self.node_heartbeat_interval >= self.node_lease_seconds:
@@ -439,10 +447,7 @@ class WorkerNodeSettings:
             or "manga/"
         ).strip()
 
-        try:
-            poll_interval = float(os.getenv("WORKER_POLL_INTERVAL", "3.0"))
-        except ValueError:
-            poll_interval = 3.0
+        poll_interval = _float("WORKER_POLL_INTERVAL", 3.0, low=1.0, high=60.0)
 
         return cls(
             master_url=master_url,
@@ -486,3 +491,6 @@ class WorkerNodeSettings:
             raise ValueError("NODE_HEARTBEAT_INTERVAL 不能小于 5")
         if self.min_free_space_gb < 0:
             raise ValueError("MIN_FREE_SPACE_GB 不能为负数")
+        for name in ("max_page_bytes", "max_pixels", "max_chapter_pages", "max_task_bytes"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} 必须为正整数")

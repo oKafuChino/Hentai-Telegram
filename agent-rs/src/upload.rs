@@ -63,9 +63,10 @@ pub async fn upload_presigned_s3(
                     continue;
                 }
                 let text = resp.text().await.unwrap_or_default();
+                let snippet: String = text.chars().take(180).collect();
                 return Err(AgentError::job(
                     "UPLOAD_ERROR",
-                    format!("预签名直传失败 HTTP {code}: {}", &text[..text.len().min(180)]),
+                    format!("预签名直传失败 HTTP {code}: {snippet}"),
                     true,
                 ));
             }
@@ -141,9 +142,10 @@ pub async fn upload_catbox(
                     tokio::time::sleep(Duration::from_secs(1 + attempt)).await;
                     continue;
                 }
+                let snippet: String = text.chars().take(180).collect();
                 return Err(AgentError::job(
                     "UPLOAD_ERROR",
-                    format!("Catbox 上传失败 HTTP {code}: {}", &text[..text.len().min(180)]),
+                    format!("Catbox 上传失败 HTTP {code}: {snippet}"),
                     true,
                 ));
             }

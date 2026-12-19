@@ -8,35 +8,54 @@ from html import escape
 
 from hentai_telegram.services.users import UserService
 
+_SECRET_ENV_MARKERS = (
+    "TOKEN", "PASSWORD", "SECRET", "COOKIE", "API_KEY",
+    "ACCESS_KEY", "KEY_ID", "APPLICATION_KEY", "USERHASH",
+)
+
+
+def collect_env_secrets() -> tuple[str, ...]:
+    return tuple(
+        v for k, v in os.environ.items()
+        if len(v) >= 4 and any(marker in k.upper() for marker in _SECRET_ENV_MARKERS)
+    )
+
+
+def redact_secrets(
+    text: object,
+    *,
+    secrets: tuple[str, ...] | None = None,
+    redact_urls: bool = False,
+    max_len: int | None = None,
+) -> str:
+    value = str(text)
+    secret_values = collect_env_secrets() if secrets is None else secrets
+    for secret in sorted(secret_values, key=len, reverse=True):
+        if secret:
+            value = value.replace(secret, "[REDACTED]")
+    value = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", value)
+    if redact_urls:
+        value = re.sub(r"https?://\S+", "[URL REDACTED]", value)
+    value = re.sub(
+        r"(?i)(password|token|secret|cookie|authorization)([\"']?\s*[:=]\s*)(?:(?:Bearer|Key|Basic)\s+)?([^\s,}]+)",
+        r"\1\2[REDACTED]",
+        value,
+    )
+    if max_len is not None:
+        return value[:max_len]
+    return value
+
 
 class RecentLogs(logging.Handler):
     def __init__(self):
         super().__init__(logging.INFO)
         self.lines = deque(maxlen=100)
-        self.secrets = tuple(
-            v for k, v in os.environ.items()
-            if len(v) >= 4 and any(
-                s in k.upper()
-                for s in (
-                    "TOKEN", "PASSWORD", "SECRET", "COOKIE", "API_KEY",
-                    "ACCESS_KEY", "KEY_ID", "APPLICATION_KEY", "USERHASH",
-                )
-            )
-        )
+        self.secrets = collect_env_secrets()
         self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
 
     def emit(self, record):
         try:
-            text = self.format(record)
-            for secret in sorted(self.secrets, key=len, reverse=True):
-                text = text.replace(secret, "[REDACTED]")
-            text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", text)
-            text = re.sub(r"https?://\S+", "[URL REDACTED]", text)
-            text = re.sub(
-                r"(?i)(password|token|secret|cookie|authorization)([\"']?\s*[:=]\s*)(?:(?:Bearer|Key|Basic)\s+)?([^\s,}]+)",
-                r"\1\2[REDACTED]",
-                text,
-            )
+            text = redact_secrets(self.format(record), secrets=self.secrets, redact_urls=True)
             self.lines.append(text.replace("\r", "\\r").replace("\n", "\\n")[:4000])
         except Exception:  # noqa: BLE001
             self.handleError(record)
@@ -76,7 +95,7 @@ class Diagnostics:
                 info = await self.publisher.verify_channel()
                 channel_status = escape(f"正常 ({info.get('title', self.publisher.channel_id)})")
             except Exception as exc:  # noqa: BLE001
-                safe_err = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", str(exc))
+                safe_err = redact_secrets(exc, max_len=300)
                 channel_status = escape(f"异常 ({safe_err})")
 
         task_lines = "\n".join(f"• {r[0]}: {r[1]}" for r in rows) or "• 暂无任务"

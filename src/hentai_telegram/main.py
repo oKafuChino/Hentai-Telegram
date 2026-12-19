@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import time
+from html import escape
 from pathlib import Path
 
 from hentai_telegram.config import Settings, WorkerNodeSettings
@@ -27,6 +28,22 @@ from hentai_telegram.workers.queue import MasterPublisher, Worker
 logger = logging.getLogger(__name__)
 
 
+def _build_s3_client(settings):
+    if not (settings.s3_endpoint_url and settings.s3_bucket_name):
+        return None
+    from hentai_telegram.storage.s3 import S3StorageClient
+
+    return S3StorageClient(
+        endpoint_url=settings.s3_endpoint_url,
+        bucket_name=settings.s3_bucket_name,
+        access_key_id=settings.s3_access_key_id,
+        secret_access_key=settings.s3_secret_access_key,
+        public_url=settings.s3_public_url,
+        region_name=settings.s3_region_name,
+        key_prefix=settings.s3_key_prefix,
+    )
+
+
 async def run(settings: Settings, db_path, recent_logs) -> bool:
     from aiogram import Bot
 
@@ -44,18 +61,8 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
 
     store = Store(db_path)
 
-    s3_client = None
-    if settings.s3_endpoint_url and settings.s3_bucket_name:
-        from hentai_telegram.storage.s3 import S3StorageClient
-        s3_client = S3StorageClient(
-            endpoint_url=settings.s3_endpoint_url,
-            bucket_name=settings.s3_bucket_name,
-            access_key_id=settings.s3_access_key_id,
-            secret_access_key=settings.s3_secret_access_key,
-            public_url=settings.s3_public_url,
-            region_name=settings.s3_region_name,
-            key_prefix=settings.s3_key_prefix,
-        )
+    s3_client = _build_s3_client(settings)
+    if s3_client is not None:
         await restore_library_if_empty(store, s3_client)
 
     telegraph = TelegraphClient(
@@ -127,7 +134,7 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
             if notify_chat:
                 await bot.send_message(
                     chat_id=notify_chat,
-                    text=f"✅ <b>机器人更新并重启完成</b>\n• 当前版本：<code>{new_rev}</code>",
+                    text=f"✅ <b>机器人更新并重启完成</b>\n• 当前版本：<code>{escape(new_rev)}</code>",
                     parse_mode="HTML",
                 )
         except Exception as exc:  # noqa: BLE001
@@ -233,19 +240,7 @@ def main():
             worker_settings = WorkerNodeSettings.from_env()
             from hentai_telegram.workers.remote import RemoteWorkerRunner
 
-            s3_client = None
-            if worker_settings.s3_endpoint_url and worker_settings.s3_bucket_name:
-                from hentai_telegram.storage.s3 import S3StorageClient
-
-                s3_client = S3StorageClient(
-                    endpoint_url=worker_settings.s3_endpoint_url,
-                    bucket_name=worker_settings.s3_bucket_name,
-                    access_key_id=worker_settings.s3_access_key_id,
-                    secret_access_key=worker_settings.s3_secret_access_key,
-                    public_url=worker_settings.s3_public_url,
-                    region_name=worker_settings.s3_region_name,
-                    key_prefix=worker_settings.s3_key_prefix,
-                )
+            s3_client = _build_s3_client(worker_settings)
             runner = RemoteWorkerRunner(worker_settings, s3_client=s3_client)
             asyncio.run(runner.run())
         except (ValueError, RuntimeError, PermissionError) as exc:
@@ -321,19 +316,11 @@ def main():
             return
 
         if args.command == "check-storage":
-            if not settings.s3_endpoint_url or not settings.s3_bucket_name:
+            s3 = _build_s3_client(settings)
+            if s3 is None:
                 print("未配置 S3 / R2 / B2 对象存储（当前使用默认图床 Catbox）")
                 return
-            from hentai_telegram.storage.s3 import S3StorageClient, S3StorageError
-            s3 = S3StorageClient(
-                endpoint_url=settings.s3_endpoint_url,
-                bucket_name=settings.s3_bucket_name,
-                access_key_id=settings.s3_access_key_id,
-                secret_access_key=settings.s3_secret_access_key,
-                public_url=settings.s3_public_url,
-                region_name=settings.s3_region_name,
-                key_prefix=settings.s3_key_prefix,
-            )
+            from hentai_telegram.storage.s3 import S3StorageError
             try:
                 info = s3.verify_bucket()
                 print("R2/B2 对象存储连接与鉴权测试成功！")
@@ -361,19 +348,9 @@ def main():
             return
 
         if args.command == "backup-r2":
-            from hentai_telegram.storage.s3 import S3StorageClient
-
-            if not settings.s3_endpoint_url or not settings.s3_bucket_name:
+            s3 = _build_s3_client(settings)
+            if s3 is None:
                 parser.exit(2, "未配置 S3 / R2 对象存储\n")
-            s3 = S3StorageClient(
-                endpoint_url=settings.s3_endpoint_url,
-                bucket_name=settings.s3_bucket_name,
-                access_key_id=settings.s3_access_key_id,
-                secret_access_key=settings.s3_secret_access_key,
-                public_url=settings.s3_public_url,
-                region_name=settings.s3_region_name,
-                key_prefix=settings.s3_key_prefix,
-            )
             store = Store(db_path)
             try:
                 ok = asyncio.run(sync_library_to_r2(store, s3))
@@ -385,19 +362,9 @@ def main():
             return
 
         if args.command == "restore-r2":
-            from hentai_telegram.storage.s3 import S3StorageClient
-
-            if not settings.s3_endpoint_url or not settings.s3_bucket_name:
+            s3 = _build_s3_client(settings)
+            if s3 is None:
                 parser.exit(2, "未配置 S3 / R2 对象存储\n")
-            s3 = S3StorageClient(
-                endpoint_url=settings.s3_endpoint_url,
-                bucket_name=settings.s3_bucket_name,
-                access_key_id=settings.s3_access_key_id,
-                secret_access_key=settings.s3_secret_access_key,
-                public_url=settings.s3_public_url,
-                region_name=settings.s3_region_name,
-                key_prefix=settings.s3_key_prefix,
-            )
             store = Store(db_path)
             try:
                 payload = asyncio.run(s3.download_json(s3.library_backup_key()))

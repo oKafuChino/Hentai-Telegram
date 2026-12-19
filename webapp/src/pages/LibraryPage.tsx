@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api/client";
 import {
   ConfirmModal,
@@ -41,6 +41,21 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
   const [showDangerZone, setShowDangerZone] = useState(false);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [deleteAllJob, setDeleteAllJob] = useState<AdminJob | null>(null);
+  const listReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
+  const currentDetailKeyRef = useRef<string | null>(null);
+  const detailPollRef = useRef<number | null>(null);
+  const deleteAllPollRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (detailPollRef.current !== null) window.clearInterval(detailPollRef.current);
+      if (deleteAllPollRef.current !== null) window.clearInterval(deleteAllPollRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -51,6 +66,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
   }, [query]);
 
   const loadList = async (silent = false) => {
+    const reqId = ++listReqIdRef.current;
     if (!silent) setLoading(true);
     try {
       const res = await api.listManga({
@@ -61,13 +77,16 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
         page,
         page_size: 20,
       });
+      if (reqId !== listReqIdRef.current) return;
       setItems(res.items);
       setTotal(res.total);
       setTotalPages(res.total_pages);
     } catch (err) {
-      if (!silent) onToast(err instanceof Error ? err.message : "加载漫画列表失败");
+      if (reqId === listReqIdRef.current && !silent) {
+        onToast(err instanceof Error ? err.message : "加载漫画列表失败");
+      }
     } finally {
-      setLoading(false);
+      if (reqId === listReqIdRef.current) setLoading(false);
     }
   };
 
@@ -75,36 +94,85 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
     loadList();
   }, [debouncedQuery, source, status, sort, page]);
 
+  const closeDetail = () => {
+    detailReqIdRef.current += 1;
+    currentDetailKeyRef.current = null;
+    if (detailPollRef.current !== null) {
+      window.clearInterval(detailPollRef.current);
+      detailPollRef.current = null;
+    }
+    setLoadingDetail(false);
+    setDetail(null);
+    setActiveJob(null);
+  };
+
   const openDetail = async (item: MangaListItem) => {
     hapticLight();
+    const reqId = ++detailReqIdRef.current;
+    const key = `${item.source}:${item.source_id}`;
+    currentDetailKeyRef.current = key;
+    if (detailPollRef.current !== null) {
+      window.clearInterval(detailPollRef.current);
+      detailPollRef.current = null;
+    }
     setLoadingDetail(true);
     setEditing(false);
     setActiveJob(null);
     try {
       const res = await api.getMangaDetail(item.source, item.source_id);
+      if (reqId !== detailReqIdRef.current) return;
       setDetail(res);
       setEditTitle(res.title);
       setEditAuthors(res.authors.join(", "));
       setEditTags(res.tags.join(", "));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "读取漫画详情失败");
+      if (reqId === detailReqIdRef.current) {
+        onToast(err instanceof Error ? err.message : "读取漫画详情失败");
+      }
     } finally {
-      setLoadingDetail(false);
+      if (reqId === detailReqIdRef.current) setLoadingDetail(false);
     }
   };
 
-  const pollJob = (job: AdminJob, onUpdate: (j: AdminJob) => void, onDone: (j: AdminJob) => void) => {
+  const pollJob = (
+    timerRef: { current: number | null },
+    job: AdminJob,
+    onUpdate: (j: AdminJob) => void,
+    onDone: (j: AdminJob) => void,
+    expectedKey?: string,
+  ) => {
+    if (timerRef.current !== null) window.clearInterval(timerRef.current);
     onUpdate(job);
-    const timer = window.setInterval(async () => {
+    timerRef.current = window.setInterval(async () => {
+      if (!mountedRef.current || (expectedKey && currentDetailKeyRef.current !== expectedKey)) {
+        if (timerRef.current !== null) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        return;
+      }
       try {
         const latest = await api.getJob(job.id);
+        if (!mountedRef.current || (expectedKey && currentDetailKeyRef.current !== expectedKey)) {
+          if (timerRef.current !== null) {
+            window.clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
+          return;
+        }
         onUpdate(latest);
         if (latest.status !== "RUNNING") {
-          window.clearInterval(timer);
+          if (timerRef.current !== null) {
+            window.clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
           onDone(latest);
         }
       } catch {
-        window.clearInterval(timer);
+        if (timerRef.current !== null) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
       }
     }, 1500);
   };
@@ -133,20 +201,35 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
 
   const handleRepublish = async () => {
     if (!detail) return;
+    const targetSource = detail.source;
+    const targetId = detail.source_id;
+    const targetKey = `${targetSource}:${targetId}`;
     hapticLight();
     try {
-      const job = await api.republishManga(detail.source, detail.source_id);
-      pollJob(job, setActiveJob, (finished) => {
-        if (finished.status === "COMPLETED") {
-          hapticNotify("success");
-          onToast("Telegraph 已重新生成并发布");
-          api.getMangaDetail(detail.source, detail.source_id).then(setDetail).catch(() => {});
-          loadList(true);
-        } else {
-          hapticNotify("error");
-          onToast(finished.error || "重新生成失败");
-        }
-      });
+      const job = await api.republishManga(targetSource, targetId);
+      pollJob(
+        detailPollRef,
+        job,
+        setActiveJob,
+        (finished) => {
+          if (finished.status === "COMPLETED") {
+            hapticNotify("success");
+            onToast("Telegraph 已重新生成并发布");
+            api.getMangaDetail(targetSource, targetId)
+              .then((fresh) => {
+                if (mountedRef.current && currentDetailKeyRef.current === targetKey) {
+                  setDetail(fresh);
+                }
+              })
+              .catch(() => {});
+            loadList(true);
+          } else {
+            hapticNotify("error");
+            onToast(finished.error || "重新生成失败");
+          }
+        },
+        targetKey,
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : "启动重发任务失败");
     }
@@ -213,7 +296,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
     try {
       const job = await api.deleteAll(phrase);
       setConfirmDeleteAll(false);
-      pollJob(job, setDeleteAllJob, (finished) => {
+      pollJob(deleteAllPollRef, job, setDeleteAllJob, (finished) => {
         if (finished.status === "COMPLETED") {
           hapticNotify("success");
           onToast("漫画库已全部清空");
@@ -336,7 +419,8 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       ) : (
         <div>
           {items.map((item) => {
-            const hasCover = Boolean(item.cover_url) && !brokenCovers[item.id];
+            const hasCover =
+              Boolean(item.cover_url && /^https?:\/\//i.test(item.cover_url)) && !brokenCovers[item.id];
             return (
               <div key={item.id} class="manga-card" onClick={() => openDetail(item)}>
                 <div class="manga-cover">
@@ -433,7 +517,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       </div>
 
       {(loadingDetail || detail) && (
-        <div class="modal-backdrop" onClick={() => setDetail(null)}>
+        <div class="modal-backdrop" onClick={closeDetail}>
           <div class="sheet" onClick={(e) => e.stopPropagation()}>
             {loadingDetail && !detail ? (
               <div class="empty-state">加载详情中...</div>
@@ -582,7 +666,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
                             </div>
                             <div class="row wrap" style={{ gap: "4px" }}>
                               {ch.telegraph_urls.map((url, idx) => (
-                                <button key={url} class="btn btn-sm" onClick={() => openExternalUrl(url)}>
+                                <button key={`${url}-${idx}`} class="btn btn-sm" onClick={() => openExternalUrl(url)}>
                                   {ch.telegraph_urls.length > 1 ? `阅读 ${idx + 1}` : "阅读"}
                                 </button>
                               ))}
