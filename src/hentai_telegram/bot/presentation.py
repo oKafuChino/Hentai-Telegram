@@ -16,6 +16,7 @@ STATUS = {
     "QUEUED": "⏳ 排队中",
     "DOWNLOADING": "📥 正在下载图片",
     "UPLOADING": "☁️ 正在转存至 Telegraph",
+    "READY_TO_PUBLISH": "📦 图片已传完，等待发布",
     "PUBLISHING": "📢 正在发布到 Telegram 频道",
     "COMPLETED": "✅ 已成功发布到频道",
     "FAILED": "❌ 任务失败",
@@ -122,6 +123,10 @@ def describe_task(task: dict, channel_id: str | int = "") -> str:
         f"📊 状态：{status_str}",
     ]
 
+    node_label = task.get("assigned_node_name") or task.get("assigned_node_id")
+    if node_label:
+        lines.append(f"🖥 执行节点：{escape(str(node_label))}")
+
     if task.get("progress"):
         lines.append(f"⚡ 进度：{escape(str(task['progress']))}")
 
@@ -145,6 +150,7 @@ _BATCH_STATUS_EMOJI = {
     "QUEUED": "⏳",
     "DOWNLOADING": "📥",
     "UPLOADING": "☁️",
+    "READY_TO_PUBLISH": "📦",
     "PUBLISHING": "📢",
     "RETRY_WAIT": "🔄",
     "PAUSED_DISK": "⏸",
@@ -261,8 +267,10 @@ def describe_batch(
             if status == "QUEUED" and task_id:
                 detail = f"排队中 (<code>{escape(task_id[:8])}</code>)"
             else:
+                node_label = task.get("assigned_node_name") or task.get("assigned_node_id")
+                node_prefix = f"[{node_label}] " if node_label else ""
                 detail = _single_line_field(
-                    str(task.get("progress") or STATUS.get(status, status)),
+                    node_prefix + str(task.get("progress") or STATUS.get(status, status)),
                     60,
                     STATUS.get(status, status),
                 )

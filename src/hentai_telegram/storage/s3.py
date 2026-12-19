@@ -156,6 +156,57 @@ class S3StorageClient:
 
         return await asyncio.to_thread(self.upload_file_sync, local_path, object_key, content_type)
 
+    def generate_presigned_put_sync(
+        self,
+        object_key: str,
+        ext: str,
+        *,
+        expires_in: int = 900,
+    ) -> dict[str, Any]:
+        """Generate a short-lived presigned PUT URL so remote workers need no S3 secrets."""
+        if not self.is_configured():
+            raise S3StorageError("S3/R2/B2 对象存储未配置完整")
+        clean_ext = ext if ext.startswith(".") else f".{ext}"
+        content_type = _CONTENT_TYPES.get(clean_ext.lower(), "image/jpeg")
+        ttl = max(60, min(int(expires_in), 3600))
+        try:
+            upload_url = self.client.generate_presigned_url(
+                ClientMethod="put_object",
+                Params={
+                    "Bucket": self.bucket_name,
+                    "Key": object_key,
+                    "ContentType": content_type,
+                },
+                ExpiresIn=ttl,
+            )
+        except Exception as exc:
+            logger.error("s3_presign_failed key=%s error=%s", object_key, exc)
+            raise S3StorageError(f"生成对象存储预签名上传链接失败: {exc}") from exc
+
+        base = self.public_url or f"{self.endpoint_url}/{self.bucket_name}"
+        public_url = f"{base}/{object_key.lstrip('/')}"
+        return {
+            "upload_url": upload_url,
+            "public_url": public_url,
+            "object_key": object_key,
+            "headers": {"Content-Type": content_type},
+            "expires_in": ttl,
+        }
+
+    async def generate_presigned_put(
+        self,
+        object_key: str,
+        ext: str,
+        *,
+        expires_in: int = 900,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self.generate_presigned_put_sync,
+            object_key,
+            ext,
+            expires_in=expires_in,
+        )
+
     def library_backup_key(self) -> str:
         """Return the deterministic S3/R2 key for the manga library backup snapshot."""
         return f"{self.key_prefix}_backup/library.json"

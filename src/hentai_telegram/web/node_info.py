@@ -168,29 +168,98 @@ class NodeInspector:
             "image_optimize_enabled": self.settings.image_optimize_enabled,
         }
 
+        local_download_enabled = bool(getattr(self.settings, "local_worker_enabled", True))
+        existing_local = self.store.get_node("local")
+        drain_requested = bool(existing_local.get("drain_requested", 0)) if existing_local else False
+        db_enabled = bool(existing_local.get("enabled", 1)) if existing_local else True
+        effective_enabled = db_enabled and local_download_enabled
+
+        display_status = node_status
+        if not effective_enabled:
+            display_status = "DISABLED"
+        elif drain_requested and node_status in {"ONLINE", "DEGRADED"}:
+            display_status = "DRAINING"
+
+        concurrency_limit = 1 if local_download_enabled else 0
         last_hb_epoch = max(0.0, now - hb_age)
+        local_name = (existing_local.get("name") if existing_local else None) or "主节点 (Local)"
         self.store.upsert_node(
             "local",
-            name="主节点 (Local)",
+            name=local_name,
             role="master",
-            status=node_status,
+            status=display_status,
             capabilities=self._source_capabilities(),
-            concurrency_limit=1,
+            concurrency_limit=concurrency_limit,
             active_tasks=active_tasks,
             last_heartbeat_at=last_hb_epoch,
             meta=meta,
         )
         return {
             "id": "local",
-            "name": "主节点 (Local)",
+            "name": local_name,
             "role": "master",
-            "status": node_status,
+            "status": display_status,
             "capabilities": self._source_capabilities(),
-            "concurrency_limit": 1,
+            "worker_capabilities": self._source_capabilities(),
+            "concurrency_limit": concurrency_limit,
             "download_concurrency": self.settings.download_concurrency,
             "active_tasks": active_tasks,
+            "drain_requested": drain_requested,
+            "enabled": effective_enabled,
+            "token_prefix": None,
+            "last_error": existing_local.get("last_error") if existing_local else None,
             "last_heartbeat_at": last_hb_epoch,
             "heartbeat_age_seconds": round(hb_age, 1),
+            "meta": meta,
+        }
+
+    def format_worker_node(
+        self,
+        row: dict[str, Any],
+        active_tasks_by_node: dict[str, dict[str, Any]] | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts_now = time.time() if now is None else now
+        caps = self.store._decode_json_field(row.get("capabilities"), [])
+        meta = self.store._decode_json_field(row.get("meta"), {})
+        if not isinstance(meta, dict):
+            meta = {}
+        hb_at = float(row.get("last_heartbeat_at") or 0.0)
+        hb_age = max(0.0, ts_now - hb_at) if hb_at > 0 else None
+        drain_requested = bool(row.get("drain_requested", 0))
+        enabled = bool(row.get("enabled", 1))
+        status = row.get("status") or "OFFLINE"
+        if not enabled:
+            status = "DISABLED"
+        elif hb_at <= 0 or (hb_age is not None and hb_age > NODE_STALE_SECONDS):
+            status = "OFFLINE"
+        elif drain_requested:
+            status = "DRAINING"
+
+        if active_tasks_by_node is not None and row["id"] in active_tasks_by_node:
+            meta = {**meta, "current_task": active_tasks_by_node[row["id"]]}
+
+        worker_caps = meta.get("worker_capabilities")
+        if not isinstance(worker_caps, list):
+            worker_caps = caps if isinstance(caps, list) else []
+
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "role": row["role"],
+            "status": status,
+            "capabilities": caps if isinstance(caps, list) else [],
+            "worker_capabilities": worker_caps,
+            "concurrency_limit": 1,
+            "download_concurrency": meta.get("download_concurrency"),
+            "active_tasks": int(row.get("active_tasks") or 0),
+            "drain_requested": drain_requested,
+            "enabled": enabled,
+            "token_prefix": row.get("token_prefix"),
+            "last_error": row.get("last_error"),
+            "last_heartbeat_at": hb_at,
+            "heartbeat_age_seconds": round(hb_age, 1) if hb_age is not None else None,
             "meta": meta,
         }
 
@@ -198,34 +267,23 @@ class NodeInspector:
         local_node = await self.collect_local_snapshot()
         now = time.time()
         rows = self.store.list_nodes()
+        active_by_node = self.store.get_node_active_tasks()
         nodes: list[dict[str, Any]] = []
         for row in rows:
             if row["id"] == "local":
                 nodes.append(local_node)
                 continue
-            caps = self.store._decode_json_field(row.get("capabilities"), [])
-            meta = self.store._decode_json_field(row.get("meta"), {})
-            hb_at = float(row.get("last_heartbeat_at") or 0.0)
-            hb_age = max(0.0, now - hb_at) if hb_at > 0 else None
-            status = row.get("status") or "OFFLINE"
-            if status in {"ONLINE", "DEGRADED"} and hb_age is not None and hb_age > NODE_STALE_SECONDS:
-                status = "OFFLINE"
-            nodes.append({
-                "id": row["id"],
-                "name": row["name"],
-                "role": row["role"],
-                "status": status,
-                "capabilities": caps if isinstance(caps, list) else [],
-                "concurrency_limit": int(row.get("concurrency_limit") or 1),
-                "active_tasks": int(row.get("active_tasks") or 0),
-                "last_heartbeat_at": hb_at,
-                "heartbeat_age_seconds": round(hb_age, 1) if hb_age is not None else None,
-                "meta": meta if isinstance(meta, dict) else {},
-            })
+            nodes.append(self.format_worker_node(row, active_by_node, now=now))
 
         stats = self.store.overview_stats()
-        online_nodes = sum(1 for n in nodes if n["status"] == "ONLINE")
-        total_concurrency = sum(int(n["concurrency_limit"]) for n in nodes if n["status"] in {"ONLINE", "DEGRADED"})
+        online_nodes = sum(1 for n in nodes if n["status"] in {"ONLINE", "DEGRADED", "DRAINING"})
+        total_concurrency = sum(
+            int(n["concurrency_limit"])
+            for n in nodes
+            if n["status"] in {"ONLINE", "DEGRADED"} and n.get("enabled", True) and not n.get("drain_requested", False)
+        )
+        multi_node_enabled = bool(getattr(self.settings, "multi_node_enabled", False))
+        worker_api_enabled = bool(getattr(self.settings, "worker_api_enabled", multi_node_enabled))
         return {
             "summary": {
                 "total_nodes": len(nodes),
@@ -233,7 +291,11 @@ class NodeInspector:
                 "total_concurrency": total_concurrency,
                 "running_tasks": stats["running_tasks"],
                 "queued_tasks": stats["queued_tasks"],
-                "multi_node_enabled": False,
+                "multi_node_enabled": multi_node_enabled,
+                "worker_api_enabled": worker_api_enabled,
+                "local_worker_enabled": bool(getattr(self.settings, "local_worker_enabled", True)),
+                "dispatch_policy": str(getattr(self.settings, "node_dispatch_policy", "affinity")),
+                "public_url": str(getattr(self.settings, "miniapp_public_url", "") or ""),
             },
             "nodes": nodes,
             "sources_config": {

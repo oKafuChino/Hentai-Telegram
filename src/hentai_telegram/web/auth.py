@@ -15,6 +15,7 @@ MAX_INIT_DATA_LENGTH = 16384
 CLOCK_SKEW_SECONDS = 120
 TG_SESSION_KEY = web.RequestKey("tg_session", dict[str, Any])
 USER_ID_KEY = web.RequestKey("user_id", int)
+WORKER_NODE_KEY = web.RequestKey("worker_node", dict[str, Any])
 
 
 class InitDataError(Exception):
@@ -141,6 +142,51 @@ def create_security_headers_middleware():
     return security_headers
 
 
+def extract_bearer_token(request: web.Request) -> str:
+    auth_header = request.headers.get("Authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return ""
+
+
+def create_worker_auth_middleware(store, *, enabled: bool):
+    @web.middleware
+    async def worker_auth_middleware(request: web.Request, handler):
+        if not request.path.startswith("/api/worker/"):
+            return await handler(request)
+        if request.method == "OPTIONS":
+            return web.Response(status=204)
+        if not enabled:
+            return web.json_response(
+                {"ok": False, "code": "NOT_FOUND", "error": "多节点 Worker API 未启用"},
+                status=404,
+            )
+
+        token = extract_bearer_token(request)
+        if not token:
+            return web.json_response(
+                {"ok": False, "code": "UNAUTHORIZED", "error": "缺少 Worker Bearer Token"},
+                status=401,
+            )
+
+        node = store.authenticate_worker_token(token)
+        if not node:
+            return web.json_response(
+                {"ok": False, "code": "UNAUTHORIZED", "error": "Worker Token 无效"},
+                status=401,
+            )
+        if not node.get("enabled", 1):
+            return web.json_response(
+                {"ok": False, "code": "NODE_DISABLED", "error": "该节点已被管理员禁用"},
+                status=403,
+            )
+
+        request[WORKER_NODE_KEY] = node
+        return await handler(request)
+
+    return worker_auth_middleware
+
+
 def create_auth_middleware(
     bot_token: str,
     allowed_user_ids: frozenset[int],
@@ -149,7 +195,7 @@ def create_auth_middleware(
 ):
     @web.middleware
     async def auth_middleware(request: web.Request, handler):
-        if not request.path.startswith("/api/"):
+        if not request.path.startswith("/api/") or request.path.startswith("/api/worker/"):
             return await handler(request)
         if request.method == "OPTIONS":
             return web.Response(status=204)

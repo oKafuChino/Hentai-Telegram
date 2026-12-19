@@ -80,12 +80,65 @@ class Diagnostics:
                 channel_status = escape(f"异常 ({safe_err})")
 
         task_lines = "\n".join(f"• {r[0]}: {r[1]}" for r in rows) or "• 暂无任务"
+        multi_node_line = ""
+        settings = getattr(self.worker, "settings", None)
+        if getattr(settings, "multi_node_enabled", False):
+            nodes = self.worker.store.list_nodes()
+            now = time.time()
+            online = sum(
+                1
+                for n in nodes
+                if n.get("enabled", 1)
+                and (n["id"] == "local" or (now - float(n.get("last_heartbeat_at") or 0.0)) <= 90.0)
+            )
+            multi_node_line = f"🌐 多节点模式：已启用（在线 {online}/{len(nodes)}，每节点 1 本）\n"
 
         return (
             f"🩺 <b>Hentai-Telegram 系统状态</b>\n\n"
             f"⏱ 运行时长：{int(time.monotonic() - self.started)} 秒\n"
             f"⚙️ Worker：{'正常' if age < 30 else '心跳延迟'}（{age:.0f} 秒前）\n"
+            f"{multi_node_line}"
             f"💾 缓存磁盘：{disk_text}\n"
             f"📢 发布频道：{channel_status}\n\n"
             f"📊 <b>任务统计</b>：\n{task_lines}"
         )
+
+    def nodes_summary(self, actor: int) -> str:
+        self.users.require_admin(actor)
+        nodes = self.worker.store.list_nodes()
+        active_map = self.worker.store.get_node_active_tasks()
+        settings = getattr(self.worker, "settings", None)
+        multi_enabled = bool(getattr(settings, "multi_node_enabled", False))
+        now = time.time()
+
+        lines = [
+            f"🌐 <b>下载节点列表</b>（多节点：{'已开启' if multi_enabled else '未开启'}）",
+            "• 调度约束：每个节点同时仅下载 1 本漫画",
+            "",
+        ]
+        if not nodes:
+            lines.append("• 当前尚无已登记节点（可在 /panel 的「节点状态」中新增工作节点）")
+            return "\n".join(lines)
+
+        for node in nodes:
+            nid = node["id"]
+            hb_at = float(node.get("last_heartbeat_at") or 0.0)
+            stale = nid != "local" and (hb_at <= 0 or (now - hb_at) > 90.0)
+            if not node.get("enabled", 1):
+                status = "DISABLED"
+            elif stale:
+                status = "OFFLINE"
+            elif node.get("drain_requested"):
+                status = "DRAINING"
+            else:
+                status = node.get("status") or "ONLINE"
+            caps = self.worker.store._decode_json_field(node.get("capabilities"), [])
+            caps_str = ", ".join(caps) if isinstance(caps, list) and caps else "全部"
+            lines.append(
+                f"• <b>{escape(str(node['name']))}</b> (<code>{escape(nid)}</code>) — "
+                f"<code>{escape(status)}</code> · 图源：{escape(caps_str)}"
+            )
+            cur = active_map.get(nid)
+            if cur:
+                lines.append(f"  └ 正在下载：<code>{escape(cur.get('source_id') or '')}</code> {escape(cur.get('title') or '')}")
+        return "\n".join(lines)

@@ -1,14 +1,41 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api/client";
-import { StatusBadge, formatDuration, sourceShort } from "../components/common";
+import { ConfirmModal, StatusBadge, formatDuration, sourceLabel, sourceShort } from "../components/common";
 import { hapticLight, hapticNotify } from "../telegram";
-import type { NodesPayload, ProbesPayload } from "../types";
+import type { NodeItem, NodesPayload, ProbesPayload } from "../types";
+
+const ALL_SOURCES = ["jmcomic", "exhentai", "ehentai", "nhentai"] as const;
+
+const POLICY_LABELS: Record<string, string> = {
+  affinity: "图源亲和优先",
+  strict: "严格图源白名单",
+  fifo: "FIFO 先到先得",
+};
 
 export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
   const [nodesData, setNodesData] = useState<NodesPayload | null>(null);
   const [probes, setProbes] = useState<ProbesPayload | null>(null);
   const [probing, setProbing] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
+
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newNodeName, setNewNodeName] = useState("");
+  const [newNodeCaps, setNewNodeCaps] = useState<string[]>([...ALL_SOURCES]);
+  const [creating, setCreating] = useState(false);
+
+  const [issuedTokenInfo, setIssuedTokenInfo] = useState<{
+    node: NodeItem;
+    token: string;
+    rotated?: boolean;
+  } | null>(null);
+
+  const [editingCapsNode, setEditingCapsNode] = useState<NodeItem | null>(null);
+  const [editingCaps, setEditingCaps] = useState<string[]>([]);
+  const [savingCaps, setSavingCaps] = useState(false);
+
+  const [confirmRotateNode, setConfirmRotateNode] = useState<NodeItem | null>(null);
+  const [confirmDeleteNode, setConfirmDeleteNode] = useState<NodeItem | null>(null);
 
   const [logs, setLogs] = useState<string[]>([]);
   const [logLevel, setLogLevel] = useState("ALL");
@@ -74,16 +101,154 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
     return () => window.clearInterval(timer);
   }, []);
 
-  const copyLogs = async () => {
-    if (!logs.length) return;
+  const copyText = async (text: string, successMsg: string) => {
     try {
-      await navigator.clipboard.writeText(logs.join("\n"));
+      await navigator.clipboard.writeText(text);
       hapticNotify("success");
-      onToast(`已复制 ${logs.length} 条脱敏日志`);
+      onToast(successMsg);
     } catch {
-      onToast("当前环境不支持一键复制");
+      onToast("当前环境不支持一键复制，请手动复制");
     }
   };
+
+  const copyLogs = async () => {
+    if (!logs.length) return;
+    await copyText(logs.join("\n"), `已复制 ${logs.length} 条脱敏日志`);
+  };
+
+  const toggleSourceInList = (list: string[], src: string): string[] => {
+    if (list.includes(src)) {
+      if (list.length <= 1) return list;
+      return list.filter((s) => s !== src);
+    }
+    return [...list, src];
+  };
+
+  const handleCreateNode = async () => {
+    const cleanName = newNodeName.trim();
+    if (!cleanName) {
+      onToast("请输入节点名称");
+      return;
+    }
+    hapticLight();
+    setCreating(true);
+    try {
+      const res = await api.createNode({ name: cleanName, capabilities: newNodeCaps });
+      hapticNotify("success");
+      setShowCreateModal(false);
+      setNewNodeName("");
+      setNewNodeCaps([...ALL_SOURCES]);
+      setIssuedTokenInfo({ node: res.node, token: res.token, rotated: false });
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "创建节点失败");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleToggleDrain = async (node: NodeItem) => {
+    hapticLight();
+    setBusyNodeId(node.id);
+    try {
+      const nextDrain = !node.drain_requested;
+      await api.updateNode(node.id, { drain_requested: nextDrain });
+      hapticNotify("success");
+      onToast(nextDrain ? `已排空节点「${node.name}」（不再接新书）` : `已恢复节点「${node.name}」接单`);
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "更新节点状态失败");
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const handleToggleEnabled = async (node: NodeItem) => {
+    hapticLight();
+    setBusyNodeId(node.id);
+    try {
+      const nextEnabled = !(node.enabled ?? true);
+      await api.updateNode(node.id, { enabled: nextEnabled });
+      hapticNotify("success");
+      onToast(nextEnabled ? `已启用节点「${node.name}」` : `已禁用节点「${node.name}」`);
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "切换节点启停失败");
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const handleSaveCaps = async () => {
+    if (!editingCapsNode) return;
+    hapticLight();
+    setSavingCaps(true);
+    try {
+      await api.updateNode(editingCapsNode.id, { capabilities: editingCaps });
+      hapticNotify("success");
+      onToast(`已更新「${editingCapsNode.name}」支持的图源`);
+      setEditingCapsNode(null);
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "更新图源配置失败");
+    } finally {
+      setSavingCaps(false);
+    }
+  };
+
+  const handleRotateToken = async () => {
+    if (!confirmRotateNode) return;
+    const target = confirmRotateNode;
+    setBusyNodeId(target.id);
+    try {
+      const res = await api.rotateNodeToken(target.id);
+      hapticNotify("success");
+      setConfirmRotateNode(null);
+      setIssuedTokenInfo({ node: res.node, token: res.token, rotated: true });
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "轮换令牌失败");
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const handleDeleteNode = async () => {
+    if (!confirmDeleteNode) return;
+    const target = confirmDeleteNode;
+    setBusyNodeId(target.id);
+    try {
+      await api.deleteNode(target.id);
+      hapticNotify("success");
+      onToast(`已删除节点「${target.name}」`);
+      setConfirmDeleteNode(null);
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "删除节点失败");
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const buildWorkerStartCommand = (info: { node: NodeItem; token: string }) => {
+    const masterUrl = nodesData?.summary.public_url || window.location.origin;
+    const sources = info.node.capabilities.join(",");
+    return (
+      `MASTER_URL="${masterUrl}" \\\n` +
+      `WORKER_TOKEN="${info.token}" \\\n` +
+      `WORKER_SOURCES="${sources}" \\\n` +
+      `python -m hentai_telegram.main worker-node`
+    );
+  };
+
+  const multiNodeEnabled = Boolean(nodesData?.summary.multi_node_enabled);
+  const policyKey = nodesData?.summary.dispatch_policy || "affinity";
 
   return (
     <div>
@@ -94,22 +259,60 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
             <div class="kpi-value" style={{ color: "var(--ok)" }}>
               {nodesData.summary.online_nodes}/{nodesData.summary.total_nodes}
             </div>
-            <div class="kpi-sub">单节点模式（多节点已预留）</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">总调度并发槽位</div>
-            <div class="kpi-value">{nodesData.summary.total_concurrency}</div>
-            <div class="kpi-sub">运行 {nodesData.summary.running_tasks} · 排队 {nodesData.summary.queued_tasks}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">多节点扩展</div>
-            <div class="kpi-value" style={{ fontSize: "15px", paddingTop: "4px" }}>
-              即将支持
+            <div class="kpi-sub">
+              {multiNodeEnabled ? "多节点调度已启用" : "单节点模式（需开启 MULTI_NODE_ENABLED）"}
             </div>
-            <div class="kpi-sub">Pull-based Worker 架构</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">并发下载槽位</div>
+            <div class="kpi-value">{nodesData.summary.total_concurrency}</div>
+            <div class="kpi-sub">
+              每节点 1 本 · 运行 {nodesData.summary.running_tasks} · 排队 {nodesData.summary.queued_tasks}
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">调度策略</div>
+            <div class="kpi-value" style={{ fontSize: "15px", paddingTop: "4px" }}>
+              {POLICY_LABELS[policyKey] || policyKey}
+            </div>
+            <div class="kpi-sub">
+              主节点下载：{nodesData.summary.local_worker_enabled !== false ? "参与抢单" : "仅调度发布"}
+            </div>
           </div>
         </div>
       )}
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">多节点下载集群</h2>
+            <div class="top-sub">每个节点同时只负责下载 1 本漫画，上传完后由主节点统一建页与发布。</div>
+          </div>
+          <button
+            class="btn btn-primary btn-sm"
+            onClick={() => {
+              hapticLight();
+              setShowCreateModal(true);
+            }}
+          >
+            + 新增节点
+          </button>
+        </div>
+
+        {nodesData && !multiNodeEnabled && (
+          <div
+            style={{
+              background: "var(--warn-bg)",
+              color: "var(--warn)",
+              borderRadius: "10px",
+              padding: "9px 11px",
+              fontSize: "12px",
+            }}
+          >
+            当前 Master 尚未开启 <code>MULTI_NODE_ENABLED=true</code>，远端工作节点暂不会领取任务。你可以先提前创建节点与令牌，开启环境变量并重启后立即生效。
+          </div>
+        )}
+      </div>
 
       {loading && !nodesData ? (
         <div class="card empty-state">正在读取节点信息...</div>
@@ -121,6 +324,8 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
             mem?.rss_mb != null && mem?.limit_mb != null && mem.limit_mb > 0
               ? Math.min(100, Math.round((mem.rss_mb / mem.limit_mb) * 100))
               : null;
+          const isLocal = node.id === "local";
+          const isBusy = busyNodeId === node.id;
 
           return (
             <div key={node.id} class="card">
@@ -129,8 +334,13 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                   <h2 class="card-title">{node.name}</h2>
                   <span class="badge badge-info">{node.role.toUpperCase()}</span>
                   <StatusBadge status={node.status} />
+                  <span class="badge badge-muted">
+                    {node.concurrency_limit > 0 ? `${node.active_tasks}/1 本` : "仅调度发布"}
+                  </span>
                 </div>
-                <span class="top-sub">心跳 {node.heartbeat_age_seconds ?? "--"}s 前</span>
+                <span class="top-sub">
+                  {node.heartbeat_age_seconds != null ? `心跳 ${node.heartbeat_age_seconds}s 前` : "尚未连接"}
+                </span>
               </div>
 
               <div class="grid-2" style={{ marginBottom: "10px" }}>
@@ -158,12 +368,13 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
 
               <div class="row wrap" style={{ gap: "12px", fontSize: "12px", color: "var(--hint)", marginBottom: "10px" }}>
                 <span>运行时长：{formatDuration(node.meta.uptime_seconds)}</span>
-                <span>下载并发：{node.download_concurrency ?? node.concurrency_limit}</span>
-                <span>图片格式：{node.meta.image_format || "WEBP"}</span>
+                <span>页并发：{node.download_concurrency ?? "--"}</span>
+                {node.meta.image_format && <span>图片格式：{node.meta.image_format}</span>}
                 <span>
                   运行环境：{node.meta.platform || "--"} / Python {node.meta.python_version || "--"}
                 </span>
                 {node.meta.git_revision && <span class="mono">版本：{node.meta.git_revision}</span>}
+                {node.token_prefix && <span class="mono">令牌：{node.token_prefix}…</span>}
               </div>
 
               <div class="row wrap" style={{ gap: "6px", marginBottom: "10px" }}>
@@ -185,7 +396,7 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                     fontSize: "12px",
                   }}
                 >
-                  <strong>当前任务：</strong>
+                  <strong>当前负责本子：</strong>
                   <span class="mono">{node.meta.current_task.source_id}</span> {node.meta.current_task.title}
                   {node.meta.current_task.progress && (
                     <div class="top-sub">{node.meta.current_task.progress}</div>
@@ -193,39 +404,71 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                 </div>
               )}
 
+              {node.last_error && (
+                <div
+                  style={{
+                    background: "var(--danger-bg)",
+                    color: "var(--danger)",
+                    borderRadius: "10px",
+                    padding: "7px 10px",
+                    marginBottom: "10px",
+                    fontSize: "12px",
+                  }}
+                >
+                  最近错误：{node.last_error}
+                </div>
+              )}
+
               <div class="row wrap" style={{ paddingTop: "8px", borderTop: "1px solid var(--sep)" }}>
-                <button class="btn btn-sm" disabled title="多节点功能预留">
-                  排空节点 (预留)
+                <button
+                  class="btn btn-sm"
+                  disabled={isBusy}
+                  onClick={() => handleToggleDrain(node)}
+                >
+                  {node.drain_requested ? "恢复接单" : "排空节点"}
                 </button>
-                <button class="btn btn-sm" disabled title="多节点功能预留">
-                  调整并发 (预留)
-                </button>
-                <button class="btn btn-sm" disabled title="多节点功能预留">
-                  配置图源亲和 (预留)
-                </button>
+                {!isLocal && (
+                  <>
+                    <button
+                      class="btn btn-sm"
+                      disabled={isBusy}
+                      onClick={() => handleToggleEnabled(node)}
+                    >
+                      {node.enabled === false ? "启用节点" : "禁用节点"}
+                    </button>
+                    <button
+                      class="btn btn-sm"
+                      disabled={isBusy}
+                      onClick={() => {
+                        hapticLight();
+                        setEditingCapsNode(node);
+                        setEditingCaps([...node.capabilities]);
+                      }}
+                    >
+                      配置图源
+                    </button>
+                    <button
+                      class="btn btn-sm"
+                      disabled={isBusy}
+                      onClick={() => setConfirmRotateNode(node)}
+                    >
+                      轮换令牌
+                    </button>
+                    <button
+                      class="btn btn-sm btn-danger"
+                      disabled={isBusy || node.active_tasks > 0}
+                      title={node.active_tasks > 0 ? "节点仍有任务执行中" : "删除该节点"}
+                      onClick={() => setConfirmDeleteNode(node)}
+                    >
+                      删除
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           );
         })
       )}
-
-      <div class="card">
-        <div class="card-header">
-          <h2 class="card-title">多节点下载架构预留</h2>
-          <span class="badge badge-muted">Phase 3 规划</span>
-        </div>
-        <p style={{ margin: "0 0 10px", color: "var(--hint)", fontSize: "12px" }}>
-          数据库已预留 <code>nodes</code> 节点表及任务租约字段。后续版本将支持通过 HTTPS Token 接入海外/本地下载节点，实现按图源亲和调度（如 EX/NH 走海外节点）与 R2 直传汇总发布。
-        </p>
-        <div class="row wrap">
-          <button class="btn btn-sm" disabled>
-            + 生成 Worker 接入令牌（即将支持）
-          </button>
-          <select class="select" style={{ maxWidth: "240px" }} disabled value="affinity">
-            <option value="affinity">调度策略：图源亲和 + 最少负载（预留）</option>
-          </select>
-        </div>
-      </div>
 
       <div class="card">
         <div class="card-header">
@@ -261,7 +504,7 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
             <div class="list-item">
               <div class="row-between wrap">
                 <div>
-                  <strong>图片存储 ({probes.storage.mode === "s3" ? "R2 / S3" : "Catbox 回退"})</strong>
+                  <strong>图片存储 ({probes.storage.mode === "s3" ? "R2 / S3 预签名直传" : "Catbox 回退"})</strong>
                   <div class="top-sub">
                     {probes.storage.mode === "s3"
                       ? probes.storage.ok
@@ -348,6 +591,158 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
         </div>
         <div class="log-box">{logs.length ? logs.join("\n") : "暂无匹配日志"}</div>
       </div>
+
+      {showCreateModal && (
+        <div class="modal-backdrop" onClick={() => !creating && setShowCreateModal(false)}>
+          <div class="sheet" style={{ maxWidth: "480px" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 10px", fontSize: "16px" }}>新增远程下载节点</h3>
+            <div style={{ marginBottom: "12px" }}>
+              <div class="top-sub" style={{ marginBottom: "5px" }}>
+                节点名称（例如：Tokyo-01、JP-VPS）
+              </div>
+              <input
+                class="input"
+                value={newNodeName}
+                onInput={(e) => setNewNodeName((e.target as HTMLInputElement).value)}
+                placeholder="输入节点名称"
+                autoFocus
+              />
+            </div>
+            <div style={{ marginBottom: "14px" }}>
+              <div class="top-sub" style={{ marginBottom: "6px" }}>
+                允许领取的图源（至少选一项）：
+              </div>
+              <div class="chips">
+                {ALL_SOURCES.map((src) => {
+                  const active = newNodeCaps.includes(src);
+                  return (
+                    <button
+                      key={src}
+                      type="button"
+                      class={`chip ${active ? "active" : ""}`}
+                      onClick={() => setNewNodeCaps(toggleSourceInList(newNodeCaps, src))}
+                    >
+                      {sourceLabel(src)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button class="btn" disabled={creating} onClick={() => setShowCreateModal(false)}>
+                取消
+              </button>
+              <button class="btn btn-primary" disabled={creating} onClick={handleCreateNode}>
+                {creating ? "创建中..." : "创建并生成令牌"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {issuedTokenInfo && (
+        <div class="modal-backdrop" onClick={() => setIssuedTokenInfo(null)}>
+          <div class="sheet" style={{ maxWidth: "560px" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 6px", fontSize: "16px" }}>
+              {issuedTokenInfo.rotated ? "节点令牌已轮换" : "工作节点创建成功"}
+            </h3>
+            <p style={{ margin: "0 0 10px", color: "var(--warn)", fontSize: "12px" }}>
+              ⚠️ 明文令牌仅显示这一次，关闭弹窗后无法再次查看，请妥善保存。
+            </p>
+            <div style={{ marginBottom: "10px" }}>
+              <div class="top-sub" style={{ marginBottom: "4px" }}>
+                WORKER_TOKEN
+              </div>
+              <div class="row">
+                <input class="input mono" readOnly value={issuedTokenInfo.token} />
+                <button
+                  class="btn btn-sm"
+                  onClick={() => copyText(issuedTokenInfo.token, "已复制 WORKER_TOKEN")}
+                >
+                  复制
+                </button>
+              </div>
+            </div>
+            <div style={{ marginBottom: "12px" }}>
+              <div class="top-sub" style={{ marginBottom: "4px" }}>
+                节点启动命令示例（无状态运行，不接触数据库与 Bot Token）
+              </div>
+              <div class="log-box" style={{ maxHeight: "150px", marginBottom: "6px" }}>
+                {buildWorkerStartCommand(issuedTokenInfo)}
+              </div>
+              <button
+                class="btn btn-sm"
+                onClick={() => copyText(buildWorkerStartCommand(issuedTokenInfo), "已复制启动命令")}
+              >
+                复制启动命令
+              </button>
+            </div>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button class="btn btn-primary" onClick={() => setIssuedTokenInfo(null)}>
+                我已保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editingCapsNode && (
+        <div class="modal-backdrop" onClick={() => !savingCaps && setEditingCapsNode(null)}>
+          <div class="sheet" style={{ maxWidth: "460px" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 8px", fontSize: "16px" }}>配置图源亲和 · {editingCapsNode.name}</h3>
+            <p style={{ margin: "0 0 10px", color: "var(--hint)", fontSize: "12px" }}>
+              仅当节点在管理端配置和节点本地 WORKER_SOURCES 同时包含该图源时，才会领取该图源的漫画任务。
+            </p>
+            <div class="chips" style={{ marginBottom: "14px" }}>
+              {ALL_SOURCES.map((src) => {
+                const active = editingCaps.includes(src);
+                return (
+                  <button
+                    key={src}
+                    type="button"
+                    class={`chip ${active ? "active" : ""}`}
+                    onClick={() => setEditingCaps(toggleSourceInList(editingCaps, src))}
+                  >
+                    {sourceLabel(src)}
+                  </button>
+                );
+              })}
+            </div>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button class="btn" disabled={savingCaps} onClick={() => setEditingCapsNode(null)}>
+                取消
+              </button>
+              <button class="btn btn-primary" disabled={savingCaps} onClick={handleSaveCaps}>
+                {savingCaps ? "保存中..." : "保存配置"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmRotateNode && (
+        <ConfirmModal
+          title="轮换节点接入令牌"
+          message={`确认轮换「${confirmRotateNode.name}」的 WORKER_TOKEN？旧令牌将立即失效，远程节点需更新环境变量后重启。`}
+          confirmText="确认轮换"
+          danger
+          busy={busyNodeId === confirmRotateNode.id}
+          onConfirm={handleRotateToken}
+          onCancel={() => setConfirmRotateNode(null)}
+        />
+      )}
+
+      {confirmDeleteNode && (
+        <ConfirmModal
+          title="删除工作节点"
+          message={`确认删除节点「${confirmDeleteNode.name}」？删除后其接入令牌将立即失效。`}
+          confirmText="确认删除"
+          danger
+          busy={busyNodeId === confirmDeleteNode.id}
+          onConfirm={handleDeleteNode}
+          onCancel={() => setConfirmDeleteNode(null)}
+        />
+      )}
     </div>
   );
 }

@@ -7,6 +7,7 @@ import type {
   MangaDetailPayload,
   MangaListPayload,
   MePayload,
+  NodeItem,
   NodesPayload,
   OverviewPayload,
   ProbesPayload,
@@ -90,6 +91,34 @@ export const api = {
     request<TaskSummary>(`/api/v1/tasks/${encodeURIComponent(taskId)}/retry`, { method: "POST" }),
 
   getNodes: () => request<NodesPayload>("/api/v1/nodes"),
+  createNode: (params: { name: string; capabilities: string[] }) =>
+    request<{ node: NodeItem; token: string }>("/api/v1/nodes", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  updateNode: (
+    nodeId: string,
+    patch: {
+      name?: string;
+      capabilities?: string[];
+      drain_requested?: boolean;
+      enabled?: boolean;
+    },
+  ) =>
+    request<{ node: NodeItem }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  rotateNodeToken: (nodeId: string) =>
+    request<{ node: NodeItem; token: string }>(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/rotate-token`,
+      { method: "POST" },
+    ),
+  deleteNode: (nodeId: string) =>
+    request<{ deleted: boolean; node_id: string }>(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}`,
+      { method: "DELETE" },
+    ),
   runNodeProbes: (force = true) =>
     request<ProbesPayload>("/api/v1/nodes/probes", {
       method: "POST",

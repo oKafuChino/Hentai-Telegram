@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from hentai_telegram.config import Settings
+from hentai_telegram.config import Settings, WorkerNodeSettings
 from hentai_telegram.db.store import Store
 from hentai_telegram.domain.errors import JobError
 from hentai_telegram.integrations.telegraph import TelegraphClient
@@ -22,7 +22,7 @@ from hentai_telegram.services.diagnostics import Diagnostics, RecentLogs
 from hentai_telegram.services.tasks import TaskService, restore_library_if_empty, sync_library_to_r2
 from hentai_telegram.services.updater import SelfUpdater
 from hentai_telegram.services.users import UserService
-from hentai_telegram.workers.queue import Worker
+from hentai_telegram.workers.queue import MasterPublisher, Worker
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,27 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
         asyncio.create_task(dispatcher.start_polling(bot)),
         asyncio.create_task(restart_event.wait()),
     ]
-    if settings.miniapp_enabled:
+    if settings.multi_node_enabled:
+        master_publisher = MasterPublisher(
+            store,
+            telegraph,
+            publisher,
+            settings,
+            s3_client=s3_client,
+        )
+        jobs.append(asyncio.create_task(master_publisher.run()))
+
+        async def lease_reaper():
+            while True:
+                try:
+                    store.reclaim_expired_leases()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("lease_reaper_error error=%s", exc)
+                await asyncio.sleep(15)
+
+        jobs.append(asyncio.create_task(lease_reaper()))
+
+    if settings.miniapp_enabled or settings.worker_api_enabled:
         from hentai_telegram.web.server import MiniAppServer, create_miniapp_app
 
         miniapp_app, _ = create_miniapp_app(
@@ -164,6 +184,7 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
             telegraph=telegraph,
             updater=updater,
             started_monotonic=diagnostics.started,
+            expose_miniapp=settings.miniapp_enabled,
         )
         miniapp_server = MiniAppServer(
             miniapp_app,
@@ -192,7 +213,7 @@ def main():
     parser.add_argument(
         "command",
         choices=[
-            "run", "check-config", "check-channel", "check-storage",
+            "run", "worker-node", "check-config", "check-channel", "check-storage",
             "check-source", "health", "backup", "backup-r2", "restore-r2",
         ],
         nargs="?",
@@ -202,6 +223,34 @@ def main():
     parser.add_argument("--manga-id")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
+
+    if args.command == "worker-node":
+        handler = logging.StreamHandler()
+        handler.setFormatter(JsonFormatter())
+        recent_logs = RecentLogs()
+        logging.basicConfig(handlers=[handler, recent_logs], level=logging.INFO)
+        try:
+            worker_settings = WorkerNodeSettings.from_env()
+            from hentai_telegram.workers.remote import RemoteWorkerRunner
+
+            s3_client = None
+            if worker_settings.s3_endpoint_url and worker_settings.s3_bucket_name:
+                from hentai_telegram.storage.s3 import S3StorageClient
+
+                s3_client = S3StorageClient(
+                    endpoint_url=worker_settings.s3_endpoint_url,
+                    bucket_name=worker_settings.s3_bucket_name,
+                    access_key_id=worker_settings.s3_access_key_id,
+                    secret_access_key=worker_settings.s3_secret_access_key,
+                    public_url=worker_settings.s3_public_url,
+                    region_name=worker_settings.s3_region_name,
+                    key_prefix=worker_settings.s3_key_prefix,
+                )
+            runner = RemoteWorkerRunner(worker_settings, s3_client=s3_client)
+            asyncio.run(runner.run())
+        except (ValueError, RuntimeError, PermissionError) as exc:
+            parser.exit(2, f"Worker startup failed: {exc}\n")
+        return
 
     db_path = database_path(os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./data/app/hentai_telegram.db"))
 
@@ -261,6 +310,14 @@ def main():
                 )
             else:
                 print("• Mini App Panel: Disabled")
+            if settings.multi_node_enabled:
+                print(
+                    f"• Multi-Node Download: Enabled (Local Worker: {settings.local_worker_enabled}, "
+                    f"Worker API: {settings.worker_api_enabled}, Policy: {settings.node_dispatch_policy}, "
+                    f"Lease: {settings.node_lease_seconds}s)"
+                )
+            else:
+                print("• Multi-Node Download: Disabled")
             return
 
         if args.command == "check-storage":

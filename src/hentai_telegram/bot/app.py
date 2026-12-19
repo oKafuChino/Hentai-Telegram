@@ -199,6 +199,7 @@ def create_dispatcher(
             "• <code>/retry &lt;任务ID&gt;</code>：重试失败的任务\n"
             "• <code>/channel</code>：检查目标频道状态与发布权限\n"
             "• <code>/status</code>：查看系统运行状态与任务统计\n"
+            "• <code>/nodes</code>：查看下载节点状态（多节点调度）\n"
             "• <code>/logs</code>：查看最近系统日志\n"
             "• <code>/backup</code>：立即将当前所有漫画信息备份至 R2 对象存储\n"
             "• <code>/restore</code>：从 R2 对象存储恢复漫画库记录（迁移后恢复）\n"
@@ -289,6 +290,18 @@ def create_dispatcher(
     async def status_handler(message: Message):
         text = await diagnostics.status(message.from_user.id)
         await message.answer(text, parse_mode="HTML")
+
+    @router.message(Command("nodes"))
+    async def nodes_handler(message: Message):
+        text = diagnostics.nodes_summary(message.from_user.id)
+        markup = None
+        if clean_miniapp_url:
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(text="🖥 在面板管理节点", web_app=WebAppInfo(url=clean_miniapp_url))
+                ]]
+            )
+        await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
     @router.message(Command("logs"))
     async def logs_handler(message: Message):
@@ -415,7 +428,12 @@ def create_dispatcher(
         buttons = []
         for t in tasks:
             source_id = manga_display_id(t.get("source", "jmcomic"), str(t.get("jm_id", "")))
-            lines.append(f"• <code>{t['id'][:8]}</code> | {escape(source_id)} | {t['status']}")
+            node_tag = (
+                f" | 节点: {escape(str(t.get('assigned_node_name') or t['assigned_node_id']))}"
+                if t.get("assigned_node_id")
+                else ""
+            )
+            lines.append(f"• <code>{t['id'][:8]}</code> | {escape(source_id)} | {t['status']}{node_tag}")
             if t["progress"]:
                 lines.append(f"  └ <i>{escape(t['progress'])}</i>")
             buttons.append([InlineKeyboardButton(text=f"⏹ 取消 {t['id'][:8]}", callback_data=f"cancel:{t['id']}")])

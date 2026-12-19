@@ -35,6 +35,7 @@ export interface TaskSummary {
   channel_message_id: number | null;
   channel_link: string | null;
   assigned_node_id: string | null;
+  assigned_node_name?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -54,9 +55,14 @@ export interface NodeItem {
   role: string;
   status: "ONLINE" | "DEGRADED" | "OFFLINE" | "DRAINING" | "DISABLED" | string;
   capabilities: string[];
+  worker_capabilities?: string[];
   concurrency_limit: number;
   download_concurrency?: number;
   active_tasks: number;
+  drain_requested?: boolean;
+  enabled?: boolean;
+  token_prefix?: string | null;
+  last_error?: string | null;
   last_heartbeat_at: number;
   heartbeat_age_seconds: number | null;
   meta: {
@@ -139,6 +145,8 @@ export interface BatchItemEntry {
   reason: string;
   task_id: string | null;
   task_status: string | null;
+  assigned_node_id?: string | null;
+  assigned_node_name?: string | null;
   progress: string;
   error: string;
   channel_link: string | null;
@@ -183,6 +191,10 @@ export interface NodesPayload {
     running_tasks: number;
     queued_tasks: number;
     multi_node_enabled: boolean;
+    worker_api_enabled?: boolean;
+    local_worker_enabled?: boolean;
+    dispatch_policy?: string;
+    public_url?: string;
   };
   nodes: NodeItem[];
   sources_config: Record<

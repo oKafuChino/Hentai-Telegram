@@ -200,10 +200,11 @@ export function BatchPage({
           </div>
           <div>
             <div class="top-sub" style={{ marginBottom: "4px" }}>
-              执行节点（多节点功能预留）
+              节点调度模式
             </div>
-            <select class="select" disabled value="local">
-              <option value="local">主节点 (自动 · 即将支持多节点调度)</option>
+            <select class="select" disabled value={me.features.multi_node ? "multi" : "local"}>
+              <option value="multi">多节点自动调度（每节点 1 本）</option>
+              <option value="local">主节点单机队列顺序调度</option>
             </select>
           </div>
         </div>
@@ -304,6 +305,9 @@ export function BatchPage({
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div class="row wrap" style={{ gap: "6px" }}>
                       <span class="badge badge-muted">{sourceShort(t.source)}</span>
+                      {(t.assigned_node_name || t.assigned_node_id) && (
+                        <span class="badge badge-info">{t.assigned_node_name || t.assigned_node_id}</span>
+                      )}
                       <code class="mono" style={{ fontSize: "12px" }}>
                         {t.display_id || t.id.slice(0, 8)}
                       </code>
@@ -396,6 +400,9 @@ export function BatchPage({
                           <div class="row wrap" style={{ gap: "6px" }}>
                             <span class="top-sub mono">{item.index}.</span>
                             {item.source && <span class="badge badge-muted">{sourceShort(item.source)}</span>}
+                            {(item.assigned_node_name || item.assigned_node_id) && (
+                              <span class="badge badge-info">{item.assigned_node_name || item.assigned_node_id}</span>
+                            )}
                             <code class="mono" style={{ fontSize: "12px" }}>
                               {item.display_id}
                             </code>

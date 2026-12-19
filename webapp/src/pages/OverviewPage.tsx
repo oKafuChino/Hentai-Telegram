@@ -329,6 +329,9 @@ export function OverviewPage({
                       <code class="mono" style={{ fontSize: "12px", color: "var(--link)" }}>
                         {task.display_id || task.id.slice(0, 8)}
                       </code>
+                      {(task.assigned_node_name || task.assigned_node_id) && (
+                        <span class="badge badge-muted">{task.assigned_node_name || task.assigned_node_id}</span>
+                      )}
                       <strong class="truncate" style={{ maxWidth: "240px" }}>
                         {task.title || "未命名任务"}
                       </strong>

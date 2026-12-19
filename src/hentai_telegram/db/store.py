@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import sqlite3
 import time
 import uuid
@@ -8,7 +11,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from hentai_telegram.domain.errors import SubmissionSkippedError
+from hentai_telegram.domain.errors import LeaseConflictError, SubmissionSkippedError
 from hentai_telegram.domain.models import (
     GALLERY_SOURCES,
     Chapter,
@@ -19,17 +22,20 @@ from hentai_telegram.domain.models import (
 )
 
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
+ACTIVE_LEASE_STATUSES = ("DOWNLOADING", "UPLOADING", "CANCEL_REQUESTED")
+ALL_SOURCES = ("jmcomic", "exhentai", "ehentai", "nhentai")
 _TASK_COLUMNS = frozenset({
     "status", "phase", "attempts", "next_at", "cancel_requested",
     "error_code", "error", "progress", "channel_message_id", "message_id",
-    "assigned_node_id", "lease_expires_at", "updated_at",
+    "assigned_node_id", "lease_token", "lease_expires_at", "started_at", "uploaded_at", "updated_at",
 })
-_CHAPTER_COLUMNS = frozenset({"ordinal", "title", "pages", "telegraph_url", "telegraph_urls", "status"})
+_CHAPTER_COLUMNS = frozenset({"ordinal", "title", "pages", "image_urls", "telegraph_url", "telegraph_urls", "status"})
 _MANGA_COLUMNS = frozenset({"title", "authors", "tags", "cover_url", "index_url"})
 _BATCH_COLUMNS = frozenset({"message_id", "items", "completed", "submit_state", "submit_progress", "updated_at"})
 _NODE_COLUMNS = frozenset({
-    "name", "role", "endpoint_url", "token_hash", "status",
-    "capabilities", "concurrency_limit", "active_tasks", "last_heartbeat_at", "meta", "updated_at",
+    "name", "role", "endpoint_url", "token_hash", "token_prefix", "status",
+    "capabilities", "concurrency_limit", "active_tasks", "last_heartbeat_at",
+    "drain_requested", "enabled", "last_error", "affinity_mode", "meta", "updated_at",
 })
 
 _SOURCE_ALIASES = {
@@ -234,6 +240,33 @@ class Store:
                 if "submit_progress" not in cols_batches:
                     db.execute("ALTER TABLE batches ADD COLUMN submit_progress TEXT NOT NULL DEFAULT ''")
                 db.execute("PRAGMA user_version=22")
+        if version < 23:
+            with self.transaction() as db:
+                cols_tasks = {r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()}
+                if "lease_token" not in cols_tasks:
+                    db.execute("ALTER TABLE tasks ADD COLUMN lease_token TEXT")
+                if "started_at" not in cols_tasks:
+                    db.execute("ALTER TABLE tasks ADD COLUMN started_at REAL")
+                if "uploaded_at" not in cols_tasks:
+                    db.execute("ALTER TABLE tasks ADD COLUMN uploaded_at REAL")
+                db.execute("CREATE INDEX IF NOT EXISTS tasks_assigned_status ON tasks(assigned_node_id, status)")
+
+                cols_chapters = {r[1] for r in db.execute("PRAGMA table_info(chapters)").fetchall()}
+                if "image_urls" not in cols_chapters:
+                    db.execute("ALTER TABLE chapters ADD COLUMN image_urls TEXT")
+
+                cols_nodes = {r[1] for r in db.execute("PRAGMA table_info(nodes)").fetchall()}
+                if "token_prefix" not in cols_nodes:
+                    db.execute("ALTER TABLE nodes ADD COLUMN token_prefix TEXT")
+                if "drain_requested" not in cols_nodes:
+                    db.execute("ALTER TABLE nodes ADD COLUMN drain_requested INTEGER NOT NULL DEFAULT 0")
+                if "enabled" not in cols_nodes:
+                    db.execute("ALTER TABLE nodes ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+                if "last_error" not in cols_nodes:
+                    db.execute("ALTER TABLE nodes ADD COLUMN last_error TEXT")
+                if "affinity_mode" not in cols_nodes:
+                    db.execute("ALTER TABLE nodes ADD COLUMN affinity_mode TEXT NOT NULL DEFAULT 'any'")
+                db.execute("PRAGMA user_version=23")
         cols_chapters = {r[1] for r in self.connection.execute("PRAGMA table_info(chapters)").fetchall()}
         if "telegraph_urls" not in cols_chapters:
             with self.transaction() as db:
@@ -331,7 +364,7 @@ class Store:
                         ),
                     )
                     db.execute(
-                        "UPDATE chapters SET telegraph_url=NULL, telegraph_urls=NULL, pages=NULL, status='PENDING' "
+                        "UPDATE chapters SET telegraph_url=NULL, telegraph_urls=NULL, image_urls=NULL, pages=NULL, status='PENDING' "
                         "WHERE manga_id=?",
                         (manga_id,),
                     )
@@ -401,7 +434,16 @@ class Store:
             db.execute(f"UPDATE tasks SET {clause} WHERE id=?", values)
 
     def finish(self, task_id: str, status: str, error_code: str | None = None, error: str | None = None):
-        self.update(task_id, status=status, error_code=error_code, error=error)
+        now = time.time()
+        with self.transaction() as db:
+            row = db.execute("SELECT assigned_node_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+            db.execute(
+                "UPDATE tasks SET status=?, error_code=?, error=?, assigned_node_id=NULL, "
+                "lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                (status, error_code, error, now, task_id),
+            )
+            if row and row["assigned_node_id"]:
+                self._refresh_node_active_count_tx(db, row["assigned_node_id"], now)
 
     def request_cancel(self, task_id: str, user_id: int):
         task = self.resolve_task(task_id)
@@ -409,8 +451,17 @@ class Store:
             raise ValueError("任务不存在")
         if task["status"] in TERMINAL:
             raise ValueError("任务已经结束，无法取消")
-        if task["status"] in ("QUEUED", "RETRY_WAIT", "PAUSED_DISK"):
-            self.update(task["id"], cancel_requested=1, status="CANCELLED", error_code="CANCELLED", error="任务已取消")
+        if task["status"] in ("QUEUED", "RETRY_WAIT", "PAUSED_DISK", "READY_TO_PUBLISH"):
+            self.update(
+                task["id"],
+                cancel_requested=1,
+                status="CANCELLED",
+                error_code="CANCELLED",
+                error="任务已取消",
+                assigned_node_id=None,
+                lease_token=None,
+                lease_expires_at=None,
+            )
         else:
             self.update(task["id"], cancel_requested=1, status="CANCEL_REQUESTED")
 
@@ -423,8 +474,8 @@ class Store:
         with self.transaction() as db:
             cur1 = db.execute(
                 f"UPDATE tasks SET cancel_requested=1, status='CANCELLED', error_code='CANCELLED', "
-                f"error='任务已取消', updated_at=? "
-                f"WHERE id IN ({placeholders}) AND status IN ('QUEUED', 'RETRY_WAIT', 'PAUSED_DISK')",
+                f"error='任务已取消', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? "
+                f"WHERE id IN ({placeholders}) AND status IN ('QUEUED', 'RETRY_WAIT', 'PAUSED_DISK', 'READY_TO_PUBLISH')",
                 [now, *clean_ids],
             )
             cur2 = db.execute(
@@ -480,21 +531,61 @@ class Store:
         with self.transaction() as db:
             db.execute(f"UPDATE manga SET {clause} WHERE id=?", values)
 
-    def recover(self):
-        """Finalize cancelled tasks and reset in-flight tasks back to QUEUED on worker restart."""
+    def recover(self, *, multi_node: bool = False):
+        """Finalize cancelled tasks and reset interrupted local or expired tasks on master startup."""
         now = time.time()
         with self.transaction() as db:
-            db.execute(
-                "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', "
-                "error='任务已取消；已发布的文件保留', updated_at=? "
-                "WHERE cancel_requested=1 AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')",
-                (now,),
-            )
-            db.execute(
-                "UPDATE tasks SET status='QUEUED', progress='正在准备重新处理', updated_at=? "
-                "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'PUBLISHING', 'CANCEL_REQUESTED')",
-                (now,),
-            )
+            if not multi_node:
+                db.execute(
+                    "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', "
+                    "error='任务已取消；已发布的文件保留', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? "
+                    "WHERE cancel_requested=1 AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')",
+                    (now,),
+                )
+                db.execute(
+                    "UPDATE tasks SET status='QUEUED', progress='正在准备重新处理', "
+                    "assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? "
+                    "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'READY_TO_PUBLISH', 'PUBLISHING', 'CANCEL_REQUESTED')",
+                    (now,),
+                )
+            else:
+                # 1. Local / unassigned / expired remote tasks cancelled before shutdown -> CANCELLED
+                db.execute(
+                    "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', "
+                    "error='任务已取消；已发布的文件保留', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? "
+                    "WHERE cancel_requested=1 AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') "
+                    "AND (assigned_node_id IS NULL OR assigned_node_id='local' OR lease_expires_at IS NULL OR lease_expires_at <= ?)",
+                    (now, now),
+                )
+                # 2. Publishing phase already finished image uploads -> return to READY_TO_PUBLISH (skip re-download)
+                db.execute(
+                    "UPDATE tasks SET status='READY_TO_PUBLISH', phase='publish', "
+                    "progress='主节点已重启，等待重新发布', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? "
+                    "WHERE status='PUBLISHING'",
+                    (now,),
+                )
+                # 3. Local / unassigned / expired remote in-flight downloads -> QUEUED
+                db.execute(
+                    "UPDATE tasks SET status='QUEUED', phase='queued', progress='正在准备重新处理', "
+                    "assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? "
+                    "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED') "
+                    "AND (assigned_node_id IS NULL OR assigned_node_id='local' OR lease_expires_at IS NULL OR lease_expires_at <= ?)",
+                    (now, now),
+                )
+                # 4. Alive remote leases get a short grace extension across master restart
+                db.execute(
+                    "UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? "
+                    "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED') "
+                    "AND assigned_node_id IS NOT NULL AND assigned_node_id != 'local' AND lease_expires_at > ?",
+                    (now + 30.0, now, now),
+                )
+                db.execute(
+                    "UPDATE nodes SET active_tasks=("
+                    "SELECT COUNT(*) FROM tasks WHERE tasks.assigned_node_id=nodes.id "
+                    "AND tasks.status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED')"
+                    "), updated_at=?",
+                    (now,),
+                )
             db.execute(
                 "UPDATE batches SET submit_state='READY', updated_at=? "
                 "WHERE submit_state='SUBMITTING'",
@@ -502,10 +593,12 @@ class Store:
             )
 
     def tasks(self, limit: int = 20, active_only: bool = False) -> list[dict]:
-        where = "WHERE status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')" if active_only else ""
+        where = "WHERE t.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')" if active_only else ""
         rows = self.connection.execute(
-            f"""SELECT t.*, m.title, m.source, m.source_id as jm_id FROM tasks t
+            f"""SELECT t.*, m.title, m.source, m.source_id as jm_id, n.name AS assigned_node_name
+                FROM tasks t
                 JOIN manga m ON m.id = t.manga_id
+                LEFT JOIN nodes n ON n.id = t.assigned_node_id
                 {where}
                 ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?""",
             (limit,),
@@ -915,8 +1008,10 @@ class Store:
             return {}
         placeholders = ",".join("?" for _ in clean_ids)
         rows = self.connection.execute(
-            f"""SELECT t.*, m.title, m.source, m.source_id as jm_id FROM tasks t
+            f"""SELECT t.*, m.title, m.source, m.source_id as jm_id, n.name AS assigned_node_name
+                FROM tasks t
                 LEFT JOIN manga m ON m.id = t.manga_id
+                LEFT JOIN nodes n ON n.id = t.assigned_node_id
                 WHERE t.id IN ({placeholders})""",
             clean_ids,
         ).fetchall()
@@ -950,7 +1045,7 @@ class Store:
         queued_tasks = sum(task_counts.get(s, 0) for s in ("QUEUED", "RETRY_WAIT", "PAUSED_DISK"))
         running_tasks = sum(
             task_counts.get(s, 0)
-            for s in ("DOWNLOADING", "UPLOADING", "PUBLISHING", "CANCEL_REQUESTED")
+            for s in ("DOWNLOADING", "UPLOADING", "READY_TO_PUBLISH", "PUBLISHING", "CANCEL_REQUESTED")
         )
         return {
             "manga_total": manga_total,
@@ -1031,6 +1126,735 @@ class Store:
             "SELECT * FROM nodes ORDER BY CASE WHEN role='master' THEN 0 ELSE 1 END, created_at ASC"
         ).fetchall()
         return [dict(r) for r in rows]
+
+    @staticmethod
+    def _hash_token(raw_token: str) -> str:
+        return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _refresh_node_active_count_tx(db, node_id: str, now: float) -> int:
+        cnt = int(
+            db.execute(
+                "SELECT COUNT(*) FROM tasks WHERE assigned_node_id=? "
+                "AND status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED')",
+                (node_id,),
+            ).fetchone()[0]
+        )
+        db.execute(
+            "UPDATE nodes SET active_tasks=?, updated_at=? WHERE id=?",
+            (cnt, now, node_id),
+        )
+        return cnt
+
+    def _reclaim_expired_leases_tx(self, db, now: float) -> int:
+        expired = db.execute(
+            "SELECT id, assigned_node_id, cancel_requested FROM tasks "
+            "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED') "
+            "AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?",
+            (now,),
+        ).fetchall()
+        if not expired:
+            return 0
+        affected_nodes: set[str] = set()
+        for row in expired:
+            if row["assigned_node_id"]:
+                affected_nodes.add(str(row["assigned_node_id"]))
+            if row["cancel_requested"]:
+                db.execute(
+                    "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', "
+                    "error='任务已取消（节点租约超时）', assigned_node_id=NULL, "
+                    "lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (now, row["id"]),
+                )
+            else:
+                db.execute(
+                    "UPDATE tasks SET status='QUEUED', phase='queued', "
+                    "progress='节点租约超时，已重新排队', assigned_node_id=NULL, "
+                    "lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (now, row["id"]),
+                )
+        for nid in affected_nodes:
+            self._refresh_node_active_count_tx(db, nid, now)
+        return len(expired)
+
+    def reclaim_expired_leases(self) -> int:
+        now = time.time()
+        with self.transaction() as db:
+            return self._reclaim_expired_leases_tx(db, now)
+
+    def create_worker_node(
+        self,
+        name: str,
+        *,
+        capabilities: list[str] | tuple[str, ...] = ALL_SOURCES,
+        node_id: str | None = None,
+        enabled: bool = True,
+        endpoint_url: str | None = None,
+        affinity_mode: str = "any",
+    ) -> tuple[dict, str]:
+        clean_name = " ".join(str(name or "").split())[:64]
+        if not clean_name:
+            raise ValueError("节点名称不能为空")
+        nid = str(node_id or f"node-{uuid.uuid4().hex[:12]}").strip()
+        if nid == "local" or not re.fullmatch(r"[A-Za-z0-9_-]{2,48}", nid):
+            raise ValueError("节点 ID 格式无效")
+        caps = [str(c).strip().lower() for c in (capabilities or ALL_SOURCES) if str(c).strip()]
+        if not caps:
+            caps = list(ALL_SOURCES)
+        invalid_caps = [c for c in caps if c not in ALL_SOURCES]
+        if invalid_caps:
+            raise ValueError(f"不支持的图源: {', '.join(invalid_caps)}")
+        caps = list(dict.fromkeys(caps))
+
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = self._hash_token(raw_token)
+        token_prefix = raw_token[:8]
+        now = time.time()
+        with self.transaction() as db:
+            if db.execute("SELECT 1 FROM nodes WHERE id=?", (nid,)).fetchone():
+                raise ValueError(f"节点 ID 已存在: {nid}")
+            db.execute(
+                """
+                INSERT INTO nodes(
+                    id, name, role, endpoint_url, token_hash, token_prefix, status,
+                    capabilities, concurrency_limit, active_tasks, last_heartbeat_at,
+                    drain_requested, enabled, affinity_mode, meta, created_at, updated_at
+                )
+                VALUES (?, ?, 'worker', ?, ?, ?, 'OFFLINE', ?, 1, 0, 0, 0, ?, ?, '{}', ?, ?)
+                """,
+                (
+                    nid,
+                    clean_name,
+                    endpoint_url,
+                    token_hash,
+                    token_prefix,
+                    json.dumps(caps, ensure_ascii=False),
+                    int(bool(enabled)),
+                    affinity_mode,
+                    now,
+                    now,
+                ),
+            )
+            row = dict(db.execute("SELECT * FROM nodes WHERE id=?", (nid,)).fetchone())
+            return row, raw_token
+
+    def rotate_node_token(self, node_id: str) -> tuple[dict, str]:
+        if node_id == "local":
+            raise ValueError("本地主节点无需接入令牌")
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = self._hash_token(raw_token)
+        token_prefix = raw_token[:8]
+        now = time.time()
+        with self.transaction() as db:
+            cur = db.execute(
+                "UPDATE nodes SET token_hash=?, token_prefix=?, updated_at=? WHERE id=? AND role='worker'",
+                (token_hash, token_prefix, now, node_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError("节点不存在")
+            row = dict(db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone())
+            return row, raw_token
+
+    def update_node_config(
+        self,
+        node_id: str,
+        *,
+        name: str | None = None,
+        capabilities: list[str] | tuple[str, ...] | None = None,
+        drain_requested: bool | None = None,
+        enabled: bool | None = None,
+        affinity_mode: str | None = None,
+    ) -> dict:
+        updates: dict[str, object] = {}
+        if name is not None:
+            clean_name = " ".join(str(name).split())[:64]
+            if not clean_name:
+                raise ValueError("节点名称不能为空")
+            updates["name"] = clean_name
+        if capabilities is not None:
+            if node_id == "local":
+                raise ValueError("本地主节点图源能力由配置文件控制")
+            caps = [str(c).strip().lower() for c in capabilities if str(c).strip()]
+            if not caps:
+                raise ValueError("至少保留一个支持的图源")
+            invalid_caps = [c for c in caps if c not in ALL_SOURCES]
+            if invalid_caps:
+                raise ValueError(f"不支持的图源: {', '.join(invalid_caps)}")
+            updates["capabilities"] = json.dumps(list(dict.fromkeys(caps)), ensure_ascii=False)
+        if drain_requested is not None:
+            updates["drain_requested"] = int(bool(drain_requested))
+        if enabled is not None:
+            updates["enabled"] = int(bool(enabled))
+        if affinity_mode is not None:
+            updates["affinity_mode"] = str(affinity_mode).strip().lower() or "any"
+
+        if not updates:
+            row = self.get_node(node_id)
+            if not row:
+                raise ValueError("节点不存在")
+            return row
+
+        updates["updated_at"] = time.time()
+        self._validate_columns(updates, _NODE_COLUMNS)
+        clause = ", ".join(f"{k}=?" for k in updates)
+        values = list(updates.values()) + [node_id]
+        with self.transaction() as db:
+            cur = db.execute(f"UPDATE nodes SET {clause} WHERE id=?", values)
+            if cur.rowcount == 0:
+                raise ValueError("节点不存在")
+            return dict(db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone())
+
+    def delete_node(self, node_id: str) -> bool:
+        if node_id == "local":
+            raise ValueError("不能删除本地主节点")
+        now = time.time()
+        with self.transaction() as db:
+            self._reclaim_expired_leases_tx(db, now)
+            node = db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not node:
+                raise ValueError("节点不存在")
+            active_cnt = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE assigned_node_id=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED')",
+                    (node_id,),
+                ).fetchone()[0]
+            )
+            if active_cnt > 0:
+                raise ValueError("该节点当前仍有正在执行的任务，请先排空或取消任务后再删除")
+            db.execute("DELETE FROM nodes WHERE id=?", (node_id,))
+            return True
+
+    def authenticate_worker_token(self, raw_token: str) -> dict | None:
+        token = (raw_token or "").strip()
+        if not token:
+            return None
+        candidate_hash = self._hash_token(token)
+        rows = self.connection.execute(
+            "SELECT * FROM nodes WHERE role='worker' AND token_hash IS NOT NULL"
+        ).fetchall()
+        matched: dict | None = None
+        for row in rows:
+            stored_hash = str(row["token_hash"] or "")
+            if hmac.compare_digest(stored_hash, candidate_hash):
+                matched = dict(row)
+        return matched
+
+    def record_node_heartbeat(
+        self,
+        node_id: str,
+        *,
+        status: str = "ONLINE",
+        worker_capabilities: list[str] | tuple[str, ...] | None = None,
+        meta: dict | None = None,
+        last_error: str | None = None,
+        active_task_id: str | None = None,
+    ) -> dict:
+        now = time.time()
+        with self.transaction() as db:
+            self._reclaim_expired_leases_tx(db, now)
+            row = db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not row:
+                raise ValueError("节点不存在")
+
+            existing_meta = self._decode_json_field(row["meta"], {})
+            if not isinstance(existing_meta, dict):
+                existing_meta = {}
+            merged_meta = dict(existing_meta)
+            if isinstance(meta, dict):
+                merged_meta.update(meta)
+            if worker_capabilities is not None:
+                clean_caps = [
+                    str(c).strip().lower()
+                    for c in worker_capabilities
+                    if str(c).strip().lower() in ALL_SOURCES
+                ]
+                merged_meta["worker_capabilities"] = list(dict.fromkeys(clean_caps))
+
+            active_cnt = self._refresh_node_active_count_tx(db, node_id, now)
+            if not row["enabled"]:
+                effective_status = "DISABLED"
+            elif row["drain_requested"]:
+                effective_status = "DRAINING"
+            elif status in {"ONLINE", "DEGRADED", "OFFLINE"}:
+                effective_status = status
+            else:
+                effective_status = "ONLINE"
+
+            update_error = row["last_error"] if last_error is None else (str(last_error)[:500] or None)
+            db.execute(
+                "UPDATE nodes SET status=?, active_tasks=?, last_heartbeat_at=?, meta=?, last_error=?, updated_at=? WHERE id=?",
+                (
+                    effective_status,
+                    active_cnt,
+                    now,
+                    json.dumps(merged_meta, ensure_ascii=False),
+                    update_error,
+                    now,
+                    node_id,
+                ),
+            )
+
+            cancel_requested = False
+            if active_task_id:
+                task_row = db.execute(
+                    "SELECT cancel_requested, assigned_node_id, status FROM tasks WHERE id=?",
+                    (active_task_id,),
+                ).fetchone()
+                if task_row and task_row["assigned_node_id"] == node_id and task_row["cancel_requested"]:
+                    cancel_requested = True
+
+            updated_node = dict(db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone())
+            updated_node["cancel_requested"] = cancel_requested
+            return updated_node
+
+    def _effective_node_capabilities(self, node_row: dict | sqlite3.Row, override_caps=None) -> set[str]:
+        admin_caps_raw = self._decode_json_field(node_row["capabilities"], list(ALL_SOURCES))
+        admin_caps = {
+            str(c).strip().lower()
+            for c in (admin_caps_raw if isinstance(admin_caps_raw, list) else ALL_SOURCES)
+            if str(c).strip().lower() in ALL_SOURCES
+        }
+        if override_caps is not None:
+            worker_caps = {
+                str(c).strip().lower()
+                for c in override_caps
+                if str(c).strip().lower() in ALL_SOURCES
+            }
+            return admin_caps & worker_caps
+        meta = self._decode_json_field(node_row["meta"], {})
+        if isinstance(meta, dict) and isinstance(meta.get("worker_capabilities"), list):
+            worker_caps = {
+                str(c).strip().lower()
+                for c in meta["worker_capabilities"]
+                if str(c).strip().lower() in ALL_SOURCES
+            }
+            return admin_caps & worker_caps
+        return admin_caps
+
+    def claim_task(
+        self,
+        node_id: str,
+        worker_capabilities: list[str] | tuple[str, ...] | None = None,
+        *,
+        lease_seconds: float = 120.0,
+        dispatch_policy: str = "affinity",
+        stale_seconds: float = 90.0,
+        affinity_grace_seconds: float = 10.0,
+    ) -> dict | None:
+        now = time.time()
+        lease_ttl = max(30.0, float(lease_seconds))
+        with self.transaction() as db:
+            self._reclaim_expired_leases_tx(db, now)
+
+            node_row = db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not node_row or not node_row["enabled"] or node_row["drain_requested"]:
+                return None
+
+            # Enforce strict per-node cap: 1 active book per node.
+            active_cnt = self._refresh_node_active_count_tx(db, node_id, now)
+            if active_cnt >= 1:
+                return None
+
+            my_caps = self._effective_node_capabilities(node_row, worker_capabilities)
+            if not my_caps:
+                return None
+
+            candidates = db.execute(
+                """
+                SELECT t.*, m.source, m.source_id AS manga_source_id, m.title AS manga_title
+                FROM tasks t
+                JOIN manga m ON m.id = t.manga_id
+                WHERE (t.status='QUEUED' OR (t.status='RETRY_WAIT' AND t.phase!='publish' AND t.next_at <= ?))
+                  AND t.assigned_node_id IS NULL
+                  AND t.cancel_requested = 0
+                ORDER BY t.created_at ASC, t.rowid ASC
+                LIMIT 100
+                """,
+                (now,),
+            ).fetchall()
+            if not candidates:
+                return None
+
+            policy = (dispatch_policy or "affinity").strip().lower()
+            specialized_online_sources: set[str] = set()
+            specialized_idle_sources: set[str] = set()
+            if policy in {"affinity", "strict"} and len(my_caps) >= len(ALL_SOURCES):
+                all_nodes = db.execute(
+                    "SELECT * FROM nodes WHERE enabled=1 AND drain_requested=0"
+                ).fetchall()
+                for peer in all_nodes:
+                    if peer["id"] == node_id:
+                        continue
+                    hb_at = float(peer["last_heartbeat_at"] or 0.0)
+                    if hb_at <= 0 or (now - hb_at) > stale_seconds:
+                        continue
+                    peer_caps = self._effective_node_capabilities(peer)
+                    if 0 < len(peer_caps) < len(ALL_SOURCES):
+                        specialized_online_sources.update(peer_caps)
+                        peer_active = int(
+                            db.execute(
+                                "SELECT COUNT(*) FROM tasks WHERE assigned_node_id=? "
+                                "AND status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED')",
+                                (peer["id"],),
+                            ).fetchone()[0]
+                        )
+                        if peer_active == 0:
+                            specialized_idle_sources.update(peer_caps)
+
+            chosen = None
+            fallback = None
+            for cand in candidates:
+                src = str(cand["source"] or "").lower()
+                if src not in my_caps:
+                    continue
+                if policy == "strict" and len(my_caps) >= len(ALL_SOURCES) and src in specialized_online_sources:
+                    continue
+                if policy == "affinity" and len(my_caps) >= len(ALL_SOURCES) and src in specialized_idle_sources:
+                    task_age = max(0.0, now - float(cand["created_at"] or now))
+                    if task_age < affinity_grace_seconds:
+                        continue
+                    if fallback is None:
+                        fallback = cand
+                    continue
+                chosen = cand
+                break
+
+            if chosen is None:
+                chosen = fallback
+            if chosen is None:
+                return None
+
+            lease_token = uuid.uuid4().hex
+            lease_expires_at = now + lease_ttl
+            node_name = str(node_row["name"] or node_id)
+            db.execute(
+                """
+                UPDATE tasks
+                SET status='DOWNLOADING',
+                    phase='download',
+                    assigned_node_id=?,
+                    lease_token=?,
+                    lease_expires_at=?,
+                    started_at=COALESCE(started_at, ?),
+                    progress=?,
+                    updated_at=?
+                WHERE id=? AND assigned_node_id IS NULL
+                  AND status IN ('QUEUED', 'RETRY_WAIT')
+                """,
+                (
+                    node_id,
+                    lease_token,
+                    lease_expires_at,
+                    now,
+                    f"已分配节点 {node_name}，准备下载",
+                    now,
+                    chosen["id"],
+                ),
+            )
+            claimed_row = db.execute(
+                "SELECT t.*, m.source, m.source_id AS jm_id, m.title FROM tasks t "
+                "JOIN manga m ON m.id = t.manga_id WHERE t.id=?",
+                (chosen["id"],),
+            ).fetchone()
+            if not claimed_row or claimed_row["lease_token"] != lease_token:
+                return None
+
+            self._refresh_node_active_count_tx(db, node_id, now)
+            chapters = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM chapters WHERE manga_id=? ORDER BY ordinal ASC, id ASC",
+                    (claimed_row["manga_id"],),
+                ).fetchall()
+            ]
+            result = dict(claimed_row)
+            result["chapters"] = chapters
+            return result
+
+    def _verify_lease_tx(self, db, task_id: str, node_id: str, lease_token: str) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if (
+            not row
+            or row["assigned_node_id"] != node_id
+            or not lease_token
+            or row["lease_token"] != lease_token
+            or row["status"] not in ACTIVE_LEASE_STATUSES
+        ):
+            raise LeaseConflictError("任务租约已失效或已被其他节点接管")
+        return row
+
+    def renew_task_lease(
+        self,
+        task_id: str,
+        node_id: str,
+        lease_token: str,
+        *,
+        lease_seconds: float = 120.0,
+        status: str | None = None,
+        phase: str | None = None,
+        progress: str | None = None,
+    ) -> dict:
+        now = time.time()
+        lease_ttl = max(30.0, float(lease_seconds))
+        with self.transaction() as db:
+            row = self._verify_lease_tx(db, task_id, node_id, lease_token)
+            lease_expires_at = now + lease_ttl
+            updates: dict[str, object] = {
+                "lease_expires_at": lease_expires_at,
+                "updated_at": now,
+            }
+            if not row["cancel_requested"]:
+                if status in {"DOWNLOADING", "UPLOADING"}:
+                    updates["status"] = status
+                if phase in {"download", "upload"}:
+                    updates["phase"] = phase
+                if progress is not None:
+                    updates["progress"] = str(progress)[:300]
+            clause = ", ".join(f"{k}=?" for k in updates)
+            db.execute(f"UPDATE tasks SET {clause} WHERE id=?", [*updates.values(), task_id])
+            db.execute(
+                "UPDATE nodes SET last_heartbeat_at=?, updated_at=? WHERE id=?",
+                (now, now, node_id),
+            )
+            return {
+                "lease_expires_at": lease_expires_at,
+                "cancel_requested": bool(row["cancel_requested"]),
+            }
+
+    def save_chapter_checkpoint(
+        self,
+        task_id: str,
+        node_id: str,
+        lease_token: str,
+        chapter_id: int,
+        *,
+        pages: list[dict] | None = None,
+        image_urls: list[str] | None = None,
+        lease_seconds: float = 120.0,
+    ) -> dict:
+        now = time.time()
+        lease_ttl = max(30.0, float(lease_seconds))
+        with self.transaction() as db:
+            row = self._verify_lease_tx(db, task_id, node_id, lease_token)
+            ch_row = db.execute(
+                "SELECT * FROM chapters WHERE id=? AND manga_id=?",
+                (chapter_id, row["manga_id"]),
+            ).fetchone()
+            if not ch_row:
+                raise ValueError("章节不属于当前任务")
+            ch_updates: dict[str, object] = {}
+            if pages is not None:
+                ch_updates["pages"] = json.dumps(pages, ensure_ascii=False)
+            if image_urls is not None:
+                ch_updates["image_urls"] = json.dumps(image_urls, ensure_ascii=False)
+            if ch_updates:
+                clause = ", ".join(f"{k}=?" for k in ch_updates)
+                db.execute(f"UPDATE chapters SET {clause} WHERE id=?", [*ch_updates.values(), chapter_id])
+            lease_expires_at = now + lease_ttl
+            db.execute(
+                "UPDATE tasks SET lease_expires_at=?, updated_at=? WHERE id=?",
+                (lease_expires_at, now, task_id),
+            )
+            db.execute(
+                "UPDATE nodes SET last_heartbeat_at=?, updated_at=? WHERE id=?",
+                (now, now, node_id),
+            )
+            return {
+                "lease_expires_at": lease_expires_at,
+                "cancel_requested": bool(row["cancel_requested"]),
+            }
+
+    def complete_task_download(
+        self,
+        task_id: str,
+        node_id: str,
+        lease_token: str,
+        chapters_payload: list[dict] | None = None,
+    ) -> dict:
+        now = time.time()
+        with self.transaction() as db:
+            row = self._verify_lease_tx(db, task_id, node_id, lease_token)
+            if row["cancel_requested"]:
+                db.execute(
+                    "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', "
+                    "error='任务已取消；已发布的文件保留', assigned_node_id=NULL, "
+                    "lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (now, task_id),
+                )
+                self._refresh_node_active_count_tx(db, node_id, now)
+                return dict(db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+
+            if chapters_payload:
+                for entry in chapters_payload:
+                    ch_id = int(entry["chapter_id"])
+                    ch_updates: dict[str, object] = {}
+                    if entry.get("pages") is not None:
+                        ch_updates["pages"] = json.dumps(entry["pages"], ensure_ascii=False)
+                    if entry.get("image_urls") is not None:
+                        ch_updates["image_urls"] = json.dumps(entry["image_urls"], ensure_ascii=False)
+                    if ch_updates:
+                        clause = ", ".join(f"{k}=?" for k in ch_updates)
+                        cur = db.execute(
+                            f"UPDATE chapters SET {clause} WHERE id=? AND manga_id=?",
+                            [*ch_updates.values(), ch_id, row["manga_id"]],
+                        )
+                        if cur.rowcount == 0:
+                            raise ValueError(f"章节 {ch_id} 不属于当前任务")
+
+            ch_rows = db.execute(
+                "SELECT id, ordinal, telegraph_url, image_urls FROM chapters WHERE manga_id=?",
+                (row["manga_id"],),
+            ).fetchall()
+            for ch in ch_rows:
+                if ch["telegraph_url"]:
+                    continue
+                urls = self._decode_json_field(ch["image_urls"], [])
+                if not urls:
+                    raise ValueError(f"第 {ch['ordinal']} 话尚未完成图片上传")
+
+            db.execute(
+                """
+                UPDATE tasks
+                SET status='READY_TO_PUBLISH',
+                    phase='publish',
+                    assigned_node_id=NULL,
+                    lease_token=NULL,
+                    lease_expires_at=NULL,
+                    uploaded_at=?,
+                    progress='图片已上传，等待主节点生成 Telegraph 并发布',
+                    updated_at=?
+                WHERE id=?
+                """,
+                (now, now, task_id),
+            )
+            self._refresh_node_active_count_tx(db, node_id, now)
+            return dict(db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+
+    def fail_task_lease(
+        self,
+        task_id: str,
+        node_id: str,
+        lease_token: str,
+        *,
+        error_code: str,
+        error: str,
+        retryable: bool = False,
+        delay: float = 0.0,
+        cancelled: bool = False,
+        retry_max_attempts: int = 3,
+        pause_on_disk_low: bool = False,
+    ) -> dict:
+        now = time.time()
+        with self.transaction() as db:
+            row = self._verify_lease_tx(db, task_id, node_id, lease_token)
+            clean_code = str(error_code or "INTERNAL")[:64]
+            clean_err = str(error or "节点执行失败")[:500]
+            attempts = int(row["attempts"] or 0) + 1
+
+            if cancelled or row["cancel_requested"] or clean_code == "CANCELLED":
+                db.execute(
+                    "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', error=?, "
+                    "assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (clean_err or "任务已取消", now, task_id),
+                )
+            elif clean_code == "DISK_LOW" and pause_on_disk_low:
+                db.execute(
+                    "UPDATE tasks SET status='PAUSED_DISK', error_code=?, error=?, "
+                    "assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (clean_code, clean_err, now, task_id),
+                )
+            elif clean_code == "DISK_LOW":
+                db.execute(
+                    "UPDATE tasks SET status='RETRY_WAIT', phase='queued', next_at=?, "
+                    "error_code=?, error=?, progress=?, assigned_node_id=NULL, "
+                    "lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (
+                        now + 5.0,
+                        clean_code,
+                        clean_err,
+                        f"节点磁盘空间不足，等待重新调度: {clean_err}"[:300],
+                        now,
+                        task_id,
+                    ),
+                )
+            elif retryable and attempts < retry_max_attempts:
+                wait_sec = max(float(delay or 0.0), float(min(300, 2**attempts)))
+                db.execute(
+                    "UPDATE tasks SET status='RETRY_WAIT', phase='queued', attempts=?, next_at=?, "
+                    "error_code=?, error=?, progress=?, assigned_node_id=NULL, "
+                    "lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (
+                        attempts,
+                        now + wait_sec,
+                        clean_code,
+                        clean_err,
+                        f"重试等待中 (第 {attempts}/{retry_max_attempts} 次): {clean_err}"[:300],
+                        now,
+                        task_id,
+                    ),
+                )
+            else:
+                db.execute(
+                    "UPDATE tasks SET status='FAILED', error_code=?, error=?, "
+                    "assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    (clean_code, clean_err, now, task_id),
+                )
+
+            if not (cancelled or row["cancel_requested"] or clean_code == "CANCELLED"):
+                db.execute(
+                    "UPDATE nodes SET last_error=?, updated_at=? WHERE id=?",
+                    (f"[{clean_code}] {clean_err}"[:500], now, node_id),
+                )
+            self._refresh_node_active_count_tx(db, node_id, now)
+            return dict(db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+
+    def claim_publish_task(self) -> dict | None:
+        now = time.time()
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM tasks WHERE (status='READY_TO_PUBLISH' "
+                "OR (status='RETRY_WAIT' AND phase='publish' AND next_at <= ?)) "
+                "AND cancel_requested=0 "
+                "ORDER BY COALESCE(uploaded_at, updated_at) ASC, rowid ASC LIMIT 1",
+                (now,),
+            ).fetchone()
+            if not row:
+                return None
+            db.execute(
+                "UPDATE tasks SET status='PUBLISHING', phase='publish', "
+                "progress='正在生成 Telegraph 页面并发布到频道', updated_at=? "
+                "WHERE id=? AND (status='READY_TO_PUBLISH' OR status='RETRY_WAIT')",
+                (now, row["id"]),
+            )
+            return dict(db.execute("SELECT * FROM tasks WHERE id=?", (row["id"],)).fetchone())
+
+    def get_node_active_tasks(self) -> dict[str, dict]:
+        rows = self.connection.execute(
+            """
+            SELECT t.id, t.assigned_node_id, t.status, t.progress, t.snapshot,
+                   m.title, m.source, m.source_id
+            FROM tasks t
+            LEFT JOIN manga m ON m.id = t.manga_id
+            WHERE t.assigned_node_id IS NOT NULL
+              AND t.status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED')
+            ORDER BY t.updated_at DESC
+            """
+        ).fetchall()
+        result: dict[str, dict] = {}
+        for row in rows:
+            nid = str(row["assigned_node_id"])
+            if nid in result:
+                continue
+            snap = self._decode_json_field(row["snapshot"], {})
+            result[nid] = {
+                "id": row["id"],
+                "status": row["status"],
+                "progress": row["progress"] or "",
+                "title": str(row["title"] or snap.get("title") or "")[:120],
+                "source": str(row["source"] or snap.get("source") or ""),
+                "source_id": str(row["source_id"] or snap.get("source_id") or ""),
+            }
+        return result
 
     def search_manga(
         self,

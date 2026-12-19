@@ -23,8 +23,13 @@ from hentai_telegram.bot.presentation import (
     format_library_summary,
 )
 from hentai_telegram.db.store import _SOURCE_ALIASES, Store
-from hentai_telegram.domain.errors import JobError, SubmissionSkippedError
-from hentai_telegram.domain.models import GALLERY_SOURCES, manga_display_id, normalize_tags
+from hentai_telegram.domain.errors import JobError, LeaseConflictError, SubmissionSkippedError
+from hentai_telegram.domain.models import (
+    GALLERY_SOURCES,
+    manga_display_id,
+    manga_storage_id,
+    normalize_tags,
+)
 from hentai_telegram.providers.reference import (
     GALLERY_ID,
     parse_gallery_reference,
@@ -32,7 +37,8 @@ from hentai_telegram.providers.reference import (
 )
 from hentai_telegram.services.channel_push import channel_post_link
 from hentai_telegram.services.tasks import sync_library_to_r2
-from hentai_telegram.web.auth import TG_SESSION_KEY, USER_ID_KEY
+from hentai_telegram.web.auth import TG_SESSION_KEY, USER_ID_KEY, WORKER_NODE_KEY
+from hentai_telegram.workers.pipeline import ImagePolicy
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +153,7 @@ def _format_task_summary(task: dict, channel_id: str) -> dict[str, Any]:
         "channel_message_id": c_msg_id,
         "channel_link": c_link,
         "assigned_node_id": task.get("assigned_node_id"),
+        "assigned_node_name": task.get("assigned_node_name"),
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
     }
@@ -221,6 +228,8 @@ def _serialize_batch(batch: dict, store: Store, channel_id: str) -> dict[str, An
             "reason": entry.get("reason", ""),
             "task_id": task_id,
             "task_status": task_status,
+            "assigned_node_id": (task or {}).get("assigned_node_id"),
+            "assigned_node_name": (task or {}).get("assigned_node_name"),
             "progress": (task or {}).get("progress") or "",
             "error": (task or {}).get("error") or "",
             "channel_link": c_link,
@@ -344,7 +353,7 @@ class MiniAppHandlers:
             "git_revision": revision,
             "max_batch_items": MAX_BATCH_ITEMS,
             "features": {
-                "multi_node": False,
+                "multi_node": bool(getattr(self.settings, "multi_node_enabled", False)),
                 "metadata_edit": True,
             },
         })
@@ -756,6 +765,78 @@ class MiniAppHandlers:
         payload = await self.node_inspector.list_nodes_payload()
         return _json_ok(payload)
 
+    async def create_node(self, request: web.Request) -> web.Response:
+        body = await _read_json(request)
+        name = str(body.get("name") or "").strip()
+        raw_caps = body.get("capabilities")
+        if raw_caps is not None and not isinstance(raw_caps, list):
+            return _json_error("capabilities 必须是数组", status=400)
+        try:
+            row, raw_token = self.store.create_worker_node(
+                name,
+                capabilities=raw_caps if raw_caps else ("jmcomic", "exhentai", "ehentai", "nhentai"),
+            )
+        except ValueError as exc:
+            return _json_error(str(exc), status=400)
+        return _json_ok(
+            {
+                "node": self.node_inspector.format_worker_node(row),
+                "token": raw_token,
+            },
+            status=201,
+        )
+
+    async def update_node(self, request: web.Request) -> web.Response:
+        node_id = request.match_info["node_id"]
+        if node_id == "local":
+            await self.node_inspector.collect_local_snapshot()
+        body = await _read_json(request)
+        raw_caps = body.get("capabilities") if "capabilities" in body else None
+        if raw_caps is not None and not isinstance(raw_caps, list):
+            return _json_error("capabilities 必须是数组", status=400)
+        try:
+            row = self.store.update_node_config(
+                node_id,
+                name=body.get("name") if "name" in body else None,
+                capabilities=raw_caps,
+                drain_requested=bool(body["drain_requested"]) if "drain_requested" in body else None,
+                enabled=bool(body["enabled"]) if "enabled" in body else None,
+                affinity_mode=body.get("affinity_mode") if "affinity_mode" in body else None,
+            )
+        except ValueError as exc:
+            status = 404 if "不存在" in str(exc) else 400
+            return _json_error(str(exc), status=status)
+
+        if node_id == "local":
+            node_payload = await self.node_inspector.collect_local_snapshot()
+        else:
+            node_payload = self.node_inspector.format_worker_node(
+                row,
+                self.store.get_node_active_tasks(),
+            )
+        return _json_ok({"node": node_payload})
+
+    async def rotate_node_token(self, request: web.Request) -> web.Response:
+        node_id = request.match_info["node_id"]
+        try:
+            row, raw_token = self.store.rotate_node_token(node_id)
+        except ValueError as exc:
+            status = 404 if "不存在" in str(exc) else 400
+            return _json_error(str(exc), status=status)
+        return _json_ok({
+            "node": self.node_inspector.format_worker_node(row, self.store.get_node_active_tasks()),
+            "token": raw_token,
+        })
+
+    async def delete_node(self, request: web.Request) -> web.Response:
+        node_id = request.match_info["node_id"]
+        try:
+            self.store.delete_node(node_id)
+        except ValueError as exc:
+            status = 404 if "不存在" in str(exc) else 400
+            return _json_error(str(exc), status=status)
+        return _json_ok({"deleted": True, "node_id": node_id})
+
     async def run_node_probes(self, request: web.Request) -> web.Response:
         body = await _read_json(request)
         force = bool(body.get("force", True))
@@ -1129,3 +1210,299 @@ class MiniAppHandlers:
         if not job:
             return _json_error("作业不存在或已过期", status=404, code="NOT_FOUND")
         return _json_ok(job)
+
+
+def _validate_image_urls(raw_urls: Any) -> list[str]:
+    if not isinstance(raw_urls, list) or not raw_urls:
+        raise ValueError("image_urls 必须是非空 URL 列表")
+    if len(raw_urls) > 5000:
+        raise ValueError("单章节 image_urls 数量超出上限")
+    cleaned: list[str] = []
+    for raw in raw_urls:
+        if not isinstance(raw, str):
+            raise TypeError("image_urls 必须全为字符串")
+        url = raw.strip()
+        if (
+            not url
+            or len(url) > 2048
+            or re.search(r"[\s\x00-\x1f\x7f]", url)
+            or not url.startswith(("http://", "https://"))
+        ):
+            raise ValueError(f"无效的图片 URL: {url[:80]}")
+        cleaned.append(url)
+    return cleaned
+
+
+class WorkerApiHandlers:
+    """Pull-based multi-node worker protocol handlers authenticated via Bearer token."""
+
+    def __init__(self, *, settings, store: Store, s3_client=None):
+        self.settings = settings
+        self.store = store
+        self.s3_client = s3_client
+
+    async def heartbeat(self, request: web.Request) -> web.Response:
+        node = request[WORKER_NODE_KEY]
+        body = await _read_json(request)
+        status = str(body.get("status") or "ONLINE").strip().upper()
+        caps = body.get("capabilities") if isinstance(body.get("capabilities"), list) else None
+        meta = body.get("meta") if isinstance(body.get("meta"), dict) else None
+        last_error = body.get("last_error") if "last_error" in body else None
+        active_task_id = str(body.get("active_task_id") or "").strip() or None
+        updated = self.store.record_node_heartbeat(
+            node["id"],
+            status=status,
+            worker_capabilities=caps,
+            meta=meta,
+            last_error=last_error,
+            active_task_id=active_task_id,
+        )
+        return _json_ok({
+            "node_id": updated["id"],
+            "status": updated["status"],
+            "drain_requested": bool(updated.get("drain_requested", 0)),
+            "enabled": bool(updated.get("enabled", 1)),
+            "cancel_requested": bool(updated.get("cancel_requested", False)),
+            "lease_seconds": int(getattr(self.settings, "node_lease_seconds", 120)),
+            "heartbeat_interval": int(getattr(self.settings, "node_heartbeat_interval", 20)),
+        })
+
+    async def claim_task(self, request: web.Request) -> web.Response:
+        node = request[WORKER_NODE_KEY]
+        if not getattr(self.settings, "multi_node_enabled", False):
+            return web.Response(status=204)
+        body = await _read_json(request)
+        caps = body.get("capabilities") if isinstance(body.get("capabilities"), list) else None
+        if caps is not None or isinstance(body.get("meta"), dict):
+            self.store.record_node_heartbeat(
+                node["id"],
+                status="ONLINE",
+                worker_capabilities=caps,
+                meta=body.get("meta") if isinstance(body.get("meta"), dict) else None,
+            )
+        task = self.store.claim_task(
+            node["id"],
+            worker_capabilities=caps,
+            lease_seconds=float(getattr(self.settings, "node_lease_seconds", 120)),
+            dispatch_policy=str(getattr(self.settings, "node_dispatch_policy", "affinity")),
+        )
+        if task is None:
+            return web.Response(status=204)
+
+        snap = self.store._decode_json_field(task.get("snapshot"), {})
+        chapters = []
+        for ch in task.get("chapters", []):
+            chapters.append({
+                "id": ch["id"],
+                "source_id": ch["source_id"],
+                "ordinal": ch["ordinal"],
+                "title": ch["title"],
+                "pages": self.store._decode_json_field(ch.get("pages"), None),
+                "image_urls": self.store._decode_json_field(ch.get("image_urls"), None),
+                "telegraph_url": ch.get("telegraph_url"),
+            })
+
+        s3_ready = bool(self.s3_client and self.s3_client.is_configured())
+        storage_cfg = (
+            {"mode": "presigned_s3"}
+            if s3_ready
+            else {"mode": "http", "upload_url": self.settings.telegraph_upload_url}
+        )
+        source = str(task.get("source") or snap.get("source") or "jmcomic")
+        source_id = str(task.get("jm_id") or snap.get("source_id") or "")
+        return _json_ok({
+            "task": {
+                "id": task["id"],
+                "manga_id": task["manga_id"],
+                "source": source,
+                "source_id": source_id,
+                "display_id": manga_display_id(source, source_id) if source_id else "",
+                "snapshot": snap,
+                "attempts": int(task.get("attempts") or 0),
+                "lease_token": task["lease_token"],
+                "lease_expires_at": task["lease_expires_at"],
+            },
+            "chapters": chapters,
+            "policy": ImagePolicy.from_settings(self.settings).to_dict(),
+            "storage": storage_cfg,
+            "lease_seconds": int(getattr(self.settings, "node_lease_seconds", 120)),
+            "heartbeat_interval": int(getattr(self.settings, "node_heartbeat_interval", 20)),
+        })
+
+    async def task_progress(self, request: web.Request) -> web.Response:
+        node = request[WORKER_NODE_KEY]
+        task_id = request.match_info["task_id"]
+        body = await _read_json(request)
+        lease_token = str(body.get("lease_token") or "").strip()
+        try:
+            res = self.store.renew_task_lease(
+                task_id,
+                node["id"],
+                lease_token,
+                lease_seconds=float(getattr(self.settings, "node_lease_seconds", 120)),
+                status=body.get("status"),
+                phase=body.get("phase"),
+                progress=body.get("progress"),
+            )
+        except LeaseConflictError as exc:
+            return _json_error(str(exc), status=409, code="LEASE_CONFLICT")
+        return _json_ok(res)
+
+    async def chapter_checkpoint(self, request: web.Request) -> web.Response:
+        node = request[WORKER_NODE_KEY]
+        task_id = request.match_info["task_id"]
+        try:
+            chapter_id = int(request.match_info["chapter_id"])
+        except ValueError:
+            return _json_error("chapter_id 必须是整数", status=400)
+        body = await _read_json(request)
+        lease_token = str(body.get("lease_token") or "").strip()
+
+        pages = body.get("pages") if "pages" in body else None
+        if pages is not None and not isinstance(pages, list):
+            return _json_error("pages 必须是数组", status=400)
+
+        image_urls = None
+        if "image_urls" in body and body["image_urls"] is not None:
+            try:
+                image_urls = _validate_image_urls(body["image_urls"])
+            except (TypeError, ValueError) as exc:
+                return _json_error(str(exc), status=400)
+
+        try:
+            res = self.store.save_chapter_checkpoint(
+                task_id,
+                node["id"],
+                lease_token,
+                chapter_id,
+                pages=pages,
+                image_urls=image_urls,
+                lease_seconds=float(getattr(self.settings, "node_lease_seconds", 120)),
+            )
+        except LeaseConflictError as exc:
+            return _json_error(str(exc), status=409, code="LEASE_CONFLICT")
+        except ValueError as exc:
+            return _json_error(str(exc), status=400)
+        return _json_ok(res)
+
+    async def complete_task(self, request: web.Request) -> web.Response:
+        node = request[WORKER_NODE_KEY]
+        task_id = request.match_info["task_id"]
+        body = await _read_json(request)
+        lease_token = str(body.get("lease_token") or "").strip()
+        raw_chapters = body.get("chapters")
+        validated_chapters: list[dict[str, Any]] | None = None
+        if raw_chapters is not None:
+            if not isinstance(raw_chapters, list):
+                return _json_error("chapters 必须是数组", status=400)
+            validated_chapters = []
+            for entry in raw_chapters:
+                if not isinstance(entry, dict) or "chapter_id" not in entry:
+                    return _json_error("chapters 条目格式无效", status=400)
+                item: dict[str, Any] = {"chapter_id": int(entry["chapter_id"])}
+                if entry.get("pages") is not None:
+                    if not isinstance(entry["pages"], list):
+                        return _json_error("pages 必须是数组", status=400)
+                    item["pages"] = entry["pages"]
+                if entry.get("image_urls") is not None:
+                    try:
+                        item["image_urls"] = _validate_image_urls(entry["image_urls"])
+                    except (TypeError, ValueError) as exc:
+                        return _json_error(str(exc), status=400)
+                validated_chapters.append(item)
+
+        try:
+            task = self.store.complete_task_download(
+                task_id,
+                node["id"],
+                lease_token,
+                chapters_payload=validated_chapters,
+            )
+        except LeaseConflictError as exc:
+            return _json_error(str(exc), status=409, code="LEASE_CONFLICT")
+        except ValueError as exc:
+            return _json_error(str(exc), status=400)
+
+        return _json_ok({"task_id": task["id"], "status": task["status"]})
+
+    async def fail_task(self, request: web.Request) -> web.Response:
+        node = request[WORKER_NODE_KEY]
+        task_id = request.match_info["task_id"]
+        body = await _read_json(request)
+        lease_token = str(body.get("lease_token") or "").strip()
+        try:
+            task = self.store.fail_task_lease(
+                task_id,
+                node["id"],
+                lease_token,
+                error_code=str(body.get("error_code") or "WORKER_ERROR"),
+                error=str(body.get("error") or "工作节点下载失败"),
+                retryable=bool(body.get("retryable", False)),
+                delay=float(body.get("delay") or 0.0),
+                cancelled=bool(body.get("cancelled", False)),
+                retry_max_attempts=int(getattr(self.settings, "retry_max_attempts", 3)),
+            )
+        except LeaseConflictError as exc:
+            return _json_error(str(exc), status=409, code="LEASE_CONFLICT")
+        return _json_ok({"task_id": task["id"], "status": task["status"]})
+
+    async def presign_upload(self, request: web.Request) -> web.Response:
+        node = request[WORKER_NODE_KEY]
+        if not self.s3_client or not self.s3_client.is_configured():
+            return _json_error("Master 未配置 S3/R2 对象存储", status=400, code="S3_NOT_CONFIGURED")
+
+        body = await _read_json(request)
+        task_id = str(body.get("task_id") or "").strip()
+        lease_token = str(body.get("lease_token") or "").strip()
+        task = self.store.get(task_id)
+        if (
+            not task
+            or task.get("assigned_node_id") != node["id"]
+            or not lease_token
+            or task.get("lease_token") != lease_token
+            or task.get("status") not in {"DOWNLOADING", "UPLOADING", "CANCEL_REQUESTED"}
+        ):
+            return _json_error("任务租约已失效或不存在", status=409, code="LEASE_CONFLICT")
+
+        snap = self.store._decode_json_field(task.get("snapshot"), {})
+        source = str(snap.get("source") or "jmcomic")
+        source_id = str(snap.get("source_id") or "")
+        if not source_id:
+            return _json_error("任务缺少有效 source_id", status=400)
+        storage_id = manga_storage_id(source, source_id)
+        version = re.sub(r"[^A-Za-z0-9_-]", "", lease_token)[:8] or "v1"
+
+        raw_items = body.get("items")
+        if raw_items is None:
+            raw_items = [body]
+        if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 100:
+            return _json_error("items 必须是 1-100 条上传请求", status=400)
+
+        results: list[dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                return _json_error("presign 条目格式无效", status=400)
+            try:
+                ordinal = int(entry["chapter_ordinal"])
+                page_token = entry["page_token"]
+                if isinstance(page_token, bool):
+                    raise TypeError("invalid page_token")
+                ext = str(entry.get("ext") or ".webp").strip().lower()
+                if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+                    raise ValueError(f"不支持的图片扩展名: {ext}")
+                key = self.s3_client.build_key(
+                    storage_id,
+                    ordinal,
+                    page_token,
+                    ext,
+                    version=version,
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                return _json_error(f"预签名参数无效: {exc}", status=400)
+
+            signed = await self.s3_client.generate_presigned_put(key, ext)
+            results.append(signed)
+
+        if "items" in body:
+            return _json_ok({"items": results})
+        return _json_ok(results[0])

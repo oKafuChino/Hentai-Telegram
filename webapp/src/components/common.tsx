@@ -21,6 +21,7 @@ const STATUS_MAP: Record<string, { text: string; tone: string }> = {
   QUEUED: { text: "排队中", tone: "badge-muted" },
   DOWNLOADING: { text: "下载中", tone: "badge-info" },
   UPLOADING: { text: "上传中", tone: "badge-info" },
+  READY_TO_PUBLISH: { text: "待发布", tone: "badge-info" },
   PUBLISHING: { text: "发布中", tone: "badge-info" },
   COMPLETED: { text: "已完成", tone: "badge-ok" },
   RETRY_WAIT: { text: "等待重试", tone: "badge-warn" },

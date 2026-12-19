@@ -13,6 +13,46 @@ def _int(name: str, default: int) -> int:
     return default if value in (None, "") else int(value)
 
 
+def _bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in {"true", "1", "yes"}
+
+
+_WORKER_SOURCE_ALIASES = {
+    "jm": "jmcomic",
+    "jmcomic": "jmcomic",
+    "ex": "exhentai",
+    "exhentai": "exhentai",
+    "eh": "ehentai",
+    "ehentai": "ehentai",
+    "nh": "nhentai",
+    "nhentai": "nhentai",
+}
+VALID_WORKER_SOURCES = ("jmcomic", "exhentai", "ehentai", "nhentai")
+VALID_DISPATCH_POLICIES = frozenset({"affinity", "strict", "fifo"})
+
+
+def normalize_worker_sources(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    if raw is None:
+        return VALID_WORKER_SOURCES
+    if isinstance(raw, str):
+        items = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    else:
+        items = [str(part).strip().lower() for part in raw if str(part).strip()]
+    if not items:
+        return VALID_WORKER_SOURCES
+    result: list[str] = []
+    for item in items:
+        mapped = _WORKER_SOURCE_ALIASES.get(item)
+        if not mapped:
+            raise ValueError(f"不支持的图源能力: {item}")
+        if mapped not in result:
+            result.append(mapped)
+    return tuple(result)
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     telegram_bot_token: str = field(repr=False)
@@ -70,6 +110,12 @@ class Settings:
     miniapp_public_url: str = ""
     miniapp_init_data_ttl: int = 86400
     miniapp_send_bot_notifications: bool = True
+    multi_node_enabled: bool = False
+    local_worker_enabled: bool = True
+    worker_api_enabled: bool = False
+    node_lease_seconds: int = 120
+    node_heartbeat_interval: int = 20
+    node_dispatch_policy: str = "affinity"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -180,6 +226,14 @@ class Settings:
         miniapp_send_bot_notifications = (
             os.getenv("MINIAPP_SEND_BOT_NOTIFICATIONS", "true").lower() in {"true", "1", "yes"}
         )
+        multi_node_enabled = _bool("MULTI_NODE_ENABLED", False)
+        local_worker_enabled = _bool("LOCAL_WORKER_ENABLED", True)
+        worker_api_enabled = _bool("WORKER_API_ENABLED", multi_node_enabled)
+        node_lease_seconds = _int("NODE_LEASE_SECONDS", 120)
+        node_heartbeat_interval = _int("NODE_HEARTBEAT_INTERVAL", 20)
+        node_dispatch_policy = (
+            os.getenv("NODE_DISPATCH_POLICY", "affinity").strip().lower() or "affinity"
+        )
 
         return cls(
             telegram_bot_token=token,
@@ -237,6 +291,12 @@ class Settings:
             miniapp_public_url=miniapp_public_url,
             miniapp_init_data_ttl=miniapp_init_data_ttl,
             miniapp_send_bot_notifications=miniapp_send_bot_notifications,
+            multi_node_enabled=multi_node_enabled,
+            local_worker_enabled=local_worker_enabled,
+            worker_api_enabled=worker_api_enabled,
+            node_lease_seconds=node_lease_seconds,
+            node_heartbeat_interval=node_heartbeat_interval,
+            node_dispatch_policy=node_dispatch_policy,
         )
 
     def __post_init__(self):
@@ -272,3 +332,157 @@ class Settings:
             raise ValueError("telegraph_publish_delay 不能为负数")
         if self.instant_view_prewarm_delay < 0:
             raise ValueError("instant_view_prewarm_delay 不能为负数")
+        if self.node_lease_seconds < 30:
+            raise ValueError("NODE_LEASE_SECONDS 不能小于 30")
+        if self.node_heartbeat_interval < 5 or self.node_heartbeat_interval >= self.node_lease_seconds:
+            raise ValueError("NODE_HEARTBEAT_INTERVAL 必须在 5 到 NODE_LEASE_SECONDS 之间")
+        if self.node_dispatch_policy not in VALID_DISPATCH_POLICIES:
+            raise ValueError("NODE_DISPATCH_POLICY 必须是 affinity、strict 或 fifo")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerNodeSettings:
+    master_url: str
+    worker_token: str = field(repr=False)
+    storage_root: str = "./data/worker-storage"
+    capabilities: tuple[str, ...] = VALID_WORKER_SOURCES
+    download_concurrency: int = 2
+    operation_timeout: int = 300
+    provider_command: str = ""
+    provider_domains: tuple[str, ...] = ()
+    exhentai_cookie: str = field(default="", repr=False)
+    nhentai_api_key: str = field(default="", repr=False)
+    disk_space_check_enabled: bool = False
+    min_free_space_gb: int = 2
+    heartbeat_interval: int = 20
+    poll_interval: float = 3.0
+    max_page_bytes: int = 30 * 1024 * 1024
+    max_pixels: int = 50_000_000
+    max_chapter_pages: int = 2000
+    max_task_bytes: int = 10 * 1024**3
+    telegraph_upload_url: str = "https://catbox.moe/user/api.php"
+    catbox_userhash: str = field(default="", repr=False)
+    s3_endpoint_url: str = ""
+    s3_bucket_name: str = ""
+    s3_access_key_id: str = field(default="", repr=False)
+    s3_secret_access_key: str = field(default="", repr=False)
+    s3_public_url: str = ""
+    s3_region_name: str = "auto"
+    s3_key_prefix: str = "manga/"
+
+    @classmethod
+    def from_env(cls) -> WorkerNodeSettings:
+        master_url = os.getenv("MASTER_URL", "").strip().rstrip("/")
+        worker_token = os.getenv("WORKER_TOKEN", "").strip()
+        if not master_url:
+            raise ValueError("MASTER_URL 必须配置（Master 节点的 HTTP/HTTPS 地址）")
+        parsed = urlsplit(master_url)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError("MASTER_URL 必须是合法的 http:// 或 https:// 地址")
+        if not worker_token:
+            raise ValueError("WORKER_TOKEN 必须配置")
+
+        capabilities = normalize_worker_sources(os.getenv("WORKER_SOURCES", ""))
+        raw_upload = os.getenv("TELEGRAPH_UPLOAD_URL", "").strip()
+        if not raw_upload or raw_upload.rstrip("/") == "https://telegra.ph/upload":
+            upload_url = "https://catbox.moe/user/api.php"
+        else:
+            upload_url = raw_upload
+
+        r2_acc = os.getenv("R2_ACCOUNT_ID", "").strip()
+        r2_default_ep = f"https://{r2_acc}.r2.cloudflarestorage.com" if r2_acc else ""
+        s3_endpoint = (
+            os.getenv("S3_ENDPOINT_URL")
+            or os.getenv("R2_ENDPOINT_URL")
+            or os.getenv("B2_ENDPOINT_URL")
+            or r2_default_ep
+        ).strip()
+        s3_bucket = (
+            os.getenv("S3_BUCKET_NAME")
+            or os.getenv("R2_BUCKET_NAME")
+            or os.getenv("B2_BUCKET_NAME")
+            or ""
+        ).strip()
+        s3_key_id = (
+            os.getenv("S3_ACCESS_KEY_ID")
+            or os.getenv("R2_ACCESS_KEY_ID")
+            or os.getenv("B2_KEY_ID")
+            or ""
+        ).strip()
+        s3_secret = (
+            os.getenv("S3_SECRET_ACCESS_KEY")
+            or os.getenv("R2_SECRET_ACCESS_KEY")
+            or os.getenv("B2_APPLICATION_KEY")
+            or ""
+        ).strip()
+        s3_public = (
+            os.getenv("S3_PUBLIC_URL")
+            or os.getenv("R2_PUBLIC_URL")
+            or os.getenv("R2_CUSTOM_DOMAIN")
+            or os.getenv("B2_PUBLIC_URL")
+            or ""
+        ).strip()
+        s3_region = (
+            os.getenv("S3_REGION_NAME")
+            or os.getenv("R2_REGION_NAME")
+            or os.getenv("B2_REGION_NAME")
+            or "auto"
+        ).strip() or "auto"
+        s3_prefix = (
+            os.getenv("S3_KEY_PREFIX")
+            or os.getenv("R2_KEY_PREFIX")
+            or "manga/"
+        ).strip()
+
+        try:
+            poll_interval = float(os.getenv("WORKER_POLL_INTERVAL", "3.0"))
+        except ValueError:
+            poll_interval = 3.0
+
+        return cls(
+            master_url=master_url,
+            worker_token=worker_token,
+            storage_root=os.getenv("STORAGE_ROOT", "./data/worker-storage"),
+            capabilities=capabilities,
+            download_concurrency=_int("DOWNLOAD_CONCURRENCY", 2),
+            operation_timeout=_int("OPERATION_TIMEOUT", 300),
+            provider_command=os.getenv("PROVIDER_COMMAND")
+            or json.dumps([sys.executable, "-m", "hentai_telegram.providers.jm_adapter"]),
+            provider_domains=tuple(
+                x.strip().lower() for x in os.getenv("PROVIDER_DOMAINS", "").split(",") if x.strip()
+            ),
+            exhentai_cookie=os.getenv("EXHENTAI_COOKIE", "").strip(),
+            nhentai_api_key=os.getenv("NHENTAI_API_KEY", "").strip(),
+            disk_space_check_enabled=_bool("DISK_SPACE_CHECK_ENABLED", False),
+            min_free_space_gb=_int("MIN_FREE_SPACE_GB", 2),
+            heartbeat_interval=_int("NODE_HEARTBEAT_INTERVAL", 20),
+            poll_interval=max(1.0, min(poll_interval, 60.0)),
+            max_page_bytes=_int("MAX_PAGE_BYTES", 30 * 1024 * 1024),
+            max_pixels=_int("MAX_PIXELS", 50_000_000),
+            max_chapter_pages=_int("MAX_CHAPTER_PAGES", 2000),
+            max_task_bytes=_int("MAX_TASK_BYTES", 10 * 1024**3),
+            telegraph_upload_url=upload_url,
+            catbox_userhash=os.getenv("CATBOX_USERHASH", "").strip(),
+            s3_endpoint_url=s3_endpoint,
+            s3_bucket_name=s3_bucket,
+            s3_access_key_id=s3_key_id,
+            s3_secret_access_key=s3_secret,
+            s3_public_url=s3_public,
+            s3_region_name=s3_region,
+            s3_key_prefix=s3_prefix,
+        )
+
+    def __post_init__(self):
+        if self.download_concurrency <= 0:
+            raise ValueError("download_concurrency 必须为正整数")
+        if self.operation_timeout <= 0:
+            raise ValueError("operation_timeout 必须为正整数")
+        if self.heartbeat_interval < 5:
+            raise ValueError("NODE_HEARTBEAT_INTERVAL 不能小于 5")
+        if self.min_free_space_gb < 0:
+            raise ValueError("MIN_FREE_SPACE_GB 不能为负数")
