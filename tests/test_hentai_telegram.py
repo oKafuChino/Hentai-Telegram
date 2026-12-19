@@ -494,6 +494,37 @@ class TestHentaiTelegram(unittest.IsolatedAsyncioTestCase):
         caption = bot.send_message.call_args.kwargs["text"]
         self.assertIn('📖 来源:<a href="https://18comic.vip/album/12345/">JMComic</a>', caption)
 
+    async def test_channel_publisher_prefixes_each_tag_with_hash(self):
+        bot = AsyncMock()
+        publisher = ChannelPublisher(bot, "@test_channel")
+
+        manga = Manga(
+            "jmcomic",
+            "12345",
+            "测试漫画",
+            tags=("同人", "#全彩", "full color", " ", "#", "全彩", "A&B"),
+        )
+        await publisher.publish(manga, [])
+        caption = bot.send_message.call_args.kwargs["text"]
+        self.assertIn("🏷 标签：#同人 #全彩 #full_color #A&amp;B", caption)
+
+        # Empty / punctuation-only tags fall back to default without #
+        bot.reset_mock()
+        empty_manga = Manga("jmcomic", "12345", "测试漫画", tags=("", "  ", "#"))
+        await publisher.publish(empty_manga, [])
+        empty_caption = bot.send_message.call_args.kwargs["text"]
+        self.assertIn("🏷 标签：无", empty_caption)
+
+        # More than 15 tags or very long tag lists stay bounded cleanly on whole-tag boundaries
+        bot.reset_mock()
+        many_tags = tuple(f"tag{i}" for i in range(20))
+        many_manga = Manga("jmcomic", "12345", "测试漫画", tags=many_tags)
+        await publisher.publish(many_manga, [])
+        many_caption = bot.send_message.call_args.kwargs["text"]
+        self.assertIn("#tag0", many_caption)
+        self.assertIn("#tag14", many_caption)
+        self.assertNotIn("#tag15", many_caption)
+
     def test_task_service_authorize_fails_closed(self):
         # Empty whitelist fails closed
         svc_empty = TaskService(self.store, self.provider, allowed_user_ids=frozenset())

@@ -89,12 +89,13 @@ class TestPipelineModules(unittest.TestCase):
                 title="测试漫画",
                 chapter_num="1",
                 telegraph_urls=["https://telegra.ph/test-1"],
-                tags=["测试"],
+                tags=["测试", "#全彩", "full color", " "],
             )
         )
         mock_bot.send_message.assert_called_once()
         _args, kwargs = mock_bot.send_message.call_args
         self.assertEqual(kwargs["chat_id"], "-1002222")
+        self.assertIn("🏷 <b>标签</b>: #测试 #全彩 #full_color", kwargs["text"])
         self.assertIn("link_preview_options", kwargs)
         self.assertEqual(kwargs["link_preview_options"].url, "https://telegra.ph/test-1")
         self.assertTrue(kwargs["link_preview_options"].show_above_text)

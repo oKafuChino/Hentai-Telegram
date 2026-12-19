@@ -57,9 +57,18 @@ class TelegramNotifier:
         ]
 
         if tags:
-            valid_tags = [t.strip() for t in tags if t and t.strip()][:15]
+            valid_tags: list[str] = []
+            seen_tags: set[str] = set()
+            for raw_tag in tags:
+                clean_tag = "_".join(str(raw_tag or "").strip().lstrip("#").split())
+                if not clean_tag or clean_tag in seen_tags:
+                    continue
+                seen_tags.add(clean_tag)
+                valid_tags.append(clean_tag[:40])
+                if len(valid_tags) >= 15:
+                    break
             if valid_tags:
-                tag_str = " ".join(f"#{html.escape(t[:40])}" for t in valid_tags)
+                tag_str = " ".join(f"#{html.escape(t)}" for t in valid_tags)
                 lines.append(f"🏷 <b>标签</b>: {tag_str}")
 
         lines.append("")

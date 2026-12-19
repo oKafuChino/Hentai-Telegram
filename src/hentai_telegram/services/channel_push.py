@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Sequence
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,34 @@ def _bound_text(value: str, limit: int, default: str = "未知") -> str:
     if len(clean) > limit:
         return clean[: limit - 1] + "…"
     return clean
+
+
+def _format_tags(tags: Sequence[str], *, limit: int = 15, max_len: int = 250) -> str:
+    formatted: list[str] = []
+    seen: set[str] = set()
+    for raw_tag in tags:
+        clean = "_".join(str(raw_tag or "").strip().lstrip("#").split())
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        formatted.append(f"#{clean}")
+        if len(formatted) >= limit:
+            break
+
+    if not formatted:
+        return "无"
+
+    selected: list[str] = []
+    current_len = 0
+    for tag in formatted:
+        sep = 1 if selected else 0
+        if current_len + sep + len(tag) > max_len:
+            if not selected:
+                selected.append(tag[: max_len - 1] + "…")
+            break
+        selected.append(tag)
+        current_len += sep + len(tag)
+    return " ".join(selected)
 
 
 def channel_post_link(channel_id: str | int, message_id: int) -> str:
@@ -172,7 +201,7 @@ class ChannelPublisher:
         source_line = f"📖 来源:{source_text}"
 
         authors_text = escape(_bound_text(", ".join(manga.authors), 150, default="未知"))
-        tags_text = escape(_bound_text(", ".join(manga.tags[:15]), 250, default="无"))
+        tags_text = escape(_format_tags(manga.tags))
         title_text = escape(_bound_text(manga.title, 200, default="未知标题"))
         source_id_text = escape(manga_display_id(source, str(manga.source_id).strip()))
 
