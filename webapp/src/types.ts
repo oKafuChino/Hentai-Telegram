@@ -1,0 +1,311 @@
+export type TabKey = "overview" | "batch" | "nodes" | "library";
+
+export interface MePayload {
+  user: {
+    id: number;
+    first_name?: string;
+    last_name?: string;
+    username?: string;
+  };
+  channel_id: string;
+  channel_url: string | null;
+  send_bot_notifications: boolean;
+  r2_configured: boolean;
+  updater_configured: boolean;
+  git_revision: string;
+  max_batch_items: number;
+  features: {
+    multi_node: boolean;
+    metadata_edit: boolean;
+  };
+}
+
+export interface TaskSummary {
+  id: string;
+  manga_id: number | null;
+  source: string;
+  source_id: string;
+  display_id: string;
+  title: string;
+  status: string;
+  phase: string;
+  progress: string;
+  error_code: string | null;
+  error: string | null;
+  channel_message_id: number | null;
+  channel_link: string | null;
+  assigned_node_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DiskMetrics {
+  free_bytes: number | null;
+  total_bytes: number | null;
+  used_bytes: number | null;
+  free_gb: number | null;
+  total_gb: number | null;
+  used_percent: number | null;
+}
+
+export interface NodeItem {
+  id: string;
+  name: string;
+  role: string;
+  status: "ONLINE" | "DEGRADED" | "OFFLINE" | "DRAINING" | "DISABLED" | string;
+  capabilities: string[];
+  concurrency_limit: number;
+  download_concurrency?: number;
+  active_tasks: number;
+  last_heartbeat_at: number;
+  heartbeat_age_seconds: number | null;
+  meta: {
+    uptime_seconds?: number;
+    heartbeat_age_seconds?: number;
+    disk?: DiskMetrics;
+    memory?: {
+      rss_mb: number | null;
+      limit_mb: number | null;
+    };
+    python_version?: string;
+    platform?: string;
+    git_revision?: string;
+    current_task?: {
+      id: string;
+      status: string;
+      progress: string;
+      title: string;
+      source: string;
+      source_id: string;
+    } | null;
+    pid?: number;
+    image_format?: string;
+    image_optimize_enabled?: boolean;
+  };
+}
+
+export interface OverviewPayload {
+  stats: {
+    manga_total: number;
+    chapter_total: number;
+    manga_by_source: Record<string, number>;
+    task_counts: Record<string, number>;
+    active_tasks: number;
+    queued_tasks: number;
+    running_tasks: number;
+    completed_today: number;
+    failed_tasks: number;
+    cancelled_tasks: number;
+    completed_tasks: number;
+    active_batches: number;
+  };
+  local_node: NodeItem;
+  recent_tasks: TaskSummary[];
+}
+
+export interface BatchPreviewItem {
+  index: number;
+  raw: string;
+  valid: boolean;
+  duplicate: boolean;
+  force: boolean;
+  source: string;
+  source_id: string;
+  display_id: string;
+  canonical_ref?: string;
+  existing_status: string | null;
+  reason: string;
+}
+
+export interface BatchPreviewPayload {
+  total: number;
+  exceeds_limit: boolean;
+  max_items: number;
+  global_force: boolean;
+  valid_count: number;
+  duplicate_count: number;
+  invalid_count: number;
+  items: BatchPreviewItem[];
+}
+
+export interface BatchItemEntry {
+  index: number;
+  raw: string;
+  source: string;
+  source_id: string;
+  display_id: string;
+  title: string;
+  state: "pending" | "queued" | "skipped" | "failed" | string;
+  reason: string;
+  task_id: string | null;
+  task_status: string | null;
+  progress: string;
+  error: string;
+  channel_link: string | null;
+}
+
+export interface BatchRecord {
+  id: string;
+  user_id: number;
+  completed: boolean;
+  submit_state: "SUBMITTING" | "READY" | string;
+  submit_progress: string;
+  has_active: boolean;
+  stats: {
+    total: number;
+    pending: number;
+    queued: number;
+    skipped: number;
+    submit_failed: number;
+    completed: number;
+    active: number;
+    failed: number;
+    cancelled: number;
+  };
+  items: BatchItemEntry[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BatchesListPayload {
+  items: BatchRecord[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface NodesPayload {
+  summary: {
+    total_nodes: number;
+    online_nodes: number;
+    total_concurrency: number;
+    running_tasks: number;
+    queued_tasks: number;
+    multi_node_enabled: boolean;
+  };
+  nodes: NodeItem[];
+  sources_config: Record<
+    string,
+    {
+      label: string;
+      configured: boolean;
+      custom_domains?: number;
+      api_key_configured?: boolean;
+    }
+  >;
+}
+
+export interface ProbesPayload {
+  checked_at: number;
+  cached: boolean;
+  channel: {
+    configured: boolean;
+    ok: boolean;
+    latency_ms?: number;
+    title?: string;
+    id?: number | string;
+    username?: string;
+    can_delete_messages?: boolean;
+    error?: string;
+  };
+  storage: {
+    configured: boolean;
+    ok: boolean;
+    mode: string;
+    latency_ms?: number;
+    bucket?: string;
+    region?: string;
+    public_url?: string;
+    upload_url?: string;
+    error?: string;
+  };
+  telegraph: {
+    ok: boolean;
+    api_url: string;
+    token_ready: boolean;
+    http_status?: number;
+    latency_ms?: number;
+    error?: string;
+  };
+}
+
+export interface MangaListItem {
+  id: number;
+  source: string;
+  source_id: string;
+  display_id: string;
+  title: string;
+  authors: string[];
+  tags: string[];
+  cover_url: string | null;
+  index_url: string | null;
+  telegraph_preview_url: string | null;
+  source_url: string | null;
+  created_at: number;
+  chapter_count: number;
+  uploaded_chapter_count: number;
+  total_pages: number;
+  channel_message_id: number | null;
+  channel_link: string | null;
+  latest_task: {
+    id: string;
+    status: string;
+    phase: string;
+    progress: string;
+    error_code: string | null;
+    error: string | null;
+    channel_message_id: number | null;
+    updated_at: number;
+  } | null;
+}
+
+export interface MangaListPayload {
+  items: MangaListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface MangaChapterDetail {
+  id: number;
+  source_id: string;
+  ordinal: number;
+  title: string;
+  page_count: number;
+  status: string;
+  telegraph_url: string | null;
+  telegraph_urls: string[];
+}
+
+export interface MangaDetailPayload {
+  id: number;
+  source: string;
+  source_id: string;
+  display_id: string;
+  title: string;
+  authors: string[];
+  tags: string[];
+  cover_url: string | null;
+  index_url: string | null;
+  telegraph_preview_url: string | null;
+  source_url: string | null;
+  channel_message_id: number | null;
+  channel_link: string | null;
+  created_at: number;
+  chapters: MangaChapterDetail[];
+  tasks: TaskSummary[];
+}
+
+export interface AdminJob {
+  id: string;
+  kind: string;
+  user_id: number;
+  status: "RUNNING" | "COMPLETED" | "FAILED";
+  progress: string;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+}

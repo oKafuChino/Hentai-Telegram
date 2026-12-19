@@ -151,7 +151,7 @@ class TestBatchStoreAndPresentation(unittest.TestCase):
 
             store = Store(db_path)
             try:
-                self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], 21)
+                self.assertGreaterEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], 21)
                 self.assertEqual(store.get_manga("jmcomic", "1")["title"], "Existing")
                 batch = store.create_batch(1001, 1001, 55, [{"raw": "1", "state": "queued", "task_id": "t1"}])
                 self.assertEqual(len(store.active_batches()), 1)

@@ -7,6 +7,9 @@ from aiogram.types import (
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeDefault,
+    MenuButtonDefault,
+    MenuButtonWebApp,
+    WebAppInfo,
 )
 
 logger = logging.getLogger(__name__)
@@ -20,6 +23,7 @@ COMMANDS = (
     ("eh", "下载公开 E-Hentai 画廊：/eh 链接"),
     ("nh", "下载 nHentai 画廊：/nh 123456"),
     ("batch", "批量下载：/batch 后每行一个 ID 或链接"),
+    ("panel", "打开 Mini App 管理面板"),
     ("rp", "重新生成 Telegraph 页面：/rp 123456"),
     ("del", "删除指定漫画：/del 123456"),
     ("list", "导出所有在库漫画 Excel 表格（调试）"),
@@ -47,3 +51,28 @@ async def configure_commands(bot: Bot):
         await bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
     except (TelegramAPIError, TimeoutError, OSError) as exc:
         logger.warning("configure_commands_failed error=%s", exc)
+
+
+async def configure_menu_buttons(
+    bot: Bot,
+    allowed_user_ids: frozenset[int],
+    miniapp_url: str = "",
+):
+    clean_url = (miniapp_url or "").strip()
+    for user_id in sorted(allowed_user_ids):
+        try:
+            if clean_url:
+                await bot.set_chat_menu_button(
+                    chat_id=user_id,
+                    menu_button=MenuButtonWebApp(
+                        text="管理面板",
+                        web_app=WebAppInfo(url=clean_url),
+                    ),
+                )
+            else:
+                await bot.set_chat_menu_button(
+                    chat_id=user_id,
+                    menu_button=MenuButtonDefault(),
+                )
+        except (TelegramAPIError, TimeoutError, OSError) as exc:
+            logger.warning("configure_menu_button_failed user_id=%s error=%s", user_id, exc)

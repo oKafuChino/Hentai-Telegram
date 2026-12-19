@@ -16,10 +16,11 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    WebAppInfo,
 )
 
 from hentai_telegram.bot.access import parse_command
-from hentai_telegram.bot.commands import configure_commands
+from hentai_telegram.bot.commands import configure_commands, configure_menu_buttons
 from hentai_telegram.bot.presentation import (
     build_library_excel,
     describe_batch,
@@ -151,7 +152,9 @@ def create_dispatcher(
     telegraph=None,
     publish_delay: float = 15.0,
     updater=None,
+    miniapp_url: str = "",
 ) -> Dispatcher:
+    clean_miniapp_url = (miniapp_url or "").strip()
     router = Router()
     router.message.outer_middleware(AdminAuthorization(allowed_user_ids))
     router.callback_query.outer_middleware(AdminAuthorization(allowed_user_ids))
@@ -188,6 +191,7 @@ def create_dispatcher(
             "• <code>/eh &lt;画廊链接&gt;</code>：将公开的 E-Hentai 画廊入库并发布到频道\n"
             "• <code>/nh &lt;ID或画廊链接&gt;</code>：下载 nHentai 画廊并发布到频道\n"
             "• <code>/batch</code>：批量下载，输入指令后每行一个车牌号或链接（支持多图源混用）\n"
+            "• <code>/panel</code>：打开 Telegram Mini App 可视化管理面板\n"
             "• <code>/rp &lt;ID或链接&gt;</code>：重新生成 Telegraph 页面并延迟发布到频道（防止 Instant View 未生成）\n"
             "• <code>/del &lt;ID或链接&gt;</code>：删除漫画（清理缓存、R2存储、Telegraph页面与频道消息）\n"
             "• <code>/tasks</code>：查看正在处理和排队的任务\n"
@@ -204,7 +208,37 @@ def create_dispatcher(
             "• <code>/delall</code>：移除在库的所有内容\n\n"
             "💡 <b>提示</b>：在私聊中直接发送漫画数字 ID 或链接（支持换行每行一条批量粘贴），机器人将自动为您入队！"
         )
-        await message.answer(text, parse_mode="HTML")
+        markup = None
+        if clean_miniapp_url:
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[[
+                    InlineKeyboardButton(text="🖥 打开管理面板", web_app=WebAppInfo(url=clean_miniapp_url))
+                ]]
+            )
+        await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+    @router.message(Command("panel", "app"))
+    async def panel_handler(message: Message):
+        if not clean_miniapp_url:
+            await message.answer(
+                "⚙️ <b>Mini App 管理面板尚未启用</b>\n\n"
+                "请在 <code>.env</code> 中配置以下变量后重启服务：\n"
+                "• <code>MINIAPP_ENABLED=true</code>\n"
+                "• <code>MINIAPP_PUBLIC_URL=https://你的公网域名</code>",
+                parse_mode="HTML",
+            )
+            return
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(text="🖥 打开管理面板", web_app=WebAppInfo(url=clean_miniapp_url))
+            ]]
+        )
+        await message.answer(
+            "🖥 <b>Hentai-Telegram 管理面板</b>\n"
+            "点击下方按钮在 Telegram 内置窗口打开四页控制台（总览 / 批量下载 / 节点状态 / 漫画管理）。",
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
 
     @router.message(Command("check"))
     async def check_handler(message: Message):
@@ -363,7 +397,18 @@ def create_dispatcher(
     async def tasks_handler(message: Message):
         tasks = service.list_tasks(message.from_user.id, limit=10, active_only=True)
         if not tasks:
-            await message.answer("☕ 当前暂无正在运行或排队的任务。\n发送 <code>/jm &lt;ID&gt;</code> 开始下载！", parse_mode="HTML")
+            markup = None
+            if clean_miniapp_url:
+                markup = InlineKeyboardMarkup(
+                    inline_keyboard=[[
+                        InlineKeyboardButton(text="🖥 打开管理面板", web_app=WebAppInfo(url=clean_miniapp_url))
+                    ]]
+                )
+            await message.answer(
+                "☕ 当前暂无正在运行或排队的任务。\n发送 <code>/jm &lt;ID&gt;</code> 开始下载！",
+                reply_markup=markup,
+                parse_mode="HTML",
+            )
             return
 
         lines = [f"📋 <b>当前活动任务 ({len(tasks)})</b>\n"]
@@ -374,6 +419,8 @@ def create_dispatcher(
             if t["progress"]:
                 lines.append(f"  └ <i>{escape(t['progress'])}</i>")
             buttons.append([InlineKeyboardButton(text=f"⏹ 取消 {t['id'][:8]}", callback_data=f"cancel:{t['id']}")])
+        if clean_miniapp_url:
+            buttons.append([InlineKeyboardButton(text="🖥 打开管理面板", web_app=WebAppInfo(url=clean_miniapp_url))])
 
         markup = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
         await message.answer("\n".join(lines), reply_markup=markup, parse_mode="HTML")
@@ -943,6 +990,11 @@ def create_dispatcher(
     dispatcher = Dispatcher()
     dispatcher.include_router(router)
     dispatcher.startup.register(configure_commands)
+
+    async def _setup_menu_buttons(bot: Bot):
+        await configure_menu_buttons(bot, allowed_user_ids, clean_miniapp_url)
+
+    dispatcher.startup.register(_setup_menu_buttons)
     return dispatcher
 
 
@@ -1017,13 +1069,16 @@ async def progress_updater(bot: Bot, store, channel_id: str):
                 del last_batch_text[stale_bid]
 
             for batch in active_batches:
-                if not batch.get("message_id") or not batch.get("chat_id"):
-                    store.mark_batch_completed(batch["id"])
+                if batch.get("submit_state") == "SUBMITTING":
                     continue
                 items = json.loads(batch["items"]) if isinstance(batch["items"], str) else batch["items"]
                 task_ids = [item["task_id"] for item in items if item.get("task_id")]
                 tasks_by_id = store.get_tasks_by_ids(task_ids)
                 text, has_active = describe_batch(items, tasks_by_id, channel_id)
+                if not batch.get("message_id") or not batch.get("chat_id"):
+                    if not has_active:
+                        store.mark_batch_completed(batch["id"])
+                    continue
                 markup = _batch_cancel_markup(batch["id"]) if has_active else None
                 render_key = f"{int(has_active)}:{text}"
                 if last_batch_text.get(batch["id"]) != render_key:

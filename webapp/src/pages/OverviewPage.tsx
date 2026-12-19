@@ -1,0 +1,379 @@
+import { useEffect, useState } from "preact/hooks";
+import { api } from "../api/client";
+import {
+  ConfirmModal,
+  SOURCE_META,
+  StatusBadge,
+  SvgDistributionBar,
+  formatDuration,
+  formatTimestamp,
+  isTerminalStatus,
+} from "../components/common";
+import { hapticLight, hapticNotify, openExternalUrl } from "../telegram";
+import type { MePayload, OverviewPayload, TabKey } from "../types";
+
+export function OverviewPage({
+  me,
+  onNavigate,
+  onToast,
+}: {
+  me: MePayload;
+  onNavigate: (tab: TabKey) => void;
+  onToast: (msg: string) => void;
+}) {
+  const [data, setData] = useState<OverviewPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [confirmUpdate, setConfirmUpdate] = useState(false);
+
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const res = await api.getOverview();
+      setData(res);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载总览失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  useEffect(() => {
+    const hasActive = (data?.stats.active_tasks || 0) > 0 || (data?.stats.active_batches || 0) > 0;
+    const ms = hasActive ? 2500 : 12000;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        load(true);
+      }
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [data?.stats.active_tasks, data?.stats.active_batches]);
+
+  const handleBackup = async () => {
+    hapticLight();
+    setBusyAction("backup");
+    try {
+      const res = await api.backupR2();
+      hapticNotify("success");
+      onToast(`R2 备份完成：${res.manga_count} 本漫画`);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "备份失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleProbeChannel = async () => {
+    hapticLight();
+    setBusyAction("channel");
+    try {
+      const probes = await api.runNodeProbes(true);
+      if (probes.channel.ok) {
+        hapticNotify("success");
+        const delHint = probes.channel.can_delete_messages ? "含删帖权限" : "无删帖权限";
+        onToast(`频道正常：${probes.channel.title || probes.channel.id}（${delHint}，${probes.channel.latency_ms}ms）`);
+      } else {
+        hapticNotify("error");
+        onToast(`频道异常：${probes.channel.error || "不可达"}`);
+      }
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "探测失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUpdate = async () => {
+    setBusyAction("update");
+    try {
+      const job = await api.triggerUpdate(false);
+      setConfirmUpdate(false);
+      onToast(job.progress || "已触发更新检查...");
+      const poll = window.setInterval(async () => {
+        try {
+          const latest = await api.getJob(job.id);
+          if (latest.status !== "RUNNING") {
+            window.clearInterval(poll);
+            setBusyAction(null);
+            if (latest.status === "COMPLETED") {
+              hapticNotify("success");
+              onToast(latest.progress || "更新完成");
+            } else {
+              hapticNotify("error");
+              onToast(latest.error || "更新失败");
+            }
+          }
+        } catch {
+          window.clearInterval(poll);
+          setBusyAction(null);
+        }
+      }, 1500);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "触发更新失败");
+      setBusyAction(null);
+    }
+  };
+
+  const handleCancelTask = async (taskId: string) => {
+    hapticLight();
+    try {
+      await api.cancelTask(taskId);
+      onToast("已请求取消任务");
+      load(true);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "取消失败");
+    }
+  };
+
+  const handleRetryTask = async (taskId: string) => {
+    hapticLight();
+    try {
+      await api.retryTask(taskId);
+      hapticNotify("success");
+      onToast("任务已重新入队");
+      load(true);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "重试失败");
+    }
+  };
+
+  if (loading && !data) {
+    return <div class="card empty-state">正在加载系统总览...</div>;
+  }
+
+  if (error && !data) {
+    return (
+      <div class="card empty-state">
+        <div style={{ marginBottom: "10px", color: "var(--danger)" }}>{error}</div>
+        <button class="btn btn-primary" onClick={() => load()}>
+          重试
+        </button>
+      </div>
+    );
+  }
+
+  if (!data) return null;
+  const { stats, local_node, recent_tasks } = data;
+  const disk = local_node.meta.disk;
+  const currentTask = local_node.meta.current_task;
+
+  const sourceSegments = Object.entries(stats.manga_by_source).map(([k, v]) => {
+    const meta = SOURCE_META[k.toLowerCase()] || { label: k, color: "#64748b" };
+    return { key: k, label: meta.label, value: v, color: meta.color };
+  });
+
+  const taskSegments = [
+    { key: "completed", label: "已完成", value: stats.completed_tasks, color: "#10b981" },
+    { key: "active", label: "活动/排队", value: stats.active_tasks, color: "#3b82f6" },
+    { key: "failed", label: "失败", value: stats.failed_tasks, color: "#ef4444" },
+    { key: "cancelled", label: "已取消", value: stats.cancelled_tasks, color: "#9ca3af" },
+  ];
+
+  return (
+    <div>
+      <div class="card">
+        <div class="row-between wrap">
+          <div class="row wrap">
+            <StatusBadge status={local_node.status} />
+            <span style={{ fontWeight: 700 }}>主节点运行中</span>
+            {me.git_revision && <span class="badge badge-muted mono">{me.git_revision}</span>}
+          </div>
+          <div class="top-sub">
+            运行时长 {formatDuration(local_node.meta.uptime_seconds)} · 心跳 {local_node.heartbeat_age_seconds ?? 0}s 前
+          </div>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">在库漫画</div>
+          <div class="kpi-value">{stats.manga_total}</div>
+          <div class="kpi-sub">共 {stats.chapter_total} 话</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">进行中 / 排队</div>
+          <div class="kpi-value" style={{ color: stats.active_tasks > 0 ? "var(--info)" : undefined }}>
+            {stats.active_tasks}
+          </div>
+          <div class="kpi-sub">
+            执行 {stats.running_tasks} · 排队 {stats.queued_tasks}
+          </div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">今日完成</div>
+          <div class="kpi-value" style={{ color: "var(--ok)" }}>
+            {stats.completed_today}
+          </div>
+          <div class="kpi-sub">累计完成 {stats.completed_tasks}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">失败任务</div>
+          <div class="kpi-value" style={{ color: stats.failed_tasks > 0 ? "var(--danger)" : undefined }}>
+            {stats.failed_tasks}
+          </div>
+          <div class="kpi-sub">活跃批次 {stats.active_batches}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">缓存可用空间</div>
+          <div class="kpi-value">{disk?.free_gb != null ? `${disk.free_gb}G` : "--"}</div>
+          <div class="kpi-sub">
+            {disk?.total_gb != null ? `共 ${disk.total_gb} GiB（已用 ${disk.used_percent}%）` : "磁盘统计不可用"}
+          </div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">图床与频道</div>
+          <div class="kpi-value" style={{ fontSize: "16px", paddingTop: "3px" }}>
+            {me.r2_configured ? "R2 / S3" : "Catbox"}
+          </div>
+          <div class="kpi-sub truncate">{me.channel_id || "未配置发布频道"}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">当前执行任务</h2>
+          <button class="btn btn-sm" onClick={() => onNavigate("batch")}>
+            打开批量队列
+          </button>
+        </div>
+        {currentTask ? (
+          <div>
+            <div class="row-between wrap" style={{ marginBottom: "6px" }}>
+              <div style={{ fontWeight: 600 }}>
+                <span class="mono" style={{ marginRight: "6px", color: "var(--hint)" }}>
+                  {currentTask.source.toUpperCase()} {currentTask.source_id}
+                </span>
+                {currentTask.title || "正在处理"}
+              </div>
+              <StatusBadge status={currentTask.status} />
+            </div>
+            <div class="top-sub" style={{ marginBottom: "8px" }}>
+              {currentTask.progress || "处理中..."}
+            </div>
+            <button class="btn btn-sm btn-danger" onClick={() => handleCancelTask(currentTask.id)}>
+              请求取消
+            </button>
+          </div>
+        ) : (
+          <div class="top-sub">当前空闲，等待新任务入队。</div>
+        )}
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">在库图源分布</h2>
+          </div>
+          <SvgDistributionBar segments={sourceSegments} />
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">历史任务分布</h2>
+          </div>
+          <SvgDistributionBar segments={taskSegments} />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">快捷运维</h2>
+        </div>
+        <div class="row wrap">
+          <button class="btn btn-sm" disabled={!me.r2_configured || busyAction !== null} onClick={handleBackup}>
+            {busyAction === "backup" ? "备份中..." : "立即 R2 备份"}
+          </button>
+          <button class="btn btn-sm" disabled={busyAction !== null} onClick={handleProbeChannel}>
+            {busyAction === "channel" ? "探测中..." : "校验频道权限"}
+          </button>
+          {me.updater_configured && (
+            <button class="btn btn-sm" disabled={busyAction !== null} onClick={() => setConfirmUpdate(true)}>
+              检查代码更新
+            </button>
+          )}
+          <button class="btn btn-sm" onClick={() => onNavigate("nodes")}>
+            节点与日志
+          </button>
+          {me.channel_url && (
+            <button class="btn btn-sm" onClick={() => openExternalUrl(me.channel_url!)}>
+              打开目标频道
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">最近任务动态</h2>
+          <button class="btn btn-sm" onClick={() => load()}>
+            刷新
+          </button>
+        </div>
+        {recent_tasks.length === 0 ? (
+          <div class="empty-state">暂无任务记录</div>
+        ) : (
+          <div>
+            {recent_tasks.map((task) => (
+              <div key={task.id} class="list-item">
+                <div class="row-between wrap">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div class="row wrap" style={{ gap: "6px" }}>
+                      <code class="mono" style={{ fontSize: "12px", color: "var(--link)" }}>
+                        {task.display_id || task.id.slice(0, 8)}
+                      </code>
+                      <strong class="truncate" style={{ maxWidth: "240px" }}>
+                        {task.title || "未命名任务"}
+                      </strong>
+                    </div>
+                    <div class="top-sub" style={{ marginTop: "3px" }}>
+                      {formatTimestamp(task.updated_at)}
+                      {task.progress ? ` · ${task.progress}` : ""}
+                      {task.error ? ` · ${task.error}` : ""}
+                    </div>
+                  </div>
+                  <div class="row" style={{ gap: "6px" }}>
+                    <StatusBadge status={task.status} />
+                    {!isTerminalStatus(task.status) && (
+                      <button class="btn btn-sm btn-danger" onClick={() => handleCancelTask(task.id)}>
+                        取消
+                      </button>
+                    )}
+                    {task.status === "FAILED" && (
+                      <button class="btn btn-sm" onClick={() => handleRetryTask(task.id)}>
+                        重试
+                      </button>
+                    )}
+                    {task.channel_link && (
+                      <button class="btn btn-sm" onClick={() => openExternalUrl(task.channel_link!)}>
+                        推文
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {confirmUpdate && (
+        <ConfirmModal
+          title="检查并更新机器人"
+          message="将执行代码拉取与重启检查。若当前有未完成任务，默认会阻止更新。确认继续？"
+          confirmText="开始检查更新"
+          busy={busyAction === "update"}
+          onConfirm={handleUpdate}
+          onCancel={() => setConfirmUpdate(false)}
+        />
+      )}
+    </div>
+  );
+}

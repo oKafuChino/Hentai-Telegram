@@ -5,18 +5,53 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 
 from hentai_telegram.domain.errors import SubmissionSkippedError
-from hentai_telegram.domain.models import GALLERY_SOURCES, Chapter, Manga, Page, normalize_tags
+from hentai_telegram.domain.models import (
+    GALLERY_SOURCES,
+    Chapter,
+    Manga,
+    Page,
+    manga_display_id,
+    normalize_tags,
+)
 
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
 _TASK_COLUMNS = frozenset({
     "status", "phase", "attempts", "next_at", "cancel_requested",
-    "error_code", "error", "progress", "channel_message_id", "message_id", "updated_at",
+    "error_code", "error", "progress", "channel_message_id", "message_id",
+    "assigned_node_id", "lease_expires_at", "updated_at",
 })
 _CHAPTER_COLUMNS = frozenset({"ordinal", "title", "pages", "telegraph_url", "telegraph_urls", "status"})
 _MANGA_COLUMNS = frozenset({"title", "authors", "tags", "cover_url", "index_url"})
+_BATCH_COLUMNS = frozenset({"message_id", "items", "completed", "submit_state", "submit_progress", "updated_at"})
+_NODE_COLUMNS = frozenset({
+    "name", "role", "endpoint_url", "token_hash", "status",
+    "capabilities", "concurrency_limit", "active_tasks", "last_heartbeat_at", "meta", "updated_at",
+})
+
+_SOURCE_ALIASES = {
+    "jm": "jmcomic",
+    "jmcomic": "jmcomic",
+    "ex": "exhentai",
+    "exhentai": "exhentai",
+    "eh": "ehentai",
+    "ehentai": "ehentai",
+    "nh": "nhentai",
+    "nhentai": "nhentai",
+}
+_DISPLAY_PREFIX_SOURCES = {
+    "JM": "jmcomic",
+    "EX": "exhentai",
+    "EH": "ehentai",
+    "NH": "nhentai",
+}
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def decode_manga(raw) -> Manga:
@@ -167,6 +202,38 @@ class Store:
                 """)
                 db.execute("CREATE INDEX IF NOT EXISTS active_batches_idx ON batches(completed, created_at)")
                 db.execute("PRAGMA user_version=21")
+        if version < 22:
+            with self.transaction() as db:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS nodes (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'worker',
+                        endpoint_url TEXT,
+                        token_hash TEXT,
+                        status TEXT NOT NULL DEFAULT 'ONLINE',
+                        capabilities TEXT NOT NULL DEFAULT '[]',
+                        concurrency_limit INTEGER NOT NULL DEFAULT 2,
+                        active_tasks INTEGER NOT NULL DEFAULT 0,
+                        last_heartbeat_at REAL NOT NULL DEFAULT 0,
+                        meta TEXT NOT NULL DEFAULT '{}',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    )
+                """)
+                cols_tasks = {r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()}
+                if "assigned_node_id" not in cols_tasks:
+                    db.execute("ALTER TABLE tasks ADD COLUMN assigned_node_id TEXT")
+                if "lease_expires_at" not in cols_tasks:
+                    db.execute("ALTER TABLE tasks ADD COLUMN lease_expires_at REAL")
+                db.execute("CREATE INDEX IF NOT EXISTS tasks_node_lease ON tasks(assigned_node_id, lease_expires_at)")
+
+                cols_batches = {r[1] for r in db.execute("PRAGMA table_info(batches)").fetchall()}
+                if "submit_state" not in cols_batches:
+                    db.execute("ALTER TABLE batches ADD COLUMN submit_state TEXT NOT NULL DEFAULT 'READY'")
+                if "submit_progress" not in cols_batches:
+                    db.execute("ALTER TABLE batches ADD COLUMN submit_progress TEXT NOT NULL DEFAULT ''")
+                db.execute("PRAGMA user_version=22")
         cols_chapters = {r[1] for r in self.connection.execute("PRAGMA table_info(chapters)").fetchall()}
         if "telegraph_urls" not in cols_chapters:
             with self.transaction() as db:
@@ -428,6 +495,11 @@ class Store:
                 "WHERE status IN ('DOWNLOADING', 'UPLOADING', 'PUBLISHING', 'CANCEL_REQUESTED')",
                 (now,),
             )
+            db.execute(
+                "UPDATE batches SET submit_state='READY', updated_at=? "
+                "WHERE submit_state='SUBMITTING'",
+                (now,),
+            )
 
     def tasks(self, limit: int = 20, active_only: bool = False) -> list[dict]:
         where = "WHERE status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')" if active_only else ""
@@ -470,10 +542,16 @@ class Store:
         manga_data = dict(row)
         manga_id = manga_data["id"]
 
-        tasks_rows = self.connection.execute("SELECT * FROM tasks WHERE manga_id=?", (manga_id,)).fetchall()
+        tasks_rows = self.connection.execute(
+            "SELECT * FROM tasks WHERE manga_id=? ORDER BY created_at DESC, id DESC",
+            (manga_id,),
+        ).fetchall()
         manga_data["tasks"] = [dict(r) for r in tasks_rows]
 
-        chapters_rows = self.connection.execute("SELECT * FROM chapters WHERE manga_id=?", (manga_id,)).fetchall()
+        chapters_rows = self.connection.execute(
+            "SELECT * FROM chapters WHERE manga_id=? ORDER BY ordinal ASC, id ASC",
+            (manga_id,),
+        ).fetchall()
         manga_data["chapters"] = [dict(r) for r in chapters_rows]
 
         return manga_data
@@ -761,17 +839,33 @@ class Store:
         items: list[dict],
         *,
         completed: bool = False,
+        submit_state: str = "READY",
+        submit_progress: str = "",
     ) -> dict:
         batch_id = uuid.uuid4().hex
         now = time.time()
         payload = json.dumps(items, ensure_ascii=False)
         with self.transaction() as db:
             db.execute(
-                "INSERT INTO batches(id, user_id, chat_id, message_id, items, completed, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (batch_id, user_id, chat_id, message_id, payload, int(completed), now, now),
+                "INSERT INTO batches(id, user_id, chat_id, message_id, items, completed, submit_state, submit_progress, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (batch_id, user_id, chat_id, message_id, payload, int(completed), submit_state, submit_progress, now, now),
             )
             return dict(db.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone())
+
+    def update_batch(self, batch_id: str, **kwargs):
+        if not kwargs:
+            return
+        if "items" in kwargs and not isinstance(kwargs["items"], str):
+            kwargs["items"] = json.dumps(kwargs["items"], ensure_ascii=False)
+        if "completed" in kwargs:
+            kwargs["completed"] = int(bool(kwargs["completed"]))
+        kwargs["updated_at"] = time.time()
+        self._validate_columns(kwargs, _BATCH_COLUMNS)
+        clause = ", ".join(f"{k}=?" for k in kwargs)
+        values = list(kwargs.values()) + [batch_id]
+        with self.transaction() as db:
+            db.execute(f"UPDATE batches SET {clause} WHERE id=?", values)
 
     def get_batch(self, batch_id: str) -> dict | None:
         row = self.connection.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
@@ -783,6 +877,25 @@ class Store:
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_batches(
+        self,
+        *,
+        active_only: bool | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        where = ""
+        if active_only is True:
+            where = "WHERE completed=0"
+        elif active_only is False:
+            where = "WHERE completed=1"
+        total = int(self.connection.execute(f"SELECT COUNT(*) FROM batches {where}").fetchone()[0])
+        rows = self.connection.execute(
+            f"SELECT * FROM batches {where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+            (max(1, min(limit, 100)), max(0, offset)),
+        ).fetchall()
+        return [dict(r) for r in rows], total
 
     def mark_batch_completed(self, batch_id: str):
         now = time.time()
@@ -808,3 +921,296 @@ class Store:
             clean_ids,
         ).fetchall()
         return {row["id"]: dict(row) for row in rows}
+
+    def overview_stats(self) -> dict:
+        manga_total = self.count_manga()
+        chapter_total = int(self.connection.execute("SELECT COUNT(*) FROM chapters").fetchone()[0])
+        source_rows = self.connection.execute(
+            "SELECT source, COUNT(*) as cnt FROM manga GROUP BY source"
+        ).fetchall()
+        manga_by_source = {row["source"]: int(row["cnt"]) for row in source_rows}
+
+        status_rows = self.connection.execute(
+            "SELECT status, COUNT(*) as cnt FROM tasks GROUP BY status"
+        ).fetchall()
+        task_counts = {row["status"]: int(row["cnt"]) for row in status_rows}
+
+        now_dt = datetime.now()
+        midnight_ts = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        completed_today = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status='COMPLETED' AND updated_at >= ?",
+                (midnight_ts,),
+            ).fetchone()[0]
+        )
+        active_batches = int(
+            self.connection.execute("SELECT COUNT(*) FROM batches WHERE completed=0").fetchone()[0]
+        )
+
+        queued_tasks = sum(task_counts.get(s, 0) for s in ("QUEUED", "RETRY_WAIT", "PAUSED_DISK"))
+        running_tasks = sum(
+            task_counts.get(s, 0)
+            for s in ("DOWNLOADING", "UPLOADING", "PUBLISHING", "CANCEL_REQUESTED")
+        )
+        return {
+            "manga_total": manga_total,
+            "chapter_total": chapter_total,
+            "manga_by_source": manga_by_source,
+            "task_counts": task_counts,
+            "active_tasks": queued_tasks + running_tasks,
+            "queued_tasks": queued_tasks,
+            "running_tasks": running_tasks,
+            "completed_today": completed_today,
+            "failed_tasks": task_counts.get("FAILED", 0),
+            "cancelled_tasks": task_counts.get("CANCELLED", 0),
+            "completed_tasks": task_counts.get("COMPLETED", 0),
+            "active_batches": active_batches,
+        }
+
+    def upsert_node(
+        self,
+        node_id: str,
+        *,
+        name: str,
+        role: str = "worker",
+        status: str = "ONLINE",
+        capabilities: list[str] | tuple[str, ...] = (),
+        concurrency_limit: int = 1,
+        active_tasks: int = 0,
+        last_heartbeat_at: float | None = None,
+        meta: dict | None = None,
+        endpoint_url: str | None = None,
+    ) -> dict:
+        now = time.time()
+        hb = now if last_heartbeat_at is None else float(last_heartbeat_at)
+        caps_json = json.dumps(list(capabilities), ensure_ascii=False)
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        with self.transaction() as db:
+            db.execute(
+                """
+                INSERT INTO nodes(
+                    id, name, role, endpoint_url, status, capabilities,
+                    concurrency_limit, active_tasks, last_heartbeat_at, meta, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    role=excluded.role,
+                    endpoint_url=COALESCE(excluded.endpoint_url, nodes.endpoint_url),
+                    status=excluded.status,
+                    capabilities=excluded.capabilities,
+                    concurrency_limit=excluded.concurrency_limit,
+                    active_tasks=excluded.active_tasks,
+                    last_heartbeat_at=excluded.last_heartbeat_at,
+                    meta=excluded.meta,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    node_id,
+                    name,
+                    role,
+                    endpoint_url,
+                    status,
+                    caps_json,
+                    int(concurrency_limit),
+                    int(active_tasks),
+                    hb,
+                    meta_json,
+                    now,
+                    now,
+                ),
+            )
+            return dict(db.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone())
+
+    def get_node(self, node_id: str) -> dict | None:
+        row = self.connection.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_nodes(self) -> list[dict]:
+        rows = self.connection.execute(
+            "SELECT * FROM nodes ORDER BY CASE WHEN role='master' THEN 0 ELSE 1 END, created_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_manga(
+        self,
+        *,
+        query: str = "",
+        source: str = "",
+        status: str = "",
+        sort: str = "newest",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        page = max(1, int(page))
+        page_size = max(1, min(int(page_size), 100))
+
+        latest_task_cte = """
+            WITH latest_tasks AS (
+                SELECT t.*,
+                       ROW_NUMBER() OVER (PARTITION BY t.manga_id ORDER BY t.created_at DESC, t.rowid DESC) AS rn
+                FROM tasks t
+            ),
+            chapter_stats AS (
+                SELECT manga_id,
+                       COUNT(*) AS chapter_count,
+                       SUM(CASE WHEN telegraph_url IS NOT NULL AND telegraph_url != '' THEN 1 ELSE 0 END) AS uploaded_chapter_count,
+                       MIN(CASE WHEN telegraph_url IS NOT NULL AND telegraph_url != '' THEN telegraph_url END) AS first_telegraph_url
+                FROM chapters
+                GROUP BY manga_id
+            ),
+            channel_msgs AS (
+                SELECT manga_id,
+                       MAX(channel_message_id) AS latest_channel_message_id
+                FROM tasks
+                WHERE channel_message_id IS NOT NULL
+                GROUP BY manga_id
+            )
+        """
+        base_from = """
+            FROM manga m
+            LEFT JOIN latest_tasks lt ON lt.manga_id = m.id AND lt.rn = 1
+            LEFT JOIN chapter_stats cs ON cs.manga_id = m.id
+            LEFT JOIN channel_msgs cm ON cm.manga_id = m.id
+        """
+
+        conditions: list[str] = []
+        params: list = []
+
+        clean_source = _SOURCE_ALIASES.get(source.strip().lower(), source.strip().lower())
+        if clean_source and clean_source != "all":
+            conditions.append("m.source = ?")
+            params.append(clean_source)
+
+        clean_query = " ".join(query.strip().split())
+        if clean_query:
+            pattern = f"%{_escape_like(clean_query)}%"
+            sub_clauses = [
+                "m.title LIKE ? ESCAPE '\\'",
+                "m.authors LIKE ? ESCAPE '\\'",
+                "m.tags LIKE ? ESCAPE '\\'",
+                "m.source_id LIKE ? ESCAPE '\\'",
+            ]
+            sub_params = [pattern, pattern, pattern, pattern]
+            prefix_match = re.fullmatch(r"(JM|EX|EH|NH)([0-9]{1,16})", clean_query, re.IGNORECASE)
+            if prefix_match:
+                mapped_source = _DISPLAY_PREFIX_SOURCES[prefix_match.group(1).upper()]
+                id_pattern = f"%{_escape_like(prefix_match.group(2))}%"
+                sub_clauses.append("(m.source = ? AND m.source_id LIKE ? ESCAPE '\\')")
+                sub_params.extend([mapped_source, id_pattern])
+            conditions.append("(" + " OR ".join(sub_clauses) + ")")
+            params.extend(sub_params)
+
+        clean_status = status.strip().lower()
+        if clean_status == "completed":
+            conditions.append("lt.status = 'COMPLETED'")
+        elif clean_status == "active":
+            conditions.append("lt.status IS NOT NULL AND lt.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')")
+        elif clean_status == "failed":
+            conditions.append("lt.status IN ('FAILED', 'CANCELLED')")
+        elif clean_status == "no_telegraph":
+            conditions.append(
+                "(COALESCE(cs.chapter_count, 0) = 0 OR COALESCE(cs.uploaded_chapter_count, 0) < COALESCE(cs.chapter_count, 0))"
+            )
+
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        order_map = {
+            "newest": "m.created_at DESC, m.id DESC",
+            "oldest": "m.created_at ASC, m.id ASC",
+            "title": "m.title COLLATE NOCASE ASC, m.id DESC",
+            "chapters": "COALESCE(cs.chapter_count, 0) DESC, m.created_at DESC, m.id DESC",
+        }
+        order_sql = order_map.get(sort, order_map["newest"])
+
+        total = int(
+            self.connection.execute(
+                f"{latest_task_cte} SELECT COUNT(*) {base_from} {where_sql}",
+                params,
+            ).fetchone()[0]
+        )
+
+        offset = (page - 1) * page_size
+        rows = self.connection.execute(
+            f"""
+            {latest_task_cte}
+            SELECT
+                m.*,
+                COALESCE(cs.chapter_count, 0) AS chapter_count,
+                COALESCE(cs.uploaded_chapter_count, 0) AS uploaded_chapter_count,
+                cs.first_telegraph_url,
+                cm.latest_channel_message_id,
+                lt.id AS latest_task_id,
+                lt.status AS latest_task_status,
+                lt.phase AS latest_task_phase,
+                lt.progress AS latest_task_progress,
+                lt.error_code AS latest_task_error_code,
+                lt.error AS latest_task_error,
+                lt.channel_message_id AS latest_task_channel_message_id,
+                lt.updated_at AS latest_task_updated_at
+            {base_from}
+            {where_sql}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, page_size, offset],
+        ).fetchall()
+
+        manga_ids = [int(r["id"]) for r in rows]
+        pages_count_by_manga: dict[int, int] = {}
+        if manga_ids:
+            placeholders = ",".join("?" for _ in manga_ids)
+            ch_rows = self.connection.execute(
+                f"SELECT manga_id, pages FROM chapters WHERE manga_id IN ({placeholders}) AND pages IS NOT NULL",
+                manga_ids,
+            ).fetchall()
+            for ch in ch_rows:
+                raw_pages = self._decode_json_field(ch["pages"], [])
+                if isinstance(raw_pages, list):
+                    mid = int(ch["manga_id"])
+                    pages_count_by_manga[mid] = pages_count_by_manga.get(mid, 0) + len(raw_pages)
+
+        items: list[dict] = []
+        for r in rows:
+            row = dict(r)
+            mid = int(row["id"])
+            authors = self._decode_json_field(row.get("authors"), [])
+            tags = self._decode_json_field(row.get("tags"), [])
+            latest_task = None
+            if row.get("latest_task_id"):
+                latest_task = {
+                    "id": row["latest_task_id"],
+                    "status": row["latest_task_status"],
+                    "phase": row["latest_task_phase"],
+                    "progress": row["latest_task_progress"] or "",
+                    "error_code": row["latest_task_error_code"],
+                    "error": row["latest_task_error"],
+                    "channel_message_id": row["latest_task_channel_message_id"],
+                    "updated_at": row["latest_task_updated_at"],
+                }
+            items.append({
+                "id": mid,
+                "source": row["source"],
+                "source_id": row["source_id"],
+                "display_id": manga_display_id(row["source"], str(row["source_id"])),
+                "title": row["title"],
+                "authors": authors if isinstance(authors, list) else [],
+                "tags": tags if isinstance(tags, list) else [],
+                "cover_url": row.get("cover_url"),
+                "index_url": row.get("index_url"),
+                "telegraph_preview_url": row.get("index_url") or row.get("first_telegraph_url"),
+                "created_at": row["created_at"],
+                "chapter_count": int(row["chapter_count"]),
+                "uploaded_chapter_count": int(row["uploaded_chapter_count"]),
+                "total_pages": pages_count_by_manga.get(mid, 0),
+                "channel_message_id": row.get("latest_task_channel_message_id") or row.get("latest_channel_message_id"),
+                "latest_task": latest_task,
+            })
+
+        total_pages = max(1, (total + page_size - 1) // page_size) if total else 1
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }

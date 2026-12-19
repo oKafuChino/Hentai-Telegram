@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 
 def _int(name: str, default: int) -> int:
@@ -62,6 +64,12 @@ class Settings:
     quality_color: int = 80
     grayscale_threshold: float = 3.5
     nhentai_api_key: str = field(default="", repr=False)
+    miniapp_enabled: bool = False
+    miniapp_host: str = "127.0.0.1"
+    miniapp_port: int = 8080
+    miniapp_public_url: str = ""
+    miniapp_init_data_ttl: int = 86400
+    miniapp_send_bot_notifications: bool = True
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -164,6 +172,14 @@ class Settings:
         except ValueError:
             prewarm_delay = 3.0
         prewarm_delay = min(max(prewarm_delay, 0.0), 15.0)
+        miniapp_enabled = os.getenv("MINIAPP_ENABLED", "false").lower() in {"true", "1", "yes"}
+        miniapp_host = os.getenv("MINIAPP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        miniapp_port = _int("MINIAPP_PORT", 8080)
+        miniapp_public_url = os.getenv("MINIAPP_PUBLIC_URL", "").strip().rstrip("/")
+        miniapp_init_data_ttl = _int("MINIAPP_INIT_DATA_TTL", 86400)
+        miniapp_send_bot_notifications = (
+            os.getenv("MINIAPP_SEND_BOT_NOTIFICATIONS", "true").lower() in {"true", "1", "yes"}
+        )
 
         return cls(
             telegram_bot_token=token,
@@ -215,6 +231,12 @@ class Settings:
             quality_bw=max(50, min(q_bw, 95)),
             quality_color=max(50, min(q_color, 95)),
             grayscale_threshold=gray_th,
+            miniapp_enabled=miniapp_enabled,
+            miniapp_host=miniapp_host,
+            miniapp_port=miniapp_port,
+            miniapp_public_url=miniapp_public_url,
+            miniapp_init_data_ttl=miniapp_init_data_ttl,
+            miniapp_send_bot_notifications=miniapp_send_bot_notifications,
         )
 
     def __post_init__(self):
@@ -227,9 +249,25 @@ class Settings:
             "max_chapter_pages",
             "max_task_bytes",
             "telegraph_max_images_per_page",
+            "miniapp_init_data_ttl",
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} 必须为正整数")
+        if not (1 <= self.miniapp_port <= 65535):
+            raise ValueError("miniapp_port 必须在 1 到 65535 之间")
+        if self.miniapp_public_url:
+            if re.search(r"[\s\x00-\x1f\x7f]", self.miniapp_public_url):
+                raise ValueError("MINIAPP_PUBLIC_URL 不能包含空白或控制字符")
+            parsed = urlsplit(self.miniapp_public_url)
+            if (
+                parsed.scheme.lower() != "https"
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                raise ValueError("MINIAPP_PUBLIC_URL 必须是合法的 https:// 公网地址")
+        elif self.miniapp_enabled:
+            raise ValueError("启用 MINIAPP_ENABLED 时必须配置以 https:// 开头的 MINIAPP_PUBLIC_URL")
         if self.telegraph_publish_delay < 0:
             raise ValueError("telegraph_publish_delay 不能为负数")
         if self.instant_view_prewarm_delay < 0:

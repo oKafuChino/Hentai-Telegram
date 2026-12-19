@@ -114,6 +114,7 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
         telegraph=telegraph,
         publish_delay=settings.telegraph_publish_delay,
         updater=updater,
+        miniapp_url=settings.miniapp_public_url if settings.miniapp_enabled else "",
     )
 
     pending_update_raw = store.get_setting("pending_update_notify")
@@ -147,6 +148,29 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
         asyncio.create_task(dispatcher.start_polling(bot)),
         asyncio.create_task(restart_event.wait()),
     ]
+    if settings.miniapp_enabled:
+        from hentai_telegram.web.server import MiniAppServer, create_miniapp_app
+
+        miniapp_app, _ = create_miniapp_app(
+            settings=settings,
+            store=store,
+            service=task_service,
+            diagnostics=diagnostics,
+            worker=worker,
+            publisher=publisher,
+            bot=bot,
+            s3_client=s3_client,
+            storage_root=Path(settings.storage_root),
+            telegraph=telegraph,
+            updater=updater,
+            started_monotonic=diagnostics.started,
+        )
+        miniapp_server = MiniAppServer(
+            miniapp_app,
+            host=settings.miniapp_host,
+            port=settings.miniapp_port,
+        )
+        jobs.append(asyncio.create_task(miniapp_server.run()))
 
     try:
         logger.info("hentai_telegram_started channel=%s", settings.telegram_channel_id)
@@ -230,6 +254,13 @@ def main():
             print(f"• Telegraph Publish Delay: {settings.telegraph_publish_delay}s")
             print(f"• Instant View Prewarm Delay: {settings.instant_view_prewarm_delay}s")
             print(f"• Storage Root: {settings.storage_root}")
+            if settings.miniapp_enabled:
+                print(
+                    f"• Mini App Panel: Enabled ({settings.miniapp_host}:{settings.miniapp_port}, "
+                    f"Public URL: {settings.miniapp_public_url})"
+                )
+            else:
+                print("• Mini App Panel: Disabled")
             return
 
         if args.command == "check-storage":
