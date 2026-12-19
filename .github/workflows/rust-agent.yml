@@ -1,0 +1,25 @@
+name: rust-agent
+on:
+  push:
+    paths:
+      - 'agent-rs/**'
+      - '.github/workflows/rust-agent.yml'
+  pull_request:
+    paths:
+      - 'agent-rs/**'
+      - '.github/workflows/rust-agent.yml'
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: agent-rs
+      - run: cargo test
+      - run: cargo build --release

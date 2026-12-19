@@ -1,0 +1,429 @@
+use crate::error::AgentError;
+use crate::models::Page;
+use crate::providers::stream_response_to_file;
+use regex::Regex;
+use reqwest::Client;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::OnceLock;
+use url::Url;
+
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MEDIA_DOMAINS: &[&str] = &["e-hentai.org", "exhentai.org", "ehgt.org", "hath.network"];
+const HTML_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_RELOADS: usize = 3;
+
+fn gallery_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^/g/([1-9][0-9]{0,15})/([0-9a-f]{10})/?$").unwrap())
+}
+
+fn page_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?$").unwrap())
+}
+
+fn page_count_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)<td[^>]*class=[^>]*\bgdt2\b[^>]*>\s*([1-9][0-9]{0,6})\s+pages?\s*</td>").unwrap())
+}
+
+fn gdt_section_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)href=["'](https?://[^"']+/s/[0-9a-f]{10}/[1-9][0-9]{0,15}-[1-9][0-9]{0,5}/?)["']"#).unwrap())
+}
+
+fn main_img_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)<img\b[^>]*\bid=["']img["'][^>]*>"#).unwrap())
+}
+
+fn attr_src_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bsrc=["']([^"']+)["']"#).unwrap())
+}
+
+fn reload_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"\bnl\(\s*['"]([a-zA-Z0-9_-]{1,80})['"]\s*\)"#).unwrap())
+}
+
+fn unescape_html_basic(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+}
+
+#[derive(Debug, Default)]
+pub struct ParsedGalleryPage {
+    pub page_count: usize,
+    pub page_links: Vec<String>,
+    pub image_url: Option<String>,
+    pub reload_token: Option<String>,
+}
+
+pub fn parse_gallery_html(html: &str) -> ParsedGalleryPage {
+    let mut out = ParsedGalleryPage::default();
+    if let Some(caps) = page_count_re().captures(html) {
+        out.page_count = caps[1].parse::<usize>().unwrap_or(0);
+    }
+
+    // Collect /s/... links inside the gallery HTML
+    let search_slice = if let Some(idx) = html.find("id=\"gdt\"") {
+        &html[idx..]
+    } else if let Some(idx) = html.find("id='gdt'") {
+        &html[idx..]
+    } else {
+        html
+    };
+    for caps in gdt_section_re().captures_iter(search_slice) {
+        out.page_links.push(unescape_html_basic(&caps[1]));
+    }
+
+    if let Some(img_tag) = main_img_re().find(html) {
+        let tag_str = img_tag.as_str();
+        if let Some(src_caps) = attr_src_re().captures(tag_str) {
+            out.image_url = Some(unescape_html_basic(&src_caps[1]));
+        }
+        if let Some(tok_caps) = reload_token_re().captures(tag_str) {
+            out.reload_token = Some(tok_caps[1].to_string());
+        }
+    }
+    if out.reload_token.is_none() {
+        if let Some(tok_caps) = reload_token_re().captures(html) {
+            out.reload_token = Some(tok_caps[1].to_string());
+        }
+    }
+    out
+}
+
+pub fn extract_exhentai_cookie(raw_header: &str) -> Option<String> {
+    if raw_header.is_empty() || raw_header.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let names = ["ipb_member_id", "ipb_pass_hash", "igneous"];
+    let mut map: HashMap<&str, String> = HashMap::new();
+    for part in raw_header.split(';') {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if names.contains(&k) && !v.is_empty() && !v.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20 || b == b';') {
+            map.entry(k).or_insert_with(|| v.to_string());
+        }
+    }
+    if map.len() < names.len() {
+        return None;
+    }
+    Some(
+        names
+            .iter()
+            .filter_map(|n| map.get(n).map(|v| format!("{n}={v}")))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+fn validate_media_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let allowed = MEDIA_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")));
+    if !allowed {
+        return None;
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 && !host.ends_with(".hath.network") {
+            return None;
+        }
+    }
+    Some(raw.to_string())
+}
+
+pub struct EHentaiProvider {
+    source: &'static str,
+    host: &'static str,
+    name: &'static str,
+    http: Client,
+    max_pages: usize,
+    cookie_header: Option<String>,
+    exhentai_required: bool,
+}
+
+impl EHentaiProvider {
+    pub fn ehentai(http: Client, max_pages: usize) -> Self {
+        Self {
+            source: "ehentai",
+            host: "e-hentai.org",
+            name: "E-Hentai",
+            http,
+            max_pages,
+            cookie_header: None,
+            exhentai_required: false,
+        }
+    }
+
+    pub fn exhentai(http: Client, max_pages: usize, raw_cookie: &str) -> Self {
+        Self {
+            source: "exhentai",
+            host: "exhentai.org",
+            name: "ExHentai",
+            http,
+            max_pages,
+            cookie_header: extract_exhentai_cookie(raw_cookie),
+            exhentai_required: true,
+        }
+    }
+
+    fn err(&self, code: &str, msg: &str) -> AgentError {
+        AgentError::job(
+            format!("{}_{}", self.source.to_ascii_uppercase(), code),
+            format!("{} {msg}", self.name),
+            false,
+        )
+    }
+
+    fn parse_gallery_url(&self, reference: &str) -> Result<(String, String), AgentError> {
+        let parsed = Url::parse(reference.trim())
+            .map_err(|_| self.err("REF", "画廊链接格式无效"))?;
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        if parsed.scheme() != "https" || host != self.host {
+            return Err(self.err("REF", "画廊域名不受支持"));
+        }
+        let caps = gallery_path_re()
+            .captures(parsed.path())
+            .ok_or_else(|| self.err("REF", "无法解析画廊 ID 与 Token"))?;
+        let gid = caps[1].to_string();
+        let canonical = format!("https://{}{}/", self.host, parsed.path().to_ascii_lowercase().trim_end_matches('/'));
+        Ok((gid, canonical))
+    }
+
+    fn ensure_cookie(&self) -> Result<(), AgentError> {
+        if self.exhentai_required && self.cookie_header.is_none() {
+            return Err(AgentError::job(
+                "EXHENTAI_CONFIG",
+                "请在工作节点配置有效的 EXHENTAI_COOKIE 后重试",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_status(&self, status: u16, site: bool) -> Result<(), AgentError> {
+        if status == 509 {
+            return Err(self.err("QUOTA", "图片配额已用完"));
+        }
+        if status == 429 {
+            return Err(AgentError::job("RATE_LIMIT", format!("{} 请求被限流，请稍后重试", self.name), true));
+        }
+        if status >= 500 {
+            return Err(AgentError::job("SERVER_ERROR", format!("{} 服务暂时不可用", self.name), true));
+        }
+        if site && ((300..400).contains(&status) || matches!(status, 401 | 403)) {
+            return Err(self.err("ACCESS", "拒绝访问，请检查链接、权限和 Cookie"));
+        }
+        if site && matches!(status, 404 | 410) {
+            return Err(self.err("NOT_FOUND", "画廊或图片页面不存在"));
+        }
+        if !site && matches!(status, 403 | 404 | 410) {
+            return Err(AgentError::job("IMAGE_SERVER", format!("{} 图片服务器返回 HTTP {status}", self.name), true));
+        }
+        if status != 200 {
+            return Err(self.err("HTTP", "返回了意外的 HTTP 状态"));
+        }
+        Ok(())
+    }
+
+    async fn fetch_html(&self, url: &str) -> Result<ParsedGalleryPage, AgentError> {
+        self.ensure_cookie()?;
+        let mut req = self
+            .http
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9");
+        if let Some(cookie) = &self.cookie_header {
+            req = req.header("Cookie", cookie);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AgentError::job("NETWORK", format!("{} 页面连接失败: {e}", self.name), true))?;
+        self.check_status(resp.status().as_u16(), true)?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| AgentError::job("NETWORK", format!("{} 页面读取失败: {e}", self.name), true))?;
+        if bytes.len() > HTML_LIMIT {
+            return Err(AgentError::job("SIZE_LIMIT", format!("{} 页面超出大小限制", self.name), false));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(parse_gallery_html(&text))
+    }
+
+    pub async fn get_pages(&self, chapter_id: &str) -> Result<Vec<Page>, AgentError> {
+        let (gid, url) = self.parse_gallery_url(chapter_id)?;
+        let mut html = self.fetch_html(&url).await?;
+        let count = html.page_count;
+        if count == 0 {
+            return Err(self.err("GALLERY", "画廊信息不可读，请检查访问权限和 Cookie"));
+        }
+        if count > self.max_pages {
+            return Err(AgentError::job("PAGE_LIMIT", format!("{} 画廊页数超出限制", self.name), false));
+        }
+
+        let mut pages: BTreeMap<u32, Page> = BTreeMap::new();
+        for page_index in 0..count {
+            if page_index > 0 {
+                html = self.fetch_html(&format!("{url}?p={page_index}")).await?;
+            }
+            let before = pages.len();
+            for link in &html.page_links {
+                if let Ok(parsed) = Url::parse(link) {
+                    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+                    if parsed.scheme() == "https" && host == self.host {
+                        if let Some(caps) = page_path_re().captures(parsed.path()) {
+                            if &caps[1] == gid {
+                                if let Ok(num) = caps[2].parse::<u32>() {
+                                    if num >= 1 && (num as usize) <= count {
+                                        pages.entry(num).or_insert_with(|| Page {
+                                            number: num,
+                                            url: format!("https://{}{}", self.host, parsed.path()),
+                                            expected_name: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pages.len() == count {
+                return Ok((1..=count as u32)
+                    .map(|n| pages.remove(&n).unwrap())
+                    .collect());
+            }
+            if pages.len() == before {
+                break;
+            }
+        }
+        Err(self.err("PAGES", "画廊页清单不完整"))
+    }
+
+    async fn fetch_image_file(
+        &self,
+        html: &ParsedGalleryPage,
+        page_url: &str,
+        destination: &Path,
+        max_bytes: u64,
+    ) -> Result<(), AgentError> {
+        let raw_img = html
+            .image_url
+            .as_deref()
+            .ok_or_else(|| self.err("IMAGE", "页面未提供图片，请检查权限和图片配额"))?;
+        let base = Url::parse(page_url).map_err(|_| self.err("IMAGE", "图片页面地址无效"))?;
+        let joined = base
+            .join(raw_img)
+            .map_err(|_| self.err("IMAGE", "图片地址解析失败"))?;
+        let image_url = validate_media_url(joined.as_str())
+            .ok_or_else(|| self.err("IMAGE", "返回的图片地址域名不受支持"))?;
+        if joined.path().to_ascii_lowercase().ends_with("/509.gif") {
+            return Err(self.err("QUOTA", "图片配额已用完"));
+        }
+
+        let resp = self
+            .http
+            .get(&image_url)
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", page_url)
+            .send()
+            .await
+            .map_err(|e| AgentError::job("NETWORK", format!("{} 图片服务器连接失败: {e}", self.name), true))?;
+        self.check_status(resp.status().as_u16(), false)?;
+        stream_response_to_file(resp, destination, max_bytes, self.name).await?;
+        Ok(())
+    }
+
+    pub async fn download(&self, page: &Page, destination: &Path, max_bytes: u64) -> Result<(), AgentError> {
+        self.ensure_cookie()?;
+        let parsed = Url::parse(&page.url).map_err(|_| self.err("IMAGE", "图片页面地址无效"))?;
+        let caps = page_path_re()
+            .captures(parsed.path())
+            .ok_or_else(|| self.err("IMAGE", "图片页面路径无效"))?;
+        if caps[2].parse::<u32>().ok() != Some(page.number) {
+            return Err(self.err("IMAGE", "图片页码不匹配"));
+        }
+        let page_url = format!("https://{}{}", self.host, parsed.path());
+        let mut html = self.fetch_html(&page_url).await?;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut reloads = 0usize;
+
+        loop {
+            match self.fetch_image_file(&html, &page_url, destination, max_bytes).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let _ = tokio::fs::remove_file(destination).await;
+                    let recoverable = matches!(err.code(), "NETWORK" | "TIMEOUT" | "SERVER_ERROR" | "IMAGE_SERVER");
+                    let tok = html.reload_token.clone();
+                    if !recoverable
+                        || reloads >= MAX_RELOADS
+                        || tok.as_deref().is_none()
+                        || seen_tokens.contains(tok.as_deref().unwrap())
+                    {
+                        return Err(err);
+                    }
+                    let token = tok.unwrap();
+                    seen_tokens.insert(token.clone());
+                    reloads += 1;
+                    let reload_url = format!("{page_url}?nl={token}");
+                    html = self.fetch_html(&reload_url).await?;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gallery_html_and_cookies() {
+        let html = r#"
+            <html><body>
+            <table><tr><td class="gdt2">2 pages</td></tr></table>
+            <div id="gdt">
+              <a href="https://e-hentai.org/s/0123456789/123-1">p1</a>
+              <a href="https://e-hentai.org/s/abcdef0123/123-2">p2</a>
+            </div>
+            <img id="img" src="https://test.hath.network:443/h/abc.jpg" onerror="return nl('12345-67890')" />
+            </body></html>
+        "#;
+        let parsed = parse_gallery_html(html);
+        assert_eq!(parsed.page_count, 2);
+        assert_eq!(parsed.page_links.len(), 2);
+        assert_eq!(
+            parsed.image_url.as_deref(),
+            Some("https://test.hath.network:443/h/abc.jpg")
+        );
+        assert_eq!(parsed.reload_token.as_deref(), Some("12345-67890"));
+
+        assert_eq!(
+            extract_exhentai_cookie("ipb_member_id=1; ipb_pass_hash=abc; igneous=xyz; extra=9"),
+            Some("ipb_member_id=1; ipb_pass_hash=abc; igneous=xyz".to_string())
+        );
+        assert!(extract_exhentai_cookie("ipb_member_id=1").is_none());
+    }
+}

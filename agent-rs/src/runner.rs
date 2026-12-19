@@ -1,0 +1,546 @@
+use crate::client::MasterClient;
+use crate::config::AgentConfig;
+use crate::error::AgentError;
+use crate::image_opt::optimize_and_slice_page;
+use crate::models::{ClaimResponse, CompleteChapterPayload, HeartbeatRequest, Page};
+use crate::providers::command::CommandProvider;
+use crate::providers::ehentai::EHentaiProvider;
+use crate::providers::nhentai::NHentaiProvider;
+use crate::providers::{detect_image_ext, SourceProvider};
+use crate::telemetry::{collect_telemetry, disk_free_bytes};
+use crate::upload::{upload_catbox, upload_presigned_s3};
+use reqwest::Client;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+
+pub struct AgentRunner {
+    cfg: AgentConfig,
+    client: MasterClient,
+    http: Client,
+    providers: HashMap<String, Arc<SourceProvider>>,
+    started: Instant,
+    staging: PathBuf,
+}
+
+impl AgentRunner {
+    pub fn new(cfg: AgentConfig) -> Result<Self, String> {
+        let timeout = Duration::from_secs(cfg.operation_timeout_secs);
+        let http = Client::builder()
+            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(15.min(cfg.operation_timeout_secs)))
+            .pool_max_idle_per_host(4)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+        let master_http = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(2)
+            .build()
+            .map_err(|e| format!("初始化 Master 客户端失败: {e}"))?;
+
+        let client = MasterClient::new(&cfg.master_url, &cfg.worker_token, master_http);
+
+        let mut providers: HashMap<String, Arc<SourceProvider>> = HashMap::new();
+        for cap in &cfg.capabilities {
+            match cap.as_str() {
+                "nhentai" => {
+                    providers.insert(
+                        "nhentai".to_string(),
+                        Arc::new(SourceProvider::NHentai(NHentaiProvider::new(
+                            http.clone(),
+                            cfg.max_chapter_pages,
+                            cfg.nhentai_api_key.clone(),
+                        ))),
+                    );
+                }
+                "ehentai" => {
+                    providers.insert(
+                        "ehentai".to_string(),
+                        Arc::new(SourceProvider::EHentai(EHentaiProvider::ehentai(
+                            http.clone(),
+                            cfg.max_chapter_pages,
+                        ))),
+                    );
+                }
+                "exhentai" => {
+                    providers.insert(
+                        "exhentai".to_string(),
+                        Arc::new(SourceProvider::EHentai(EHentaiProvider::exhentai(
+                            http.clone(),
+                            cfg.max_chapter_pages,
+                            &cfg.exhentai_cookie,
+                        ))),
+                    );
+                }
+                "jmcomic" => {
+                    if let Some(cmd_raw) = &cfg.provider_command {
+                        let bridge = CommandProvider::from_command_str(cmd_raw, cfg.operation_timeout_secs)?;
+                        providers.insert("jmcomic".to_string(), Arc::new(SourceProvider::Command(bridge)));
+                    } else {
+                        eprintln!("[WARN] WORKER_SOURCES 包含 jmcomic 但未配置 PROVIDER_COMMAND，将跳过该能力");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let staging = cfg.storage_root.join("staging");
+        std::fs::create_dir_all(&staging)
+            .map_err(|e| format!("无法创建临时缓存目录 {}: {e}", staging.display()))?;
+
+        Ok(Self {
+            cfg,
+            client,
+            http,
+            providers,
+            started: Instant::now(),
+            staging,
+        })
+    }
+
+    fn effective_capabilities(&self) -> Vec<String> {
+        let mut caps: Vec<String> = self.providers.keys().cloned().collect();
+        caps.sort();
+        caps
+    }
+
+    fn is_disk_low(&self) -> bool {
+        if !self.cfg.disk_space_check_enabled {
+            return false;
+        }
+        let min_bytes = self.cfg.min_free_space_gb.saturating_mul(1024 * 1024 * 1024);
+        disk_free_bytes(&self.cfg.storage_root)
+            .map(|free| free < min_bytes)
+            .unwrap_or(false)
+    }
+
+    pub async fn run(&self) {
+        let caps = self.effective_capabilities();
+        eprintln!(
+            "{{\"level\":\"INFO\",\"event\":\"rust_agent_started\",\"master\":\"{}\",\"sources\":{:?}}}",
+            self.cfg.master_url, caps
+        );
+
+        let shutdown = tokio::signal::ctrl_c();
+        tokio::pin!(shutdown);
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    eprintln!("{{\"level\":\"INFO\",\"event\":\"rust_agent_shutdown\"}}");
+                    break;
+                }
+                did_work = self.run_once() => {
+                    if !did_work {
+                        tokio::select! {
+                            _ = &mut shutdown => break,
+                            _ = tokio::time::sleep(Duration::from_secs(self.cfg.poll_interval_secs)) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn run_once(&self) -> bool {
+        let caps = self.effective_capabilities();
+        if caps.is_empty() {
+            return false;
+        }
+
+        let telemetry = collect_telemetry(self.started, &self.cfg.storage_root, self.cfg.download_concurrency);
+        let low_disk = self.is_disk_low();
+        let hb_req = HeartbeatRequest {
+            status: if low_disk { "DEGRADED".to_string() } else { "ONLINE".to_string() },
+            capabilities: caps.clone(),
+            meta: telemetry.clone(),
+            last_error: if low_disk {
+                Some("本地磁盘空间不足".to_string())
+            } else {
+                Some(String::new())
+            },
+            active_task_id: None,
+        };
+
+        let hb = match self.client.heartbeat(&hb_req).await {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("{{\"level\":\"WARNING\",\"event\":\"heartbeat_failed\",\"error\":\"{err}\"}}");
+                return false;
+            }
+        };
+
+        if low_disk || hb.drain_requested || !hb.enabled {
+            return false;
+        }
+
+        let claimed = match self.client.claim_task(&caps, &telemetry).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return false,
+            Err(err) => {
+                eprintln!("{{\"level\":\"WARNING\",\"event\":\"claim_failed\",\"error\":\"{err}\"}}");
+                return false;
+            }
+        };
+
+        self.execute_claimed(claimed).await;
+        true
+    }
+
+    async fn execute_claimed(&self, claimed: ClaimResponse) {
+        let task_id = claimed.task.id.clone();
+        let lease_token = claimed.task.lease_token.clone();
+        let task_stage = self.staging.join(&task_id);
+        let _ = tokio::fs::create_dir_all(&task_stage).await;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let lease_lost_flag = Arc::new(AtomicBool::new(false));
+        let hb_interval = Duration::from_secs(claimed.heartbeat_interval.max(5));
+
+        let keepalive_client = self.client.clone();
+        let keepalive_tid = task_id.clone();
+        let keepalive_tok = lease_token.clone();
+        let keepalive_cancel = cancel_flag.clone();
+        let keepalive_lost = lease_lost_flag.clone();
+        let keepalive = tokio::spawn(async move {
+            let mut failures = 0u32;
+            loop {
+                tokio::time::sleep(hb_interval).await;
+                match keepalive_client
+                    .report_progress(&keepalive_tid, &keepalive_tok, None, None, None)
+                    .await
+                {
+                    Ok(res) => {
+                        failures = 0;
+                        if res.cancel_requested {
+                            keepalive_cancel.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    Err(AgentError::LeaseLost(_)) => {
+                        keepalive_lost.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(_) => {
+                        failures += 1;
+                        if failures >= 3 {
+                            keepalive_lost.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let result = self
+            .process_book(&claimed, &task_stage, &cancel_flag, &lease_lost_flag)
+            .await;
+
+        keepalive.abort();
+        let _ = tokio::fs::remove_dir_all(&task_stage).await;
+
+        match result {
+            Ok(chapters_payload) => {
+                if let Err(err) = self
+                    .client
+                    .complete_task(&task_id, &lease_token, &chapters_payload)
+                    .await
+                {
+                    eprintln!("{{\"level\":\"WARNING\",\"event\":\"complete_failed\",\"task\":\"{task_id}\",\"error\":\"{err}\"}}");
+                }
+            }
+            Err(AgentError::LeaseLost(msg)) => {
+                eprintln!("{{\"level\":\"WARNING\",\"event\":\"lease_lost\",\"task\":\"{task_id}\",\"error\":\"{msg}\"}}");
+            }
+            Err(AgentError::Cancelled) => {
+                let _ = self
+                    .client
+                    .fail_task(&task_id, &lease_token, "CANCELLED", "任务已取消", false, 0.0, true)
+                    .await;
+            }
+            Err(err) => {
+                let _ = self
+                    .client
+                    .fail_task(
+                        &task_id,
+                        &lease_token,
+                        err.code(),
+                        &err.to_string(),
+                        err.retryable(),
+                        err.delay(),
+                        false,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    fn check_guards(&self, cancel: &AtomicBool, lost: &AtomicBool) -> Result<(), AgentError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(AgentError::Cancelled);
+        }
+        if lost.load(Ordering::SeqCst) {
+            return Err(AgentError::LeaseLost("任务租约已失效".to_string()));
+        }
+        if self.is_disk_low() {
+            return Err(AgentError::DiskLow);
+        }
+        Ok(())
+    }
+
+    async fn process_book(
+        &self,
+        claimed: &ClaimResponse,
+        task_stage: &Path,
+        cancel: &AtomicBool,
+        lost: &AtomicBool,
+    ) -> Result<Vec<CompleteChapterPayload>, AgentError> {
+        let task_id = &claimed.task.id;
+        let lease_token = &claimed.task.lease_token;
+        let source = claimed.task.snapshot.source.as_str();
+        let policy = &claimed.policy;
+        let storage_mode = claimed.storage.mode.as_str();
+        let fallback_upload_url = claimed
+            .storage
+            .upload_url
+            .as_deref()
+            .unwrap_or(&self.cfg.telegraph_upload_url);
+
+        let provider = self.providers.get(source).ok_or_else(|| {
+            AgentError::job(
+                format!("{}_CONFIG", source.to_ascii_uppercase()),
+                format!("Rust 节点未启用图源 {source}"),
+                true,
+            )
+        })?;
+
+        let total_chapters = claimed.chapters.len();
+        let mut completed_payloads: Vec<CompleteChapterPayload> = Vec::with_capacity(total_chapters);
+        let mut last_progress_at = Instant::now() - Duration::from_secs(10);
+
+        for (ch_idx, chapter) in claimed.chapters.iter().enumerate() {
+            self.check_guards(cancel, lost)?;
+
+            // Skip already published chapters
+            if chapter.telegraph_url.as_deref().is_some_and(|u| !u.is_empty()) {
+                continue;
+            }
+            // Skip chapters already uploaded in a previous checkpoint
+            if let Some(existing_urls) = &chapter.image_urls {
+                if !existing_urls.is_empty() {
+                    completed_payloads.push(CompleteChapterPayload {
+                        chapter_id: chapter.id,
+                        pages: chapter.pages.clone().unwrap_or_default(),
+                        image_urls: existing_urls.clone(),
+                    });
+                    continue;
+                }
+            }
+
+            let pages: Vec<Page> = match &chapter.pages {
+                Some(existing) if !existing.is_empty() => existing.clone(),
+                _ => {
+                    let msg = format!("章节 {}/{total_chapters}: 正在获取分页信息", chapter.ordinal);
+                    let res = self
+                        .client
+                        .report_progress(task_id, lease_token, Some("DOWNLOADING"), Some("download"), Some(&msg))
+                        .await?;
+                    if res.cancel_requested {
+                        cancel.store(true, Ordering::SeqCst);
+                        return Err(AgentError::Cancelled);
+                    }
+                    let fetched = provider.get_pages(&chapter.source_id).await?;
+                    if fetched.is_empty() || fetched.len() > policy.max_chapter_pages {
+                        return Err(AgentError::job("PAGE_LIMIT", "章节为空或页数超出限制", false));
+                    }
+                    let cp = self
+                        .client
+                        .checkpoint_chapter(task_id, chapter.id, lease_token, Some(&fetched), None)
+                        .await?;
+                    if cp.cancel_requested {
+                        cancel.store(true, Ordering::SeqCst);
+                        return Err(AgentError::Cancelled);
+                    }
+                    fetched
+                }
+            };
+
+            let chapter_stage = task_stage.join(chapter.id.to_string());
+            tokio::fs::create_dir_all(&chapter_stage)
+                .await
+                .map_err(|e| AgentError::job("FILESYSTEM", format!("创建章节缓存目录失败: {e}"), false))?;
+
+            let msg = format!(
+                "章节 {}/{total_chapters}: 正在下载图片 (0/{})",
+                chapter.ordinal,
+                pages.len()
+            );
+            let res = self
+                .client
+                .report_progress(task_id, lease_token, Some("DOWNLOADING"), Some("download"), Some(&msg))
+                .await?;
+            if res.cancel_requested {
+                cancel.store(true, Ordering::SeqCst);
+                return Err(AgentError::Cancelled);
+            }
+
+            // Download chapter pages concurrently with bounded Semaphore
+            let sem = Arc::new(Semaphore::new(self.cfg.download_concurrency));
+            let mut join_set = tokio::task::JoinSet::new();
+            for page in pages.clone() {
+                let sem = sem.clone();
+                let prov = provider.clone();
+                let stage = chapter_stage.clone();
+                let max_bytes = policy.max_page_bytes;
+                let max_pixels = policy.max_pixels;
+                let cancel_c = cancel.clone();
+                let lost_c = lost.clone();
+                join_set.spawn(async move {
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| AgentError::Cancelled)?;
+                    if cancel_c.load(Ordering::SeqCst) {
+                        return Err(AgentError::Cancelled);
+                    }
+                    if lost_c.load(Ordering::SeqCst) {
+                        return Err(AgentError::LeaseLost("任务租约已失效".to_string()));
+                    }
+                    let partial = stage.join(format!("{:06}.part", page.number));
+                    if let Err(e) = prov.download_page(&page, &partial, max_bytes).await {
+                        let _ = tokio::fs::remove_file(&partial).await;
+                        return Err(e);
+                    }
+                    let ext = match detect_image_ext(&partial, max_bytes, max_pixels) {
+                        Ok(ext) => ext,
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&partial).await;
+                            return Err(e);
+                        }
+                    };
+                    let final_path = stage.join(format!("{:06}{ext}", page.number));
+                    tokio::fs::rename(&partial, &final_path).await.map_err(|e| {
+                        AgentError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
+                    })?;
+                    Ok::<(), AgentError>(())
+                });
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        join_set.abort_all();
+                        let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        join_set.abort_all();
+                        let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
+                        return Err(AgentError::job("INTERNAL", format!("下载任务异常: {e}"), true));
+                    }
+                }
+            }
+
+            // Optimize & upload ONE page at a time to keep peak RSS ultra-low
+            let mut image_urls: Vec<String> = Vec::with_capacity(pages.len());
+            let total_pages = pages.len();
+            for page in &pages {
+                self.check_guards(cancel, lost)?;
+                let img_path = find_staged_page(&chapter_stage, page.number).ok_or_else(|| {
+                    AgentError::job("BAD_IMAGE", format!("缺少图片 {}", page.number), false)
+                })?;
+
+                let is_first_image = ch_idx == 0 && page.number == 1;
+                let policy_clone = policy.clone();
+                let upload_files = tokio::task::spawn_blocking(move || {
+                    optimize_and_slice_page(&img_path, &policy_clone, is_first_image)
+                })
+                .await
+                .map_err(|e| AgentError::job("INTERNAL", format!("图片处理失败: {e}"), false))?;
+
+                let total_slices = upload_files.len();
+                for (slice_idx, upload_file) in upload_files.iter().enumerate() {
+                    let page_token = if total_slices == 1 {
+                        page.number.to_string()
+                    } else {
+                        format!("{:04}_{:02}", page.number, slice_idx + 1)
+                    };
+                    let url = if storage_mode == "presigned_s3" {
+                        upload_presigned_s3(
+                            &self.client,
+                            &self.http,
+                            task_id,
+                            lease_token,
+                            upload_file,
+                            chapter.ordinal,
+                            &page_token,
+                        )
+                        .await?
+                    } else {
+                        upload_catbox(
+                            &self.http,
+                            fallback_upload_url,
+                            &self.cfg.catbox_userhash,
+                            upload_file,
+                        )
+                        .await?
+                    };
+                    image_urls.push(url);
+                    let _ = tokio::fs::remove_file(upload_file).await;
+                }
+
+                if last_progress_at.elapsed() >= Duration::from_secs(2) || page.number as usize == total_pages {
+                    last_progress_at = Instant::now();
+                    let msg = format!(
+                        "章节 {}/{total_chapters}: 正在上传图片 ({}/{total_pages})",
+                        chapter.ordinal, page.number
+                    );
+                    let res = self
+                        .client
+                        .report_progress(task_id, lease_token, Some("UPLOADING"), Some("upload"), Some(&msg))
+                        .await?;
+                    if res.cancel_requested {
+                        cancel.store(true, Ordering::SeqCst);
+                        return Err(AgentError::Cancelled);
+                    }
+                }
+            }
+
+            let cp = self
+                .client
+                .checkpoint_chapter(task_id, chapter.id, lease_token, Some(&pages), Some(&image_urls))
+                .await?;
+            if cp.cancel_requested {
+                cancel.store(true, Ordering::SeqCst);
+                return Err(AgentError::Cancelled);
+            }
+
+            completed_payloads.push(CompleteChapterPayload {
+                chapter_id: chapter.id,
+                pages,
+                image_urls,
+            });
+            let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
+        }
+
+        Ok(completed_payloads)
+    }
+}
+
+fn find_staged_page(stage: &Path, number: u32) -> Option<PathBuf> {
+    let prefix = format!("{number:06}.");
+    for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
+        let candidate = stage.join(format!("{prefix}{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}

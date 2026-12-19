@@ -1,0 +1,37 @@
+[package]
+name = "hentai-telegram-agent"
+version = "1.0.0"
+edition = "2021"
+description = "Ultra-lightweight Rust worker node agent for Hentai-Telegram multi-node download"
+license = "MIT"
+
+[[bin]]
+name = "hentai-telegram-agent"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enable C libwebp lossy encoding (requires C toolchain / libwebp-dev).
+# Without this feature the agent stays 100% pure-Rust for easy musl static builds.
+webp-lossy = ["dep:webp"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "time", "fs", "io-util", "sync", "process", "signal"] }
+url = "2"
+webp = { version = "0.3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
