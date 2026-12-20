@@ -156,10 +156,14 @@ fn default_hb_interval() -> u64 {
     20
 }
 
+fn default_none<T>() -> Option<T> {
+    None
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiEnvelope<T> {
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default = "default_none")]
     pub data: Option<T>,
     #[serde(default)]
     pub error: Option<String>,

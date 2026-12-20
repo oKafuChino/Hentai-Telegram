@@ -89,7 +89,7 @@ fn encode_jpeg(img: &DynamicImage, grayscale: bool, quality: u8, dest: &Path) ->
     let file = File::create(dest).map_err(|e| format!("create jpeg failed: {e}"))?;
     let mut writer = BufWriter::new(file);
     let (w, h) = img.dimensions();
-    let encoder = JpegEncoder::new_with_quality(&mut writer, quality);
+    let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
     if grayscale {
         let gray = img.to_luma8();
         encoder
