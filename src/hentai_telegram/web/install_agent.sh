@@ -199,6 +199,16 @@ if [ "$BINARY_READY" -eq 0 ] && { [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "aarch64
 fi
 
 if [ "$BINARY_READY" -eq 0 ]; then
+  if [ -r /proc/meminfo ]; then
+    MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    SWAP_KB="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    TOTAL_MB="$(( (MEM_KB + SWAP_KB) / 1024 ))"
+    if [ "$TOTAL_MB" -gt 0 ] && [ "$TOTAL_MB" -lt 768 ]; then
+      echo "⚠️  警告: 当前可用总内存+Swap 仅约 ${TOTAL_MB}MB，本地编译 Rust 极易被 OOM (SIGKILL) 杀死。" >&2
+      echo "   强烈建议先在 GitHub Actions 触发 rust-agent workflow 生成 musl 预编译二进制，" >&2
+      echo "   打 v* 标签发布到 Releases 后直接重跑本命令，或使用 --bin-url 指定下载链接。" >&2
+    fi
+  fi
   if ! command -v cargo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
     echo "[2/3] 正在安装编译依赖 (适配 ${OS_FAMILY})..."
     install_deps_for_build
