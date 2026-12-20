@@ -300,13 +300,19 @@ fn descramble_file(
         return Ok(());
     }
 
-    let (w, h) = image::image_dimensions(raw_path)
+    let (w, h) = image::ImageReader::open(raw_path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|_| AgentError::job("BAD_IMAGE", "无法识别 JMComic 图片格式", false))?
+        .into_dimensions()
         .map_err(|_| AgentError::job("BAD_IMAGE", "无法解析 JMComic 图片尺寸", false))?;
     if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > max_pixels {
         return Err(AgentError::job("IMAGE_LIMIT", "JMComic 图片分辨率超出限制", false));
     }
 
-    let img = image::open(raw_path)
+    let img = image::ImageReader::open(raw_path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|_| AgentError::job("BAD_IMAGE", "无法识别 JMComic 混淆图片格式", false))?
+        .decode()
         .map_err(|_| AgentError::job("BAD_IMAGE", "无法解码 JMComic 混淆图片", false))?;
     let rgb = img.to_rgb8();
     drop(img);
@@ -1206,5 +1212,29 @@ mod tests {
             ApiJsonOutcome::Retry(err) => assert_eq!(err.code(), "JM_API"),
             other => panic!("expected retryable invalid json, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn descrambles_raw_file_without_image_extension() {
+        let dir = std::env::temp_dir().join("ht_jm_raw_ext_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let raw_path = dir.join("000001.jmraw");
+        let dst_path = dir.join("000001.part");
+
+        let img = RgbImage::from_pixel(4, 10, Rgb([12, 34, 56]));
+        {
+            let file = File::create(&raw_path).unwrap();
+            let mut writer = BufWriter::new(file);
+            let mut enc = JpegEncoder::new_with_quality(&mut writer, 90);
+            enc.encode(img.as_raw(), 4, 10, ExtendedColorType::Rgb8)
+                .unwrap();
+            writer.flush().unwrap();
+        }
+
+        descramble_file(&raw_path, &dst_path, 2, 1024 * 1024, 1000).unwrap();
+        let ext = crate::providers::detect_image_ext(&dst_path, 1024 * 1024, 1000).unwrap();
+        assert_eq!(ext, ".jpg");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

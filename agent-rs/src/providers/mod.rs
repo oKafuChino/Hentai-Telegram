@@ -90,7 +90,10 @@ pub fn detect_image_ext(path: &Path, max_bytes: u64, max_pixels: u64) -> Result<
     };
 
     if max_pixels > 0 {
-        let (w, h) = image::image_dimensions(path)
+        let (w, h) = image::ImageReader::open(path)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|_| AgentError::job("BAD_IMAGE", "无法识别图片格式", false))?
+            .into_dimensions()
             .map_err(|_| AgentError::job("BAD_IMAGE", "无法解析图片尺寸", false))?;
         if (w as u64).saturating_mul(h as u64) > max_pixels || w == 0 || h == 0 {
             return Err(AgentError::job("IMAGE_LIMIT", "图片分辨率超出限制", false));
