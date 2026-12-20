@@ -10,7 +10,7 @@ use ht_storage::LibrarySyncer;
 use ht_telegraph::{IndexChapterLink, TelegraphClient};
 use ht_tg_api::{ChannelPublisher, PublishChapterRef};
 use rand::Rng;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

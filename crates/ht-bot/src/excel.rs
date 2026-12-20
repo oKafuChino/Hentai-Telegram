@@ -79,10 +79,6 @@ pub fn build_library_excel(
         .set_align(FormatAlign::Center)
         .set_align(FormatAlign::VerticalCenter);
     let cell_fmt = Format::new().set_align(FormatAlign::VerticalCenter);
-    let link_fmt = Format::new()
-        .set_font_color(Color::RGB(0x0563C1))
-        .set_underline(rust_xlsxwriter::FormatUnderline::Single)
-        .set_align(FormatAlign::VerticalCenter);
 
     let manga_headers = [
         "序号",
@@ -216,7 +212,7 @@ pub fn build_library_excel(
                 && !s.contains('\n')
                 && s.len() <= 2000
             {
-                let _ = ws_m.write_url_with_text(row, col, s.as_str(), &s, &link_fmt);
+                let _ = ws_m.write_url_with_text(row, col, s.as_str(), &s);
             } else {
                 let _ = ws_m.write_string_with_format(row, col, &s, &cell_fmt);
             }
@@ -257,7 +253,7 @@ pub fn build_library_excel(
                     && (s.starts_with("http://") || s.starts_with("https://"))
                     && s.len() <= 2000
                 {
-                    let _ = ws_c.write_url_with_text(crow, col, s.as_str(), &s, &link_fmt);
+                    let _ = ws_c.write_url_with_text(crow, col, s.as_str(), &s);
                 } else {
                     let _ = ws_c.write_string_with_format(crow, col, &s, &cell_fmt);
                 }

@@ -81,6 +81,10 @@ fn default_none<T>() -> Option<T> {
     None
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiEnvelope<T> {
     pub ok: bool,
