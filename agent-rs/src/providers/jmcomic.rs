@@ -431,7 +431,7 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
         }
     };
 
-    let outer: Value = match serde_json::from_str(text) {
+    let outer: Value = match serde_json::from_str::<Value>(text) {
         Ok(v) if v.is_object() => v,
         _ => {
             if matches!(status, 404 | 410) {
