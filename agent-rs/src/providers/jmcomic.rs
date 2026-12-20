@@ -35,6 +35,8 @@ const MAX_PIXELS_FALLBACK: u64 = 50_000_000;
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const CHAPTER_CACHE_TTL: Duration = Duration::from_secs(600);
 const CHAPTER_CACHE_MAX: usize = 4;
+const DOMAIN_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
+const SETTING_REFRESH_COOLDOWN: Duration = Duration::from_secs(600);
 const MAX_REDIRECTS: usize = 5;
 
 const APP_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13; SM-G991B Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.196 Mobile Safari/537.36";
@@ -346,28 +348,169 @@ fn parse_u64_field(value: Option<&Value>) -> Option<u64> {
     }
 }
 
+fn parse_i64_field(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 fn parse_domain_server_payload(raw_text: &str) -> Vec<String> {
-    let decoded = decode_resp_data(raw_text.trim(), "", API_DOMAIN_SERVER_SECRET)
-        .unwrap_or_else(|_| raw_text.trim().to_string());
+    let cleaned = raw_text.trim().trim_start_matches('\u{feff}').trim();
+    let decoded = decode_resp_data(cleaned, "", API_DOMAIN_SERVER_SECRET)
+        .unwrap_or_else(|_| cleaned.to_string());
     let json_slice = decoded
         .find('{')
         .map(|pos| &decoded[pos..])
         .unwrap_or(decoded.as_str());
     let mut out = Vec::new();
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(json_slice) {
-        for key in ["Server", "server", "servers", "domains"] {
-            if let Some(Value::Array(arr)) = map.get(key) {
-                for item in arr {
-                    if let Some(s) = item.as_str().and_then(normalize_domain) {
-                        if !out.contains(&s) {
-                            out.push(s);
+    match serde_json::from_str::<Value>(json_slice) {
+        Ok(Value::Object(map)) => {
+            for key in ["Server", "server", "servers", "domains"] {
+                if let Some(Value::Array(arr)) = map.get(key) {
+                    for item in arr {
+                        if let Some(s) = item.as_str().and_then(normalize_domain) {
+                            if !out.contains(&s) {
+                                out.push(s);
+                            }
                         }
                     }
                 }
             }
         }
+        Ok(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str().and_then(normalize_domain) {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     out
+}
+
+#[derive(Debug)]
+enum ApiJsonOutcome {
+    Ok(Value),
+    NotFound {
+        domain: String,
+        status: u16,
+        msg: String,
+    },
+    Retry(AgentError),
+}
+
+fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> ApiJsonOutcome {
+    if status == 429 {
+        return ApiJsonOutcome::Retry(AgentError::job(
+            "RATE_LIMIT",
+            format!("JMComic 请求被限流 ({domain})，请稍后重试"),
+            true,
+        ));
+    }
+    if status >= 500 {
+        return ApiJsonOutcome::Retry(AgentError::job(
+            "SERVER_ERROR",
+            format!("JMComic API 服务异常 ({domain}): HTTP {status}"),
+            true,
+        ));
+    }
+
+    let text = match std::str::from_utf8(body) {
+        Ok(t) => t.trim().trim_start_matches('\u{feff}').trim(),
+        Err(_) => {
+            return ApiJsonOutcome::Retry(AgentError::job(
+                "JM_API",
+                format!("JMComic API 响应编码无效 ({domain}, HTTP {status})"),
+                true,
+            ));
+        }
+    };
+
+    let outer: Value = match serde_json::from_str(text) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            if matches!(status, 404 | 410) {
+                return ApiJsonOutcome::Retry(AgentError::job(
+                    "JM_API_404",
+                    format!("JMComic API 域名 {domain} 返回非 JSON HTTP {status}（可能域名或接口已失效）"),
+                    true,
+                ));
+            }
+            return ApiJsonOutcome::Retry(AgentError::job(
+                "JM_API",
+                format!("JMComic API 域名 {domain} 返回无效 JSON (HTTP {status})"),
+                true,
+            ));
+        }
+    };
+
+    let code = parse_i64_field(outer.get("code")).unwrap_or(status as i64);
+    let msg = outer
+        .get("errorMsg")
+        .or_else(|| outer.get("msg"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if matches!(status, 404 | 410) || code == 404 || code == 410 {
+        return ApiJsonOutcome::NotFound {
+            domain: domain.to_string(),
+            status,
+            msg,
+        };
+    }
+    if code == 429 {
+        return ApiJsonOutcome::Retry(AgentError::job(
+            "RATE_LIMIT",
+            format!("JMComic 请求被限流 ({domain})，请稍后重试"),
+            true,
+        ));
+    }
+    if code != 200 {
+        let detail = if msg.is_empty() { "未知错误" } else { &msg };
+        return ApiJsonOutcome::Retry(AgentError::job(
+            "JM_API",
+            format!("JMComic API 错误 ({domain}, code={code}): {detail}"),
+            true,
+        ));
+    }
+    if status != 200 {
+        return ApiJsonOutcome::Retry(AgentError::job(
+            "JM_HTTP",
+            format!("JMComic API 返回异常状态 ({domain}): HTTP {status}"),
+            true,
+        ));
+    }
+
+    match outer.get("data") {
+        Some(Value::String(b64)) => match decode_resp_data(b64, &ts.to_string(), APP_DATA_SECRET) {
+            Ok(decrypted) => match serde_json::from_str::<Value>(&decrypted) {
+                Ok(val) => ApiJsonOutcome::Ok(val),
+                Err(_) => ApiJsonOutcome::Retry(AgentError::job(
+                    "JM_API",
+                    format!("JMComic 解密后 JSON 无效 ({domain})"),
+                    true,
+                )),
+            },
+            Err(e) => ApiJsonOutcome::Retry(AgentError::job(
+                e.code(),
+                format!("{e} ({domain})"),
+                true,
+            )),
+        },
+        Some(other) => ApiJsonOutcome::Ok(other.clone()),
+        None => ApiJsonOutcome::Retry(AgentError::job(
+            "JM_API",
+            format!("JMComic API 响应缺少 data 字段 ({domain})"),
+            true,
+        )),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -381,8 +524,8 @@ struct PhotoDetail {
 struct JmState {
     api_domains: Vec<String>,
     image_domains: Vec<String>,
-    domain_server_checked: bool,
-    setting_checked: bool,
+    last_domain_refresh: Option<Instant>,
+    last_setting_check: Option<Instant>,
     photo_cache: HashMap<u64, PhotoDetail>,
 }
 
@@ -422,20 +565,32 @@ impl JmProvider {
             state: Mutex::new(JmState {
                 api_domains,
                 image_domains,
-                domain_server_checked: false,
-                setting_checked: false,
+                last_domain_refresh: None,
+                last_setting_check: None,
                 photo_cache: HashMap::new(),
             }),
+        }
+    }
+
+    async fn promote_api_domain(&self, domain: &str) {
+        let mut st = self.state.lock().await;
+        if let Some(pos) = st.api_domains.iter().position(|d| d == domain) {
+            if pos > 0 {
+                let item = st.api_domains.remove(pos);
+                st.api_domains.insert(0, item);
+            }
         }
     }
 
     async fn refresh_api_domains_from_server(&self) -> bool {
         {
             let mut st = self.state.lock().await;
-            if st.domain_server_checked {
-                return false;
+            if let Some(last) = st.last_domain_refresh {
+                if last.elapsed() < DOMAIN_REFRESH_COOLDOWN {
+                    return false;
+                }
             }
-            st.domain_server_checked = true;
+            st.last_domain_refresh = Some(Instant::now());
         }
 
         for endpoint in API_DOMAIN_SERVER_LIST {
@@ -464,170 +619,202 @@ impl JmProvider {
             let discovered = parse_domain_server_payload(text);
             if !discovered.is_empty() {
                 let mut st = self.state.lock().await;
+                let count = discovered.len();
                 let mut added = false;
                 for d in discovered.into_iter().rev() {
-                    if !st.api_domains.contains(&d) {
+                    if let Some(pos) = st.api_domains.iter().position(|existing| existing == &d) {
+                        if pos > 0 {
+                            let item = st.api_domains.remove(pos);
+                            st.api_domains.insert(0, item);
+                        }
+                    } else {
                         st.api_domains.insert(0, d);
                         added = true;
                     }
                 }
+                eprintln!(
+                    "{{\"level\":\"INFO\",\"event\":\"jm_domains_refreshed\",\"count\":{count},\"added\":{added}}}"
+                );
                 return added;
             }
         }
+        eprintln!("{{\"level\":\"WARNING\",\"event\":\"jm_domains_refresh_failed\"}}");
         false
+    }
+
+    async fn send_api_request(
+        &self,
+        domain: &str,
+        path_and_query: &str,
+        secret: &str,
+    ) -> Result<(u64, u16, Vec<u8>), AgentError> {
+        let ts = current_unix_secs();
+        let (token, token_param) = make_token_headers(ts, secret);
+        let url = format!("https://{domain}{path_and_query}");
+        let resp = self
+            .http
+            .get(&url)
+            .header("User-Agent", APP_USER_AGENT)
+            .header("Accept-Encoding", "identity")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+            .header("X-Requested-With", "com.JMComic3.app")
+            .header("Referer", format!("https://{domain}"))
+            .header("token", token)
+            .header("tokenparam", token_param)
+            .send()
+            .await
+            .map_err(|e| {
+                AgentError::job("NETWORK", format!("JMComic API 连接失败 ({domain}): {e}"), true)
+            })?;
+
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await.map_err(|e| {
+            AgentError::job("NETWORK", format!("读取 JMComic API 响应失败 ({domain}): {e}"), true)
+        })?;
+        if bytes.len() > JSON_LIMIT {
+            return Err(AgentError::job("SIZE_LIMIT", "JMComic API 响应超出大小限制", false));
+        }
+        Ok((ts, status, bytes.to_vec()))
     }
 
     async fn api_get_text(
         &self,
         path_and_query: &str,
         secret: &str,
+        required_substring: Option<&str>,
     ) -> Result<(u64, String), AgentError> {
+        if !self.has_custom_domains {
+            let _ = self.refresh_api_domains_from_server().await;
+        }
+
         let mut last_err = AgentError::job("NETWORK", "JMComic 无可用 API 域名", true);
-
-        for pass in 0..2 {
-            if pass == 1 {
-                if self.has_custom_domains {
-                    break;
+        let domains = self.state.lock().await.api_domains.clone();
+        for domain in domains {
+            let (ts, status, bytes) = match self.send_api_request(&domain, path_and_query, secret).await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    last_err = e;
+                    continue;
                 }
-                if !self.refresh_api_domains_from_server().await {
-                    break;
-                }
+            };
+            if status == 429 {
+                return Err(AgentError::job("RATE_LIMIT", "JMComic 请求被限流，请稍后重试", true));
             }
-
-            let domains = self.state.lock().await.api_domains.clone();
-            for domain in domains {
-                let ts = current_unix_secs();
-                let (token, token_param) = make_token_headers(ts, secret);
-                let url = format!("https://{domain}{path_and_query}");
-                let resp = self
-                    .http
-                    .get(&url)
-                    .header("User-Agent", APP_USER_AGENT)
-                    .header("Accept-Encoding", "identity")
-                    .header("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
-                    .header("X-Requested-With", "com.JMComic3.app")
-                    .header("Referer", format!("https://{domain}"))
-                    .header("token", token)
-                    .header("tokenparam", token_param)
-                    .send()
-                    .await;
-
-                let resp = match resp {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = AgentError::job(
-                            "NETWORK",
-                            format!("JMComic API 连接失败 ({domain}): {e}"),
-                            true,
-                        );
-                        continue;
-                    }
-                };
-
-                let status = resp.status().as_u16();
-                if status == 429 {
-                    return Err(AgentError::job("RATE_LIMIT", "JMComic 请求被限流，请稍后重试", true));
-                }
-                if status >= 500 {
+            if status != 200 {
+                last_err = AgentError::job(
+                    if matches!(status, 404 | 410) { "JM_API_404" } else { "JM_HTTP" },
+                    format!("JMComic API 返回异常状态 ({domain}): HTTP {status}"),
+                    true,
+                );
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                last_err = AgentError::job(
+                    "JM_API",
+                    format!("JMComic API 响应编码无效 ({domain})"),
+                    true,
+                );
+                continue;
+            };
+            if let Some(needle) = required_substring {
+                if !text.contains(needle) {
                     last_err = AgentError::job(
-                        "SERVER_ERROR",
-                        format!("JMComic API 服务异常 ({domain}): HTTP {status}"),
+                        "JM_API",
+                        format!("JMComic API 响应内容不完整 ({domain})"),
                         true,
                     );
                     continue;
                 }
-                if matches!(status, 404 | 410) {
-                    return Err(AgentError::job("JM_NOT_FOUND", "JMComic 章节不存在", false));
-                }
-                if status != 200 {
-                    last_err = AgentError::job(
-                        "JM_HTTP",
-                        format!("JMComic API 返回异常状态 ({domain}): HTTP {status}"),
-                        matches!(status, 403 | 408),
-                    );
-                    continue;
-                }
-
-                let bytes = match resp.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        last_err = AgentError::job(
-                            "NETWORK",
-                            format!("读取 JMComic API 响应失败 ({domain}): {e}"),
-                            true,
-                        );
-                        continue;
-                    }
-                };
-                if bytes.len() > JSON_LIMIT {
-                    return Err(AgentError::job("SIZE_LIMIT", "JMComic API 响应超出大小限制", false));
-                }
-                let text = match String::from_utf8(bytes.to_vec()) {
-                    Ok(t) => t,
-                    Err(_) => {
-                        last_err = AgentError::job(
-                            "JM_API",
-                            format!("JMComic API 响应编码无效 ({domain})"),
-                            true,
-                        );
-                        continue;
-                    }
-                };
-
-                // Promote working domain to front for subsequent requests.
-                {
-                    let mut st = self.state.lock().await;
-                    if let Some(pos) = st.api_domains.iter().position(|d| d == &domain) {
-                        if pos > 0 {
-                            let item = st.api_domains.remove(pos);
-                            st.api_domains.insert(0, item);
-                        }
-                    }
-                }
-                return Ok((ts, text));
             }
+            self.promote_api_domain(&domain).await;
+            return Ok((ts, text));
         }
 
         Err(last_err)
     }
 
     async fn api_get_json(&self, path_and_query: &str) -> Result<Value, AgentError> {
-        let (ts, text) = self.api_get_text(path_and_query, APP_TOKEN_SECRET).await?;
-        let outer: Value = serde_json::from_str(&text)
-            .map_err(|_| AgentError::job("JM_API", "JMComic API 返回了无效 JSON", true))?;
-        let code = outer.get("code").and_then(|v| v.as_i64()).unwrap_or(200);
-        if code != 200 {
-            let msg = outer
-                .get("errorMsg")
-                .or_else(|| outer.get("msg"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("未知错误");
-            let retryable = code >= 500 || code == 429;
-            return Err(AgentError::job(
-                if code == 404 { "JM_NOT_FOUND" } else { "JM_API" },
-                format!("JMComic API 错误 ({code}): {msg}"),
-                retryable,
-            ));
+        if !self.has_custom_domains {
+            let _ = self.refresh_api_domains_from_server().await;
         }
 
-        match outer.get("data") {
-            Some(Value::String(b64)) => {
-                let decrypted = decode_resp_data(b64, &ts.to_string(), APP_DATA_SECRET)?;
-                serde_json::from_str(&decrypted)
-                    .map_err(|_| AgentError::job("JM_API", "JMComic 解密后 JSON 无效", false))
+        let mut last_err = AgentError::job("NETWORK", "JMComic 无可用 API 域名", true);
+        let mut json_not_found: Option<(String, u16, String)> = None;
+        let domains = self.state.lock().await.api_domains.clone();
+
+        for domain in domains {
+            let (ts, status, bytes) =
+                match self.send_api_request(&domain, path_and_query, APP_TOKEN_SECRET).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let log = serde_json::json!({
+                            "level": "WARNING",
+                            "event": "jm_api_try_failed",
+                            "domain": domain,
+                            "error": e.to_string(),
+                        });
+                        eprintln!("{log}");
+                        last_err = e;
+                        continue;
+                    }
+                };
+
+            match parse_api_json_response(&domain, status, ts, &bytes) {
+                ApiJsonOutcome::Ok(val) => {
+                    self.promote_api_domain(&domain).await;
+                    return Ok(val);
+                }
+                ApiJsonOutcome::NotFound { domain, status, msg } => {
+                    let log = serde_json::json!({
+                        "level": "WARNING",
+                        "event": "jm_api_not_found",
+                        "domain": domain,
+                        "status": status,
+                        "path": path_and_query,
+                        "msg": msg,
+                    });
+                    eprintln!("{log}");
+                    json_not_found = Some((domain, status, msg));
+                }
+                ApiJsonOutcome::Retry(err) => {
+                    if err.code() == "RATE_LIMIT" {
+                        return Err(err);
+                    }
+                    let log = serde_json::json!({
+                        "level": "WARNING",
+                        "event": "jm_api_try_failed",
+                        "domain": domain,
+                        "status": status,
+                        "error": err.to_string(),
+                    });
+                    eprintln!("{log}");
+                    last_err = err;
+                }
             }
-            Some(other) => Ok(other.clone()),
-            None => Err(AgentError::job("JM_API", "JMComic API 响应缺少 data 字段", false)),
         }
+
+        if let Some((domain, status, msg)) = json_not_found {
+            let detail = if msg.is_empty() {
+                format!("JMComic 章节不存在 ({domain}, HTTP {status})")
+            } else {
+                format!("JMComic 章节不存在 ({domain}, HTTP {status}: {msg})")
+            };
+            return Err(AgentError::job("JM_NOT_FOUND", detail, false));
+        }
+
+        Err(last_err)
     }
 
     async fn ensure_image_host(&self) {
         {
             let mut st = self.state.lock().await;
-            if st.setting_checked {
-                return;
+            if let Some(last) = st.last_setting_check {
+                if last.elapsed() < SETTING_REFRESH_COOLDOWN {
+                    return;
+                }
             }
-            st.setting_checked = true;
+            st.last_setting_check = Some(Instant::now());
         }
         if let Ok(setting) = self.api_get_json("/setting").await {
             if let Some(host) = setting.get("img_host").and_then(|v| v.as_str()) {
@@ -644,7 +831,10 @@ impl JmProvider {
         let query = format!(
             "/chapter_view_template?id={photo_id}&mode=vertical&page=0&app_img_shunt=1&express=off"
         );
-        if let Ok((_, html)) = self.api_get_text(&query, APP_TOKEN_SECRET_2).await {
+        if let Ok((_, html)) = self
+            .api_get_text(&query, APP_TOKEN_SECRET_2, Some("scramble_id"))
+            .await
+        {
             if let Some(caps) = scramble_id_re().captures(&html) {
                 if let Ok(val) = caps[1].parse::<u64>() {
                     if val > 0 {
@@ -971,6 +1161,50 @@ mod tests {
         let restored = descramble_rgb_image(&scrambled, 3);
         for y in 0..height {
             assert_eq!(restored.get_pixel(0, y), &Rgb([y as u8, 10, 20]));
+        }
+    }
+
+    #[test]
+    fn parses_domain_server_payload_with_bom_and_encryption() {
+        let plaintext = br#"{"Server":["www.fresh-api.example","cdn.second.example"]}"#;
+        let key_hex = md5_hex(API_DOMAIN_SERVER_SECRET);
+        let key: &[u8; 32] = key_hex.as_bytes().try_into().unwrap();
+        let pad = 16 - (plaintext.len() % 16);
+        let mut buf = plaintext.to_vec();
+        buf.resize(plaintext.len() + pad, pad as u8);
+        let cipher = Aes256::new(GenericArray::from_slice(key));
+        for chunk in buf.chunks_exact_mut(16) {
+            cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
+        }
+        let encoded = format!("\u{feff} {}\n", BASE64_STANDARD.encode(&buf));
+        let domains = parse_domain_server_payload(&encoded);
+        assert_eq!(
+            domains,
+            vec!["www.fresh-api.example", "cdn.second.example"]
+        );
+    }
+
+    #[test]
+    fn distinguishes_html_404_from_jm_json_404() {
+        match parse_api_json_response("dead.example", 404, 1, b"<html>404 Not Found</html>") {
+            ApiJsonOutcome::Retry(err) => assert_eq!(err.code(), "JM_API_404"),
+            other => panic!("expected retryable non-json 404, got {other:?}"),
+        }
+        match parse_api_json_response(
+            "api.example",
+            200,
+            1,
+            br#"{"code":"404","errorMsg":"not found"}"#,
+        ) {
+            ApiJsonOutcome::NotFound { domain, msg, .. } => {
+                assert_eq!(domain, "api.example");
+                assert_eq!(msg, "not found");
+            }
+            other => panic!("expected json NotFound, got {other:?}"),
+        }
+        match parse_api_json_response("cf.example", 200, 1, b"<html>Challenge</html>") {
+            ApiJsonOutcome::Retry(err) => assert_eq!(err.code(), "JM_API"),
+            other => panic!("expected retryable invalid json, got {other:?}"),
         }
     }
 }
