@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use url::Url;
 
-const DEFAULT_NATIVE_SOURCES: &[&str] = &["ehentai", "exhentai", "nhentai"];
+const DEFAULT_NATIVE_SOURCES: &[&str] = &["jmcomic", "ehentai", "exhentai", "nhentai"];
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -18,6 +18,7 @@ pub struct AgentConfig {
     pub min_free_space_gb: u64,
     pub exhentai_cookie: String,
     pub nhentai_api_key: String,
+    pub jm_api_domains: Vec<String>,
     pub provider_command: Option<String>,
     pub telegraph_upload_url: String,
     pub catbox_userhash: String,
@@ -60,6 +61,13 @@ impl AgentConfig {
         let raw_sources = env::var("WORKER_SOURCES").unwrap_or_default();
         let capabilities = normalize_sources(&raw_sources, provider_command.is_some())?;
 
+        let raw_jm_domains = env::var("JM_API_DOMAINS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| env::var("PROVIDER_DOMAINS").ok())
+            .unwrap_or_default();
+        let jm_api_domains = parse_csv(&raw_jm_domains);
+
         let raw_upload = env::var("TELEGRAPH_UPLOAD_URL")
             .unwrap_or_default()
             .trim()
@@ -87,6 +95,7 @@ impl AgentConfig {
             min_free_space_gb: parse_u64("MIN_FREE_SPACE_GB", 2),
             exhentai_cookie: env::var("EXHENTAI_COOKIE").unwrap_or_default().trim().to_string(),
             nhentai_api_key: env::var("NHENTAI_API_KEY").unwrap_or_default().trim().to_string(),
+            jm_api_domains,
             provider_command,
             telegraph_upload_url,
             catbox_userhash: env::var("CATBOX_USERHASH").unwrap_or_default().trim().to_string(),
@@ -95,17 +104,13 @@ impl AgentConfig {
     }
 }
 
-pub fn normalize_sources(raw: &str, has_command_provider: bool) -> Result<Vec<String>, String> {
+pub fn normalize_sources(raw: &str, _has_command_provider: bool) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        let mut defaults: Vec<String> = DEFAULT_NATIVE_SOURCES
+        return Ok(DEFAULT_NATIVE_SOURCES
             .iter()
             .map(|s| (*s).to_string())
-            .collect();
-        if has_command_provider {
-            defaults.insert(0, "jmcomic".to_string());
-        }
-        return Ok(defaults);
+            .collect());
     }
 
     let mut result = Vec::new();
@@ -129,6 +134,13 @@ pub fn normalize_sources(raw: &str, has_command_provider: bool) -> Result<Vec<St
         return Err("WORKER_SOURCES 至少需要包含一个有效图源".to_string());
     }
     Ok(result)
+}
+
+fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn parse_bool(name: &str, default: bool) -> bool {
@@ -162,7 +174,7 @@ mod tests {
     fn normalizes_source_aliases_and_defaults() {
         assert_eq!(
             normalize_sources("", false).unwrap(),
-            vec!["ehentai", "exhentai", "nhentai"]
+            vec!["jmcomic", "ehentai", "exhentai", "nhentai"]
         );
         assert_eq!(
             normalize_sources("", true).unwrap(),

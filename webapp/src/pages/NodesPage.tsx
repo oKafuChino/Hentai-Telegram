@@ -387,11 +387,26 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
 
               <div class="row wrap" style={{ gap: "6px", marginBottom: "10px" }}>
                 <span class="top-sub">支持图源：</span>
-                {node.capabilities.map((cap) => (
-                  <span key={cap} class="badge badge-muted">
-                    {sourceShort(cap)}
-                  </span>
-                ))}
+                {node.capabilities.map((cap) => {
+                  const reported =
+                    isLocal ||
+                    !node.worker_capabilities ||
+                    node.worker_capabilities.includes(cap);
+                  return (
+                    <span
+                      key={cap}
+                      class={`badge ${reported ? "badge-muted" : "badge-warn"}`}
+                      title={
+                        reported
+                          ? "节点已就绪该图源"
+                          : "节点未上报该图源能力，不会领取此图源任务"
+                      }
+                    >
+                      {sourceShort(cap)}
+                      {!reported ? " (未就绪)" : ""}
+                    </span>
+                  );
+                })}
               </div>
 
               {node.meta.current_task && (

@@ -6,16 +6,45 @@ set -eu
 
 MASTER_URL="${MASTER_URL:-}"
 WORKER_TOKEN="${WORKER_TOKEN:-}"
-WORKER_SOURCES="${WORKER_SOURCES:-ehentai,exhentai,nhentai}"
+WORKER_SOURCES="${WORKER_SOURCES:-jmcomic,ehentai,exhentai,nhentai}"
 EXHENTAI_COOKIE="${EXHENTAI_COOKIE:-}"
 NHENTAI_API_KEY="${NHENTAI_API_KEY:-}"
+JM_API_DOMAINS="${JM_API_DOMAINS:-}"
 CACHE_DIR="${CACHE_DIR:-/var/lib/hentai-telegram-agent}"
 REPO_URL="${REPO_URL:-https://github.com/oKafuChino/Hentai-Telegram.git}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
 REPO_SLUG="${REPO_SLUG:-oKafuChino/Hentai-Telegram}"
 BIN_URL="${BIN_URL:-}"
 DOWNLOAD_CONCURRENCY="${DOWNLOAD_CONCURRENCY:-2}"
+KEEP_BUILD_DEPS=0
 SERVICE_NAME="hentai-telegram-agent"
+TMP_BUILD=""
+INSTALLED_ALPINE_DEPS=""
+INSTALLED_APT_DEPS=""
+INSTALLED_RUSTUP=0
+
+cleanup() {
+  if [ -n "$TMP_BUILD" ] && [ -d "$TMP_BUILD" ]; then
+    rm -rf "$TMP_BUILD"
+  fi
+  if [ "$KEEP_BUILD_DEPS" -eq 0 ] && [ "$(id -u)" -eq 0 ]; then
+    if [ -n "$INSTALLED_ALPINE_DEPS" ] && command -v apk >/dev/null 2>&1; then
+      # shellcheck disable=SC2086
+      apk del $INSTALLED_ALPINE_DEPS >/dev/null 2>&1 || true
+      rm -rf "$HOME/.cargo" /root/.cargo
+    fi
+    if [ -n "$INSTALLED_APT_DEPS" ] && command -v apt-get >/dev/null 2>&1; then
+      # shellcheck disable=SC2086
+      apt-get purge -y $INSTALLED_APT_DEPS >/dev/null 2>&1 || true
+      apt-get autoremove -y >/dev/null 2>&1 || true
+      rm -rf /var/lib/apt/lists/*
+    fi
+    if [ "$INSTALLED_RUSTUP" -eq 1 ]; then
+      rm -rf "$HOME/.cargo" "$HOME/.rustup" /root/.cargo /root/.rustup
+    fi
+  fi
+}
+trap cleanup EXIT INT TERM
 
 usage() {
   cat <<'EOF'
@@ -23,7 +52,8 @@ usage() {
   curl -fsSL "https://<MASTER>/worker/install.sh" | sh -s -- \
     --master "https://<MASTER>" \
     --token "<WORKER_TOKEN>" \
-    [--sources "ehentai,exhentai,nhentai"] \
+    [--sources "jmcomic,ehentai,exhentai,nhentai"] \
+    [--jm-domains "domain1,domain2"] \
     [--ex-cookie "..."] \
     [--nh-key "..."] \
     [--concurrency 2] \
@@ -47,6 +77,7 @@ while [ "$#" -gt 0 ]; do
     --master) require_value "$1" "${2:-}"; MASTER_URL="$2"; shift 2 ;;
     --token) require_value "$1" "${2:-}"; WORKER_TOKEN="$2"; shift 2 ;;
     --sources) require_value "$1" "${2:-}"; WORKER_SOURCES="$2"; shift 2 ;;
+    --jm-domains) require_value "$1" "${2:-}"; JM_API_DOMAINS="$2"; shift 2 ;;
     --ex-cookie) require_value "$1" "${2:-}"; EXHENTAI_COOKIE="$2"; shift 2 ;;
     --nh-key) require_value "$1" "${2:-}"; NHENTAI_API_KEY="$2"; shift 2 ;;
     --cache-dir) require_value "$1" "${2:-}"; CACHE_DIR="$2"; shift 2 ;;
@@ -54,6 +85,7 @@ while [ "$#" -gt 0 ]; do
     --branch) require_value "$1" "${2:-}"; REPO_BRANCH="$2"; shift 2 ;;
     --bin-url) require_value "$1" "${2:-}"; BIN_URL="$2"; shift 2 ;;
     --concurrency) require_value "$1" "${2:-}"; DOWNLOAD_CONCURRENCY="$2"; shift 2 ;;
+    --keep-build-deps) KEEP_BUILD_DEPS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage; exit 2 ;;
   esac
@@ -138,6 +170,7 @@ WORKER_POLL_INTERVAL=3
 NODE_HEARTBEAT_INTERVAL=20
 EXHENTAI_COOKIE=$EXHENTAI_COOKIE
 NHENTAI_API_KEY=$NHENTAI_API_KEY
+JM_API_DOMAINS=$JM_API_DOMAINS
 EOF
 umask "$OLD_UMASK"
 chmod 600 "$ENV_FILE"
@@ -149,12 +182,23 @@ install_deps_for_build() {
     return 0
   fi
   if [ "$OS_FAMILY" = "alpine" ] && command -v apk >/dev/null 2>&1; then
+    for pkg in git rust cargo gcc musl-dev pkgconfig; do
+      if ! apk info -e "$pkg" >/dev/null 2>&1; then
+        INSTALLED_ALPINE_DEPS="$INSTALLED_ALPINE_DEPS $pkg"
+      fi
+    done
     apk add --no-cache ca-certificates curl git rust cargo gcc musl-dev pkgconfig
   elif [ "$OS_FAMILY" = "debian" ] && command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
+    for pkg in git build-essential pkg-config; do
+      if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+        INSTALLED_APT_DEPS="$INSTALLED_APT_DEPS $pkg"
+      fi
+    done
     apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config
     if ! command -v cargo >/dev/null 2>&1; then
+      INSTALLED_RUSTUP=1
       curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
       if [ -f "$HOME/.cargo/env" ]; then
         # shellcheck disable=SC1091
@@ -218,13 +262,21 @@ if [ "$BINARY_READY" -eq 0 ]; then
     exit 1
   fi
   TMP_BUILD="$(mktemp -d)"
-  trap 'rm -rf "$TMP_BUILD"' EXIT
   echo "[2/3] 正在拉取 agent-rs 源码并编译（单线程低内存模式）..."
   git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$TMP_BUILD/repo"
   (cd "$TMP_BUILD/repo/agent-rs" && CARGO_BUILD_JOBS=1 cargo build --release)
   cp "$TMP_BUILD/repo/agent-rs/target/release/hentai-telegram-agent" "$BIN_PATH"
   chmod +x "$BIN_PATH"
   BINARY_READY=1
+fi
+
+# Remove any orphaned staging cache files from previous runs
+rm -rf "$CACHE_DIR/staging"
+mkdir -p "$CACHE_DIR/staging"
+
+if [ -f "$BIN_PATH" ]; then
+  BIN_SIZE="$(ls -lh "$BIN_PATH" | awk '{print $5}')"
+  echo "[信息] Agent 二进制体积: $BIN_SIZE ($BIN_PATH)"
 fi
 
 # Configure init service: systemd (Ubuntu/Debian) or OpenRC (Alpine)

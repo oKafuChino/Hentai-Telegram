@@ -1,5 +1,6 @@
 pub mod command;
 pub mod ehentai;
+pub mod jmcomic;
 pub mod nhentai;
 
 use crate::error::AgentError;
@@ -100,6 +101,7 @@ pub fn detect_image_ext(path: &Path, max_bytes: u64, max_pixels: u64) -> Result<
 }
 
 pub enum SourceProvider {
+    JmComic(jmcomic::JmProvider),
     NHentai(nhentai::NHentaiProvider),
     EHentai(ehentai::EHentaiProvider),
     Command(command::CommandProvider),
@@ -108,6 +110,7 @@ pub enum SourceProvider {
 impl SourceProvider {
     pub async fn get_pages(&self, chapter_id: &str) -> Result<Vec<Page>, AgentError> {
         match self {
+            Self::JmComic(p) => p.get_pages(chapter_id).await,
             Self::NHentai(p) => p.get_pages(chapter_id).await,
             Self::EHentai(p) => p.get_pages(chapter_id).await,
             Self::Command(p) => p.get_pages(chapter_id).await,
@@ -121,6 +124,7 @@ impl SourceProvider {
         max_bytes: u64,
     ) -> Result<(), AgentError> {
         match self {
+            Self::JmComic(p) => p.download(page, destination, max_bytes).await,
             Self::NHentai(p) => p.download(page, destination, max_bytes).await,
             Self::EHentai(p) => p.download(page, destination, max_bytes).await,
             Self::Command(p) => p.download(page, destination, max_bytes).await,

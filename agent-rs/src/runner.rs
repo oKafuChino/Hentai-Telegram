@@ -5,6 +5,7 @@ use crate::image_opt::optimize_and_slice_page;
 use crate::models::{ClaimResponse, CompleteChapterPayload, HeartbeatRequest, Page};
 use crate::providers::command::CommandProvider;
 use crate::providers::ehentai::EHentaiProvider;
+use crate::providers::jmcomic::JmProvider;
 use crate::providers::nhentai::NHentaiProvider;
 use crate::providers::{detect_image_ext, SourceProvider};
 use crate::telemetry::{collect_telemetry, disk_free_bytes};
@@ -83,7 +84,14 @@ impl AgentRunner {
                         let bridge = CommandProvider::from_command_str(cmd_raw, cfg.operation_timeout_secs)?;
                         providers.insert("jmcomic".to_string(), Arc::new(SourceProvider::Command(bridge)));
                     } else {
-                        eprintln!("[WARN] WORKER_SOURCES 包含 jmcomic 但未配置 PROVIDER_COMMAND，将跳过该能力");
+                        providers.insert(
+                            "jmcomic".to_string(),
+                            Arc::new(SourceProvider::JmComic(JmProvider::new(
+                                http.clone(),
+                                cfg.max_chapter_pages,
+                                cfg.jm_api_domains.clone(),
+                            ))),
+                        );
                     }
                 }
                 _ => {}
@@ -91,6 +99,9 @@ impl AgentRunner {
         }
 
         let staging = cfg.storage_root.join("staging");
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
         std::fs::create_dir_all(&staging)
             .map_err(|e| format!("无法创建临时缓存目录 {}: {e}", staging.display()))?;
 

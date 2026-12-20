@@ -17,7 +17,7 @@
 | `nhentai` | 原生 Rust（API v2 + CDN 校验） | 零 Python 依赖，支持 `NHENTAI_API_KEY` |
 | `ehentai` | 原生 Rust（HTML 解析 + 分页 + `nl=` 重载） | 零 Python 依赖 |
 | `exhentai` | 原生 Rust（复用 EH + Cookie 校验） | 需配置 `EXHENTAI_COOKIE` |
-| `jmcomic` | 可选外部命令桥接（`PROVIDER_COMMAND`） | 仅在显式配置 `PROVIDER_COMMAND` 时按 `docs/PROVIDER_PROTOCOL.md` 调用子进程 |
+| `jmcomic` | 原生 Rust（移动端 API + AES-256-ECB 解密 + 图片混淆还原） | 零 Python 依赖，支持 `JM_API_DOMAINS` 覆盖与动态域名发现；仍可通过 `PROVIDER_COMMAND` 显式覆盖为外部命令 |
 
 ## 一键安装（推荐，无需 Docker）
 
@@ -27,7 +27,7 @@
 curl -fsSL 'https://<Master域名>/worker/install.sh' | sh -s -- \
   --master 'https://<Master域名>' \
   --token '<WORKER_TOKEN>' \
-  --sources 'ehentai,exhentai,nhentai'
+  --sources 'jmcomic,ehentai,exhentai,nhentai'
 ```
 
 安装脚本会自动完成：
@@ -58,10 +58,11 @@ cargo build --release --features webp-lossy
 |---|---|---|---|
 | `MASTER_URL` | 是 | - | Master 节点的 HTTP/HTTPS 地址 |
 | `WORKER_TOKEN` | 是 | - | Master 管理面板生成的节点令牌 |
-| `WORKER_SOURCES` | 否 | `ehentai,exhentai,nhentai` | 本节点允许领取的图源（支持 `eh`/`ex`/`nh`/`jm` 简写） |
+| `WORKER_SOURCES` | 否 | `jmcomic,ehentai,exhentai,nhentai` | 本节点允许领取的图源（支持 `eh`/`ex`/`nh`/`jm` 简写） |
+| `JM_API_DOMAINS` | 否 | - | 可选 JMComic API 域名列表（逗号分隔；留空时使用内置域名与动态发现） |
 | `EXHENTAI_COOKIE` | 按需 | - | 启用 `exhentai` 时必填 |
 | `NHENTAI_API_KEY` | 否 | - | 可选 nHentai API Key |
-| `PROVIDER_COMMAND` | 否 | - | 可选外部图源命令（启用 `jmcomic` 时使用） |
+| `PROVIDER_COMMAND` | 否 | - | 可选外部图源命令（设置后会覆盖 `jmcomic` 原生实现） |
 | `STORAGE_ROOT` | 否 | `./data/worker-storage` | 本地临时缓存目录 |
 | `DOWNLOAD_CONCURRENCY` | 否 | `2` | 本书内部的并发下载页数（1–16，小内存推荐 `1`–`2`） |
 | `OPERATION_TIMEOUT` | 否 | `180` | 单次 HTTP 请求超时秒数 |
