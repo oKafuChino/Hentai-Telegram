@@ -275,7 +275,7 @@ impl S3Client {
             );
         }
         instructions.apply_to_request_http1x(&mut req);
-        Ok(req.into_headers())
+        Ok(req.into_parts().0.headers)
     }
 
     pub async fn verify_bucket(&self) -> Result<BucketInfo, JobError> {

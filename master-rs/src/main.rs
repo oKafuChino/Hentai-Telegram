@@ -602,7 +602,7 @@ async fn main() {
             }
         }
         Commands::CheckStorage => match S3Client::from_settings(&settings) {
-            Some(s3) => match s3.check_bucket().await {
+            Some(s3) => match s3.verify_bucket().await {
                 Ok(info) => {
                     println!(
                         "{}",

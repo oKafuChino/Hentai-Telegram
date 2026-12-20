@@ -153,13 +153,6 @@ pub(crate) fn db_err(e: rusqlite::Error) -> JobError {
     JobError::job("DB_ERROR", format!("数据库错误: {e}"), true)
 }
 
-pub(crate) fn decode_json_or<T: serde::de::DeserializeOwned>(raw: Option<String>, default: T) -> T {
-    match raw {
-        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or(default),
-        _ => default,
-    }
-}
-
 pub(crate) fn decode_json_value(
     raw: Option<String>,
     default: serde_json::Value,
