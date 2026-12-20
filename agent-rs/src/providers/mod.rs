@@ -125,12 +125,12 @@ impl SourceProvider {
         page: &Page,
         destination: &Path,
         max_bytes: u64,
-    ) -> Result<(), AgentError> {
+    ) -> Result<usize, AgentError> {
         match self {
             Self::JmComic(p) => p.download(page, destination, max_bytes).await,
-            Self::NHentai(p) => p.download(page, destination, max_bytes).await,
-            Self::EHentai(p) => p.download(page, destination, max_bytes).await,
-            Self::Command(p) => p.download(page, destination, max_bytes).await,
+            Self::NHentai(p) => p.download(page, destination, max_bytes).await.map(|()| 0),
+            Self::EHentai(p) => p.download(page, destination, max_bytes).await.map(|()| 0),
+            Self::Command(p) => p.download(page, destination, max_bytes).await.map(|()| 0),
         }
     }
 }

@@ -16,7 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
+
+struct HeartbeatState {
+    sent_at: Instant,
+    telemetry: serde_json::Value,
+    can_claim: bool,
+}
 
 pub struct AgentRunner {
     cfg: AgentConfig,
@@ -25,6 +31,7 @@ pub struct AgentRunner {
     providers: HashMap<String, Arc<SourceProvider>>,
     started: Instant,
     staging: PathBuf,
+    hb_state: Mutex<Option<HeartbeatState>>,
 }
 
 impl AgentRunner {
@@ -112,6 +119,7 @@ impl AgentRunner {
             providers,
             started: Instant::now(),
             staging,
+            hb_state: Mutex::new(None),
         })
     }
 
@@ -165,29 +173,51 @@ impl AgentRunner {
             return false;
         }
 
-        let telemetry = collect_telemetry(self.started, &self.cfg.storage_root, self.cfg.download_concurrency);
-        let low_disk = self.is_disk_low();
-        let hb_req = HeartbeatRequest {
-            status: if low_disk { "DEGRADED".to_string() } else { "ONLINE".to_string() },
-            capabilities: caps.clone(),
-            meta: telemetry.clone(),
-            last_error: if low_disk {
-                Some("本地磁盘空间不足".to_string())
-            } else {
-                Some(String::new())
-            },
-            active_task_id: None,
-        };
-
-        let hb = match self.client.heartbeat(&hb_req).await {
-            Ok(res) => res,
-            Err(err) => {
-                eprintln!("{{\"level\":\"WARNING\",\"event\":\"heartbeat_failed\",\"error\":\"{err}\"}}");
-                return false;
+        let hb_interval = Duration::from_secs(self.cfg.heartbeat_interval_secs.max(5));
+        let (can_claim, telemetry) = {
+            let cached = self.hb_state.lock().await;
+            match &*cached {
+                Some(st) if st.sent_at.elapsed() < hb_interval => {
+                    (Some(st.can_claim), Some(st.telemetry.clone()))
+                }
+                _ => (None, None),
             }
         };
 
-        if low_disk || hb.drain_requested || !hb.enabled {
+        let (can_claim, telemetry) = if let (Some(ok), Some(tel)) = (can_claim, telemetry) {
+            (ok, tel)
+        } else {
+            let tel = collect_telemetry(self.started, &self.cfg.storage_root, self.cfg.download_concurrency);
+            let low_disk = self.is_disk_low();
+            let hb_req = HeartbeatRequest {
+                status: if low_disk { "DEGRADED".to_string() } else { "ONLINE".to_string() },
+                capabilities: caps.clone(),
+                meta: tel.clone(),
+                last_error: if low_disk {
+                    Some("本地磁盘空间不足".to_string())
+                } else {
+                    Some(String::new())
+                },
+                active_task_id: None,
+            };
+
+            let hb = match self.client.heartbeat(&hb_req).await {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("{{\"level\":\"WARNING\",\"event\":\"heartbeat_failed\",\"error\":\"{err}\"}}");
+                    return false;
+                }
+            };
+            let ok = !low_disk && !hb.drain_requested && hb.enabled;
+            *self.hb_state.lock().await = Some(HeartbeatState {
+                sent_at: Instant::now(),
+                telemetry: tel.clone(),
+                can_claim: ok,
+            });
+            (ok, tel)
+        };
+
+        if !can_claim {
             return false;
         }
 
@@ -201,6 +231,8 @@ impl AgentRunner {
         };
 
         self.execute_claimed(claimed).await;
+        // Force a fresh heartbeat on the next tick so Master sees idle state promptly.
+        *self.hb_state.lock().await = None;
         true
     }
 
@@ -457,10 +489,13 @@ impl AgentRunner {
                         return Err(AgentError::LeaseLost("任务租约已失效".to_string()));
                     }
                     let partial = stage.join(format!("{:06}.part", page.number));
-                    if let Err(e) = prov.download_page(&page, &partial, max_bytes).await {
-                        let _ = tokio::fs::remove_file(&partial).await;
-                        return Err(e);
-                    }
+                    let segments = match prov.download_page(&page, &partial, max_bytes).await {
+                        Ok(segs) => segs,
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&partial).await;
+                            return Err(e);
+                        }
+                    };
                     let ext = match detect_image_ext(&partial, max_bytes, max_pixels) {
                         Ok(ext) => ext,
                         Err(e) => {
@@ -472,13 +507,18 @@ impl AgentRunner {
                     tokio::fs::rename(&partial, &final_path).await.map_err(|e| {
                         AgentError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
                     })?;
-                    Ok::<(), AgentError>(())
+                    Ok::<(u32, usize), AgentError>((page.number, segments))
                 });
             }
 
+            let mut page_segments: HashMap<u32, usize> = HashMap::new();
             while let Some(res) = join_set.join_next().await {
                 match res {
-                    Ok(Ok(())) => {}
+                    Ok(Ok((page_num, segs))) => {
+                        if segs > 1 {
+                            page_segments.insert(page_num, segs);
+                        }
+                    }
                     Ok(Err(e)) => {
                         join_set.abort_all();
                         let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
@@ -492,7 +532,7 @@ impl AgentRunner {
                 }
             }
 
-            // Optimize & upload ONE page at a time to keep peak RSS ultra-low
+            // Optimize & upload ONE page at a time to keep peak RSS and CPU ultra-low
             let mut image_urls: Vec<String> = Vec::with_capacity(pages.len());
             let total_pages = pages.len();
             for page in &pages {
@@ -502,12 +542,13 @@ impl AgentRunner {
                 })?;
 
                 let is_first_image = ch_idx == 0 && page.number == 1;
+                let descramble_segments = page_segments.remove(&page.number).unwrap_or(0);
                 let policy_clone = policy.clone();
                 let upload_files = tokio::task::spawn_blocking(move || {
-                    optimize_and_slice_page(&img_path, &policy_clone, is_first_image)
+                    optimize_and_slice_page(&img_path, &policy_clone, is_first_image, descramble_segments)
                 })
                 .await
-                .map_err(|e| AgentError::job("INTERNAL", format!("图片处理失败: {e}"), false))?;
+                .map_err(|e| AgentError::job("INTERNAL", format!("图片处理失败: {e}"), false))??;
 
                 let total_slices = upload_files.len();
                 for (slice_idx, upload_file) in upload_files.iter().enumerate() {

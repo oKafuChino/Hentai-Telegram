@@ -38,3 +38,23 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Optimize hot image decoding/resizing/encoding and AES crates for speed so
+# low-spec VPS CPUs spend far less time processing each manga page.
+[profile.release.package.image]
+opt-level = 2
+
+[profile.release.package.zune-jpeg]
+opt-level = 2
+
+[profile.release.package.zune-core]
+opt-level = 2
+
+[profile.release.package.image-webp]
+opt-level = 2
+
+[profile.release.package.moxcms]
+opt-level = 2
+
+[profile.release.package.aes]
+opt-level = 2

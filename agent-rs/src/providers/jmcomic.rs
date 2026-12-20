@@ -8,15 +8,12 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use aes::Aes256;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use image::codecs::jpeg::JpegEncoder;
-use image::{ExtendedColorType, ImageBuffer, RgbImage};
+use image::{DynamicImage, GrayImage, ImageBuffer, RgbImage};
 use md5::{Digest, Md5};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,7 +28,6 @@ const APP_VERSION: &str = "2.1.15";
 const DEFAULT_SCRAMBLE_ID: u64 = 220_980;
 const SCRAMBLE_268850: u64 = 268_850;
 const SCRAMBLE_421926: u64 = 421_926;
-const MAX_PIXELS_FALLBACK: u64 = 50_000_000;
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const CHAPTER_CACHE_TTL: Duration = Duration::from_secs(600);
 const CHAPTER_CACHE_MAX: usize = 4;
@@ -244,20 +240,11 @@ pub fn get_num(photo_id: u64, scramble_id: u64, filename: &str) -> usize {
     ((last_ascii % modulus) * 2 + 2) as usize
 }
 
-/// Reassemble JMComic's reversed horizontal strips.
-/// The bottom strip of the scrambled image holds `height / segments + height % segments` rows
-/// and moves to the very top (`y = 0`) of the descrambled output.
-pub fn descramble_rgb_image(src: &RgbImage, segments: usize) -> RgbImage {
-    let width = src.width();
-    let height = src.height();
-    if segments <= 1 || width == 0 || height == 0 || (segments as u32) > height {
-        return src.clone();
-    }
+fn descramble_raw_bytes(width: u32, height: u32, channels: usize, src_raw: &[u8], segments: usize) -> Vec<u8> {
     let segs = segments as u32;
     let step = height / segs;
     let remainder = height % segs;
-    let row_bytes = width as usize * 3;
-    let src_raw = src.as_raw();
+    let row_bytes = width as usize * channels;
     let mut dst_raw = vec![0u8; src_raw.len()];
 
     let mut bottom = height;
@@ -272,78 +259,40 @@ pub fn descramble_rgb_image(src: &RgbImage, segments: usize) -> RgbImage {
         bottom -= rows;
         top += rows;
     }
+    dst_raw
+}
 
+/// Reassemble JMComic's reversed horizontal strips.
+/// The bottom strip of the scrambled image holds `height / segments + height % segments` rows
+/// and moves to the very top (`y = 0`) of the descrambled output.
+pub fn descramble_rgb_image(src: &RgbImage, segments: usize) -> RgbImage {
+    let width = src.width();
+    let height = src.height();
+    if segments <= 1 || width == 0 || height == 0 || (segments as u32) > height {
+        return src.clone();
+    }
+    let dst_raw = descramble_raw_bytes(width, height, 3, src.as_raw(), segments);
     ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length")
 }
 
-fn is_gif_file(path: &Path) -> bool {
-    let mut header = [0u8; 6];
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(n) = f.read(&mut header) else {
-        return false;
-    };
-    n >= 6 && (&header == b"GIF87a" || &header == b"GIF89a")
-}
-
-fn descramble_file(
-    raw_path: &Path,
-    destination: &Path,
-    segments: usize,
-    max_bytes: u64,
-    max_pixels: u64,
-) -> Result<(), AgentError> {
-    if is_gif_file(raw_path) || segments == 0 {
-        std::fs::rename(raw_path, destination)
-            .map_err(|e| AgentError::job("FILESYSTEM", format!("保存 JMComic 图片失败: {e}"), false))?;
-        return Ok(());
+/// Descramble a decoded `DynamicImage` while preserving `L8` grayscale buffers (1/3 RAM & memcpy).
+pub fn descramble_dynamic_image(img: DynamicImage, segments: usize) -> DynamicImage {
+    let width = img.width();
+    let height = img.height();
+    if segments <= 1 || width == 0 || height == 0 || (segments as u32) > height {
+        return img;
     }
-
-    let (w, h) = image::ImageReader::open(raw_path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|_| AgentError::job("BAD_IMAGE", "无法识别 JMComic 图片格式", false))?
-        .into_dimensions()
-        .map_err(|_| AgentError::job("BAD_IMAGE", "无法解析 JMComic 图片尺寸", false))?;
-    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > max_pixels {
-        return Err(AgentError::job("IMAGE_LIMIT", "JMComic 图片分辨率超出限制", false));
+    if let DynamicImage::ImageLuma8(gray) = img {
+        let dst_raw = descramble_raw_bytes(width, height, 1, gray.as_raw(), segments);
+        let out: GrayImage =
+            ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+        return DynamicImage::ImageLuma8(out);
     }
-
-    let img = image::ImageReader::open(raw_path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|_| AgentError::job("BAD_IMAGE", "无法识别 JMComic 混淆图片格式", false))?
-        .decode()
-        .map_err(|_| AgentError::job("BAD_IMAGE", "无法解码 JMComic 混淆图片", false))?;
     let rgb = img.to_rgb8();
-    drop(img);
-
-    let descrambled = descramble_rgb_image(&rgb, segments);
-    drop(rgb);
-
-    let file = File::create(destination)
-        .map_err(|e| AgentError::job("FILESYSTEM", format!("创建 JMComic 解密图片失败: {e}"), false))?;
-    let mut writer = BufWriter::new(file);
-    let mut encoder = JpegEncoder::new_with_quality(&mut writer, 95);
-    encoder
-        .encode(
-            descrambled.as_raw(),
-            descrambled.width(),
-            descrambled.height(),
-            ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| AgentError::job("BAD_IMAGE", format!("编码 JMComic 还原图片失败: {e}"), false))?;
-    writer
-        .flush()
-        .map_err(|e| AgentError::job("FILESYSTEM", format!("刷新 JMComic 还原图片失败: {e}"), false))?;
-    drop(writer);
-    drop(descrambled);
-
-    let size = std::fs::metadata(destination).map(|m| m.len()).unwrap_or(0);
-    if size == 0 || size > max_bytes {
-        let _ = std::fs::remove_file(destination);
-        return Err(AgentError::job("SIZE_LIMIT", "还原后的 JMComic 图片超出大小限制", false));
-    }
-    Ok(())
+    let dst_raw = descramble_raw_bytes(width, height, 3, rgb.as_raw(), segments);
+    let out: RgbImage =
+        ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+    DynamicImage::ImageRgb8(out)
 }
 
 fn parse_u64_field(value: Option<&Value>) -> Option<u64> {
@@ -970,7 +919,10 @@ impl JmProvider {
         Ok(pages)
     }
 
-    pub async fn download(&self, page: &Page, destination: &Path, max_bytes: u64) -> Result<(), AgentError> {
+    /// Stream raw image bytes directly to `destination` and return the required descramble
+    /// segment count (`0` for unscrambled/GIF images). Descrambling runs in the single-page
+    /// optimize pass so each JMComic page is decoded and encoded only ONCE.
+    pub async fn download(&self, page: &Page, destination: &Path, max_bytes: u64) -> Result<usize, AgentError> {
         let (photo_id, index) = parse_page_ref(&page.url)?;
         let detail = self.get_photo_detail(photo_id).await?;
         let filename = detail
@@ -980,13 +932,6 @@ impl JmProvider {
             .clone();
 
         let segments = get_num(detail.photo_id, detail.scramble_id, &filename);
-        let raw_path = if segments > 0 {
-            let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-            parent.join(format!("{:06}.jmraw", page.number))
-        } else {
-            destination.to_path_buf()
-        };
-
         let image_domains = self.state.lock().await.image_domains.clone();
         let mut downloaded = false;
         let mut last_err = AgentError::job("NETWORK", "JMComic 无可用图床域名", true);
@@ -1029,9 +974,9 @@ impl JmProvider {
                 continue;
             }
 
-            match stream_response_to_file(resp, &raw_path, max_bytes, "JMComic").await {
+            match stream_response_to_file(resp, destination, max_bytes, "JMComic").await {
                 Ok(0) => {
-                    let _ = tokio::fs::remove_file(&raw_path).await;
+                    let _ = tokio::fs::remove_file(destination).await;
                     last_err = AgentError::job("BAD_IMAGE", "JMComic 返回了空图片", true);
                     continue;
                 }
@@ -1047,7 +992,7 @@ impl JmProvider {
                     break;
                 }
                 Err(e) => {
-                    let _ = tokio::fs::remove_file(&raw_path).await;
+                    let _ = tokio::fs::remove_file(destination).await;
                     last_err = e;
                     if matches!(last_err.code(), "SIZE_LIMIT") {
                         return Err(last_err);
@@ -1060,19 +1005,7 @@ impl JmProvider {
             return Err(last_err);
         }
 
-        if segments > 0 {
-            let src = raw_path.clone();
-            let dst = destination.to_path_buf();
-            let res = tokio::task::spawn_blocking(move || {
-                descramble_file(&src, &dst, segments, max_bytes, MAX_PIXELS_FALLBACK)
-            })
-            .await
-            .map_err(|e| AgentError::job("INTERNAL", format!("JMComic 解密线程失败: {e}"), false))?;
-            let _ = tokio::fs::remove_file(&raw_path).await;
-            res?;
-        }
-
-        Ok(())
+        Ok(segments)
     }
 }
 
@@ -1215,15 +1148,19 @@ mod tests {
     }
 
     #[test]
-    fn descrambles_raw_file_without_image_extension() {
-        let dir = std::env::temp_dir().join("ht_jm_raw_ext_test");
+    fn descrambles_dynamic_luma_and_part_file() {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::ExtendedColorType;
+        use std::fs::File;
+        use std::io::{BufWriter, Write};
+
+        let dir = std::env::temp_dir().join("ht_jm_part_opt_test");
         let _ = std::fs::create_dir_all(&dir);
-        let raw_path = dir.join("000001.jmraw");
-        let dst_path = dir.join("000001.part");
+        let part_path = dir.join("000001.part");
 
         let img = RgbImage::from_pixel(4, 10, Rgb([12, 34, 56]));
         {
-            let file = File::create(&raw_path).unwrap();
+            let file = File::create(&part_path).unwrap();
             let mut writer = BufWriter::new(file);
             let mut enc = JpegEncoder::new_with_quality(&mut writer, 90);
             enc.encode(img.as_raw(), 4, 10, ExtendedColorType::Rgb8)
@@ -1231,9 +1168,15 @@ mod tests {
             writer.flush().unwrap();
         }
 
-        descramble_file(&raw_path, &dst_path, 2, 1024 * 1024, 1000).unwrap();
-        let ext = crate::providers::detect_image_ext(&dst_path, 1024 * 1024, 1000).unwrap();
+        let ext = crate::providers::detect_image_ext(&part_path, 1024 * 1024, 1000).unwrap();
         assert_eq!(ext, ".jpg");
+
+        let gray = GrayImage::from_fn(2, 6, |_x, y| image::Luma([y as u8]));
+        let out = descramble_dynamic_image(DynamicImage::ImageLuma8(gray), 2);
+        assert!(matches!(out, DynamicImage::ImageLuma8(_)));
+        let restored = out.to_luma8();
+        assert_eq!(restored.get_pixel(0, 0)[0], 3);
+        assert_eq!(restored.get_pixel(0, 3)[0], 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
