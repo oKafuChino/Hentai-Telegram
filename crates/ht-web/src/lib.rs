@@ -8,7 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 use ht_core::Settings;
 use ht_db::Db;

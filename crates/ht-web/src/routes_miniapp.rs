@@ -833,12 +833,20 @@ pub async fn list_manga(
                 .and_then(|v| v.as_i64())
                 .filter(|_| !ch_id.is_empty())
                 .map(|mid| channel_post_link(ch_id, mid));
-            let src = obj.get("source").and_then(|v| v.as_str()).unwrap_or("");
-            let sid = obj.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+            let src = obj
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sid = obj
+                .get("source_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             obj.insert("channel_link".to_string(), json!(link));
             obj.insert(
                 "source_url".to_string(),
-                json!(original_work_url(src, sid, &[])),
+                json!(original_work_url(&src, &sid, &[])),
             );
         }
     }

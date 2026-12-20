@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct ChapterSnapshot {
     pub source_id: String,
     pub ordinal: i64,
@@ -10,6 +11,7 @@ pub struct ChapterSnapshot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct MangaSnapshot {
     pub source: String,
     pub source_id: String,
@@ -19,6 +21,7 @@ pub struct MangaSnapshot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct ClaimedTask {
     pub id: String,
     pub source: String,
@@ -30,6 +33,7 @@ pub struct ClaimedTask {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct ClaimedChapter {
     pub id: i64,
     pub source_id: String,
@@ -95,6 +99,7 @@ pub struct ApiEnvelope<T> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct HeartbeatResponse {
     #[serde(default)]
     pub drain_requested: bool,
