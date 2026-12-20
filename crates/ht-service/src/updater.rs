@@ -1,0 +1,294 @@
+use ht_core::security::{redact_secrets, unix_now};
+use ht_db::Db;
+use ht_storage::LibrarySyncer;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio::sync::{Mutex, Notify};
+
+#[derive(Clone)]
+pub struct SelfUpdater {
+    pub db: Db,
+    pub data_dir: PathBuf,
+    pub update_command: String,
+    pub syncer: LibrarySyncer,
+    pub restart_notify: Arc<Notify>,
+    pub secrets: Vec<String>,
+    lock: Arc<Mutex<()>>,
+}
+
+impl SelfUpdater {
+    pub fn new(
+        db: Db,
+        data_dir: PathBuf,
+        update_command: String,
+        syncer: LibrarySyncer,
+        restart_notify: Arc<Notify>,
+        secrets: Vec<String>,
+    ) -> Self {
+        Self {
+            db,
+            data_dir,
+            update_command: update_command.trim().to_string(),
+            syncer,
+            restart_notify,
+            secrets,
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn trigger_restart(&self) {
+        self.restart_notify.notify_waiters();
+    }
+
+    fn has_host_updater(&self) -> bool {
+        self.data_dir.join(".host_updater_ready").is_file()
+    }
+
+    fn is_missing_host_script(args: &[String]) -> bool {
+        for tok in args {
+            if tok.ends_with("update.sh") && !Path::new(tok).exists() {
+                return true;
+            }
+        }
+        if args.len() >= 2 {
+            let base = Path::new(&args[0])
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if matches!(base, "bash" | "sh" | "zsh") {
+                let target = &args[1];
+                if !target.starts_with('-')
+                    && (target.contains('/') || target.contains('\\'))
+                    && !Path::new(target).exists()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub async fn run_update<F>(
+        &self,
+        chat_id: i64,
+        message_id: Option<i64>,
+        force: bool,
+        on_progress: F,
+    ) -> Result<Value, String>
+    where
+        F: Fn(&str),
+    {
+        let Ok(_guard) = self.lock.try_lock() else {
+            return Err("已有更新操作正在执行，请稍候".to_string());
+        };
+        let active = self.db.count_active_tasks().unwrap_or(0);
+        if active > 0 && !force {
+            return Err(format!(
+                "当前还有 {active} 个未结束的任务，请等待任务完成后更新，或发送 /update force 强制更新"
+            ));
+        }
+
+        if !self.update_command.is_empty() {
+            let args: Vec<String> = self
+                .update_command
+                .split_whitespace()
+                .map(String::from)
+                .collect();
+            if args.is_empty() {
+                return Err("UPDATE_COMMAND 为空".to_string());
+            }
+            if Self::is_missing_host_script(&args) {
+                if self.has_host_updater() {
+                    return self
+                        .run_host_trigger(chat_id, message_id, force, on_progress)
+                        .await;
+                }
+                return Err(format!(
+                    "UPDATE_COMMAND 指向的宿主机脚本在当前容器内不存在。请删除 .env 中的 UPDATE_COMMAND，并在宿主机运行: bash /opt/Hentai-Telegram/scripts/setup_host_updater.sh"
+                ));
+            }
+            self.syncer.sync_to_r2(&self.db).await;
+            on_progress("⏳ 正在执行自定义更新命令...");
+            let output = tokio::time::timeout(
+                Duration::from_secs(300),
+                Command::new(&args[0])
+                    .args(&args[1..])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output(),
+            )
+            .await
+            .map_err(|_| "自定义更新命令执行超时".to_string())?
+            .map_err(|e| format!("自定义更新命令启动失败: {e}"))?;
+
+            let out_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let err_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !output.status.success() {
+                let raw = if !err_str.is_empty() {
+                    err_str
+                } else {
+                    out_str
+                };
+                let safe = redact_secrets(&raw, &self.secrets, false, None);
+                let tail: String = safe
+                    .chars()
+                    .rev()
+                    .take(1200)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                return Err(format!("自定义更新命令执行失败：{tail}"));
+            }
+            let raw = if !out_str.is_empty() {
+                out_str
+            } else {
+                err_str
+            };
+            let safe = redact_secrets(&raw, &self.secrets, false, None);
+            let tail: String = safe
+                .chars()
+                .rev()
+                .take(1200)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            return Ok(json!({
+                "mode": "command",
+                "updated": true,
+                "restarting": false,
+                "output": tail,
+            }));
+        }
+
+        if self.has_host_updater() {
+            return self
+                .run_host_trigger(chat_id, message_id, force, on_progress)
+                .await;
+        }
+        Err(
+            "当前运行在容器环境中且未启用宿主机自动更新服务。\n请在宿主机执行一次：bash /opt/Hentai-Telegram/scripts/setup_host_updater.sh，或直接在宿主机运行 bash /opt/Hentai-Telegram/update.sh"
+                .to_string(),
+        )
+    }
+
+    async fn run_host_trigger<F>(
+        &self,
+        chat_id: i64,
+        message_id: Option<i64>,
+        force: bool,
+        on_progress: F,
+    ) -> Result<Value, String>
+    where
+        F: Fn(&str),
+    {
+        let req_file = self.data_dir.join("update.request");
+        let run_file = self.data_dir.join("update.running");
+        let status_file = self.data_dir.join("update.status");
+        let commit_file = self.data_dir.join(".app_commit");
+
+        let old_commit: String = std::fs::read_to_string(&commit_file)
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(12)
+            .collect();
+        if run_file.is_file() {
+            return Err("已有宿主机更新任务正在执行，请稍后再试".to_string());
+        }
+        let _ = std::fs::remove_file(&status_file);
+        self.syncer.sync_to_r2(&self.db).await;
+
+        let notify_payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "old_commit": old_commit.chars().take(7).collect::<String>(),
+            "new_commit": "",
+        });
+        let _ = self
+            .db
+            .set_setting("pending_update_notify", &notify_payload.to_string());
+
+        let tmp = self
+            .data_dir
+            .join(format!(".update_req.{}", uuid::Uuid::new_v4().simple()));
+        let req_json = json!({ "force": force, "requested_at": unix_now() }).to_string();
+        if let Err(e) =
+            std::fs::write(&tmp, req_json).and_then(|_| std::fs::rename(&tmp, &req_file))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = self.db.set_setting("pending_update_notify", "");
+            return Err(format!("写入更新请求文件失败: {e}"));
+        }
+
+        on_progress("⏳ 已通知宿主机执行更新（检查代码并重建容器），请稍候...");
+        let start = Instant::now();
+        let mut picked_up = false;
+
+        while start.elapsed() < Duration::from_secs(300) {
+            if status_file.is_file() {
+                let raw = std::fs::read_to_string(&status_file).unwrap_or_default();
+                let _ = std::fs::remove_file(&status_file);
+                let status: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("读取宿主机更新结果失败：{e}"))?;
+                if !status.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let msg = status
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("未知错误");
+                    let safe = redact_secrets(msg, &self.secrets, false, Some(1200));
+                    let _ = self.db.set_setting("pending_update_notify", "");
+                    return Err(format!("宿主机更新失败：{safe}"));
+                }
+                let commit = status
+                    .get("commit")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let updated = status
+                    .get("updated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !updated {
+                    let _ = self.db.set_setting("pending_update_notify", "");
+                    return Ok(json!({
+                        "mode": "git", "updated": false, "restarting": false,
+                        "old_commit": if commit.is_empty() { old_commit.clone() } else { commit.clone() },
+                        "new_commit": if commit.is_empty() { old_commit } else { commit },
+                        "commits": [],
+                    }));
+                }
+                return Ok(json!({
+                    "mode": "host_trigger", "updated": true, "restarting": false,
+                    "old_commit": old_commit, "new_commit": commit, "commits": [],
+                }));
+            }
+            if !picked_up && (run_file.is_file() || !req_file.is_file()) {
+                picked_up = true;
+            }
+            if !picked_up && start.elapsed() >= Duration::from_secs(10) {
+                let _ = std::fs::remove_file(&req_file);
+                let _ = self.db.set_setting("pending_update_notify", "");
+                return Err(
+                    "宿主机自动更新监听器未响应，请检查 `systemctl status hentai-telegram-updater.path` 或直接在宿主机运行 `bash /opt/Hentai-Telegram/update.sh`"
+                        .to_string(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !picked_up {
+            let _ = std::fs::remove_file(&req_file);
+        }
+        let _ = self.db.set_setting("pending_update_notify", "");
+        Err(
+            "等待宿主机更新超时，请检查宿主机 docker compose 日志或手动执行 bash update.sh"
+                .to_string(),
+        )
+    }
+}

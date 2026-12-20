@@ -1,13 +1,13 @@
 //! Pure-Rust native JMComic mobile API provider and horizontal-strip image descrambler.
 //! Zero Python / OpenSSL / C-toolchain dependencies; musl static-build friendly.
 
-use crate::error::AgentError;
-use crate::models::Page;
-use crate::providers::stream_response_to_file;
+use crate::stream_response_to_file;
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
 use aes::Aes256;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use ht_core::JobError;
+use ht_core::{normalize_tags, Chapter, Manga, Page};
 use image::{DynamicImage, GrayImage, ImageBuffer, RgbImage};
 use md5::{Digest, Md5};
 use regex::Regex;
@@ -115,7 +115,10 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
         return None;
     }
     let labels: Vec<&str> = host.split('.').collect();
-    if labels.iter().any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-')) {
+    if labels
+        .iter()
+        .any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-'))
+    {
         return None;
     }
     if let Some(tld) = labels.last() {
@@ -127,7 +130,7 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
 }
 
 /// Parse a JMComic photo/chapter ID from numeric string, `JM<id>`, or album/photo URL.
-pub fn parse_photo_id(reference: &str) -> Result<u64, AgentError> {
+pub fn parse_photo_id(reference: &str) -> Result<u64, JobError> {
     let trimmed = reference.trim();
     let stripped = trimmed
         .strip_prefix("JM")
@@ -141,38 +144,42 @@ pub fn parse_photo_id(reference: &str) -> Result<u64, AgentError> {
     {
         return stripped
             .parse::<u64>()
-            .map_err(|_| AgentError::job("JM_REF", "无效的 JMComic 章节编号", false));
+            .map_err(|_| JobError::job("JM_REF", "无效的 JMComic 章节编号", false));
     }
     if let Some(caps) = jm_url_id_re().captures(trimmed) {
         return caps[1]
             .parse::<u64>()
-            .map_err(|_| AgentError::job("JM_REF", "无效的 JMComic 章节链接", false));
+            .map_err(|_| JobError::job("JM_REF", "无效的 JMComic 章节链接", false));
     }
-    Err(AgentError::job("JM_REF", "无法解析 JMComic 章节编号", false))
+    Err(JobError::job("JM_REF", "无法解析 JMComic 章节编号", false))
 }
 
 /// Parse Master's `jm:<photo_id>:<index>` page reference.
-pub fn parse_page_ref(reference: &str) -> Result<(u64, usize), AgentError> {
+pub fn parse_page_ref(reference: &str) -> Result<(u64, usize), JobError> {
     let rest = reference
         .trim()
         .strip_prefix("jm:")
-        .ok_or_else(|| AgentError::job("JM_PAGE_REF", "无效的 JMComic 图片引用", false))?;
+        .ok_or_else(|| JobError::job("JM_PAGE_REF", "无效的 JMComic 图片引用", false))?;
     let (id_str, idx_str) = rest
         .split_once(':')
-        .ok_or_else(|| AgentError::job("JM_PAGE_REF", "无效的 JMComic 图片引用格式", false))?;
+        .ok_or_else(|| JobError::job("JM_PAGE_REF", "无效的 JMComic 图片引用格式", false))?;
     if id_str.is_empty()
         || idx_str.is_empty()
         || !id_str.bytes().all(|b| b.is_ascii_digit())
         || !idx_str.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(AgentError::job("JM_PAGE_REF", "无效的 JMComic 图片引用参数", false));
+        return Err(JobError::job(
+            "JM_PAGE_REF",
+            "无效的 JMComic 图片引用参数",
+            false,
+        ));
     }
     let photo_id = id_str
         .parse::<u64>()
-        .map_err(|_| AgentError::job("JM_PAGE_REF", "JMComic 章节编号越界", false))?;
+        .map_err(|_| JobError::job("JM_PAGE_REF", "JMComic 章节编号越界", false))?;
     let index = idx_str
         .parse::<usize>()
-        .map_err(|_| AgentError::job("JM_PAGE_REF", "JMComic 页索引越界", false))?;
+        .map_err(|_| JobError::job("JM_PAGE_REF", "JMComic 页索引越界", false))?;
     Ok((photo_id, index))
 }
 
@@ -190,20 +197,28 @@ async fn read_response_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
     label: &str,
-) -> Result<Vec<u8>, AgentError> {
+) -> Result<Vec<u8>, JobError> {
     if let Some(cl) = resp.content_length() {
         if cl > max_bytes as u64 {
-            return Err(AgentError::job("SIZE_LIMIT", format!("{label}超出大小限制"), false));
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                format!("{label}超出大小限制"),
+                false,
+            ));
         }
     }
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| AgentError::job("NETWORK", format!("读取{label}失败: {e}"), true))?
+        .map_err(|e| JobError::job("NETWORK", format!("读取{label}失败: {e}"), true))?
     {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(AgentError::job("SIZE_LIMIT", format!("{label}超出大小限制"), false));
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                format!("{label}超出大小限制"),
+                false,
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -218,9 +233,9 @@ pub fn make_token_headers(ts: u64, secret: &str) -> (String, String) {
 }
 
 /// Decrypt AES-256-ECB ciphertext with PKCS7 padding.
-pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, AgentError> {
+pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, JobError> {
     if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
-        return Err(AgentError::job("JM_DECRYPT", "JMComic 密文长度无效", false));
+        return Err(JobError::job("JM_DECRYPT", "JMComic 密文长度无效", false));
     }
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let mut buf = ciphertext.to_vec();
@@ -229,35 +244,43 @@ pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Ve
     }
     let pad = *buf
         .last()
-        .ok_or_else(|| AgentError::job("JM_DECRYPT", "JMComic 解密结果为空", false))?;
+        .ok_or_else(|| JobError::job("JM_DECRYPT", "JMComic 解密结果为空", false))?;
     let pad_len = pad as usize;
     if pad_len == 0 || pad_len > 16 || pad_len > buf.len() {
-        return Err(AgentError::job("JM_DECRYPT", "JMComic PKCS7 填充无效", false));
+        return Err(JobError::job("JM_DECRYPT", "JMComic PKCS7 填充无效", false));
     }
     if !buf[buf.len() - pad_len..].iter().all(|&b| b == pad) {
-        return Err(AgentError::job("JM_DECRYPT", "JMComic PKCS7 填充校验失败", false));
+        return Err(JobError::job(
+            "JM_DECRYPT",
+            "JMComic PKCS7 填充校验失败",
+            false,
+        ));
     }
     buf.truncate(buf.len() - pad_len);
     Ok(buf)
 }
 
 /// Decode base64 + AES-256-ECB encrypted JMComic API response `data` payload.
-pub fn decode_resp_data(data_b64: &str, key_prefix: &str, secret: &str) -> Result<String, AgentError> {
+pub fn decode_resp_data(
+    data_b64: &str,
+    key_prefix: &str,
+    secret: &str,
+) -> Result<String, JobError> {
     let compact: Vec<u8> = data_b64
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
     let ciphertext = BASE64_STANDARD
         .decode(&compact)
-        .map_err(|_| AgentError::job("JM_DECRYPT", "JMComic Base64 响应解码失败", false))?;
+        .map_err(|_| JobError::job("JM_DECRYPT", "JMComic Base64 响应解码失败", false))?;
     let key_hex = md5_hex(&format!("{key_prefix}{secret}"));
     let key_bytes: &[u8; 32] = key_hex
         .as_bytes()
         .try_into()
-        .map_err(|_| AgentError::job("JM_DECRYPT", "JMComic 密钥长度无效", false))?;
+        .map_err(|_| JobError::job("JM_DECRYPT", "JMComic 密钥长度无效", false))?;
     let plaintext = aes_256_ecb_decrypt_pkcs7(&ciphertext, key_bytes)?;
     String::from_utf8(plaintext)
-        .map_err(|_| AgentError::job("JM_DECRYPT", "JMComic 响应不是有效的 UTF-8 文本", false))
+        .map_err(|_| JobError::job("JM_DECRYPT", "JMComic 响应不是有效的 UTF-8 文本", false))
 }
 
 /// Calculate JMComic horizontal strip count (`0` means no descrambling).
@@ -283,7 +306,13 @@ pub fn get_num(photo_id: u64, scramble_id: u64, filename: &str) -> usize {
     ((last_ascii % modulus) * 2 + 2) as usize
 }
 
-fn descramble_raw_bytes(width: u32, height: u32, channels: usize, src_raw: &[u8], segments: usize) -> Vec<u8> {
+fn descramble_raw_bytes(
+    width: u32,
+    height: u32,
+    channels: usize,
+    src_raw: &[u8],
+    segments: usize,
+) -> Vec<u8> {
     let segs = segments as u32;
     let step = height / segs;
     let remainder = height % segs;
@@ -334,21 +363,21 @@ pub fn descramble_dynamic_image(img: DynamicImage, segments: usize) -> DynamicIm
     match img {
         DynamicImage::ImageLuma8(gray) => {
             let dst_raw = descramble_raw_bytes(width, height, 1, gray.as_raw(), segments);
-            let out: GrayImage =
-                ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+            let out: GrayImage = ImageBuffer::from_raw(width, height, dst_raw)
+                .expect("dimensions match buffer length");
             DynamicImage::ImageLuma8(out)
         }
         DynamicImage::ImageRgb8(rgb) => {
             let dst_raw = descramble_raw_bytes(width, height, 3, rgb.as_raw(), segments);
-            let out: RgbImage =
-                ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+            let out: RgbImage = ImageBuffer::from_raw(width, height, dst_raw)
+                .expect("dimensions match buffer length");
             DynamicImage::ImageRgb8(out)
         }
         other => {
             let rgb = other.into_rgb8();
             let dst_raw = descramble_raw_bytes(width, height, 3, rgb.as_raw(), segments);
-            let out: RgbImage =
-                ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+            let out: RgbImage = ImageBuffer::from_raw(width, height, dst_raw)
+                .expect("dimensions match buffer length");
             DynamicImage::ImageRgb8(out)
         }
     }
@@ -415,19 +444,19 @@ enum ApiJsonOutcome {
         status: u16,
         msg: String,
     },
-    Retry(AgentError),
+    Retry(JobError),
 }
 
 fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> ApiJsonOutcome {
     if status == 429 {
-        return ApiJsonOutcome::Retry(AgentError::job(
+        return ApiJsonOutcome::Retry(JobError::job(
             "RATE_LIMIT",
             format!("JMComic 请求被限流 ({domain})，请稍后重试"),
             true,
         ));
     }
     if status >= 500 {
-        return ApiJsonOutcome::Retry(AgentError::job(
+        return ApiJsonOutcome::Retry(JobError::job(
             "SERVER_ERROR",
             format!("JMComic API 服务异常 ({domain}): HTTP {status}"),
             true,
@@ -437,7 +466,7 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
     let text = match std::str::from_utf8(body) {
         Ok(t) => t.trim().trim_start_matches('\u{feff}').trim(),
         Err(_) => {
-            return ApiJsonOutcome::Retry(AgentError::job(
+            return ApiJsonOutcome::Retry(JobError::job(
                 "JM_API",
                 format!("JMComic API 响应编码无效 ({domain}, HTTP {status})"),
                 true,
@@ -449,13 +478,13 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
         Ok(v) if v.is_object() => v,
         _ => {
             if matches!(status, 404 | 410) {
-                return ApiJsonOutcome::Retry(AgentError::job(
+                return ApiJsonOutcome::Retry(JobError::job(
                     "JM_API_404",
                     format!("JMComic API 域名 {domain} 返回非 JSON HTTP {status}（可能域名或接口已失效）"),
                     true,
                 ));
             }
-            return ApiJsonOutcome::Retry(AgentError::job(
+            return ApiJsonOutcome::Retry(JobError::job(
                 "JM_API",
                 format!("JMComic API 域名 {domain} 返回无效 JSON (HTTP {status})"),
                 true,
@@ -480,7 +509,7 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
         };
     }
     if code == 429 {
-        return ApiJsonOutcome::Retry(AgentError::job(
+        return ApiJsonOutcome::Retry(JobError::job(
             "RATE_LIMIT",
             format!("JMComic 请求被限流 ({domain})，请稍后重试"),
             true,
@@ -488,14 +517,14 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
     }
     if code != 200 {
         let detail = if msg.is_empty() { "未知错误" } else { &msg };
-        return ApiJsonOutcome::Retry(AgentError::job(
+        return ApiJsonOutcome::Retry(JobError::job(
             "JM_API",
             format!("JMComic API 错误 ({domain}, code={code}): {detail}"),
             true,
         ));
     }
     if status != 200 {
-        return ApiJsonOutcome::Retry(AgentError::job(
+        return ApiJsonOutcome::Retry(JobError::job(
             "JM_HTTP",
             format!("JMComic API 返回异常状态 ({domain}): HTTP {status}"),
             true,
@@ -506,20 +535,18 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
         Some(Value::String(b64)) => match decode_resp_data(b64, &ts.to_string(), APP_DATA_SECRET) {
             Ok(decrypted) => match serde_json::from_str::<Value>(&decrypted) {
                 Ok(val) => ApiJsonOutcome::Ok(val),
-                Err(_) => ApiJsonOutcome::Retry(AgentError::job(
+                Err(_) => ApiJsonOutcome::Retry(JobError::job(
                     "JM_API",
                     format!("JMComic 解密后 JSON 无效 ({domain})"),
                     true,
                 )),
             },
-            Err(e) => ApiJsonOutcome::Retry(AgentError::job(
-                e.code(),
-                format!("{e} ({domain})"),
-                true,
-            )),
+            Err(e) => {
+                ApiJsonOutcome::Retry(JobError::job(e.code(), format!("{e} ({domain})"), true))
+            }
         },
         Some(other @ (Value::Object(_) | Value::Array(_))) => ApiJsonOutcome::Ok(other.clone()),
-        Some(_) | None => ApiJsonOutcome::Retry(AgentError::job(
+        Some(_) | None => ApiJsonOutcome::Retry(JobError::job(
             "JM_API",
             format!("JMComic API 响应缺少有效 data 字段 ({domain})"),
             true,
@@ -620,7 +647,8 @@ impl JmProvider {
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(bytes) = read_response_bounded(resp, 256 * 1024, "JMComic 域名响应").await else {
+            let Ok(bytes) = read_response_bounded(resp, 256 * 1024, "JMComic 域名响应").await
+            else {
                 continue;
             };
             let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -654,7 +682,7 @@ impl JmProvider {
         domain: &str,
         path_and_query: &str,
         secret: &str,
-    ) -> Result<(u64, u16, Vec<u8>), AgentError> {
+    ) -> Result<(u64, u16, Vec<u8>), JobError> {
         let ts = current_unix_secs();
         let (token, token_param) = make_token_headers(ts, secret);
         let url = format!("https://{domain}{path_and_query}");
@@ -671,11 +699,17 @@ impl JmProvider {
             .send()
             .await
             .map_err(|e| {
-                AgentError::job("NETWORK", format!("JMComic API 连接失败 ({domain}): {e}"), true)
+                JobError::job(
+                    "NETWORK",
+                    format!("JMComic API 连接失败 ({domain}): {e}"),
+                    true,
+                )
             })?;
 
         let status = resp.status().as_u16();
-        let bytes = read_response_bounded(resp, JSON_LIMIT, &format!("JMComic API 响应 ({domain})")).await?;
+        let bytes =
+            read_response_bounded(resp, JSON_LIMIT, &format!("JMComic API 响应 ({domain})"))
+                .await?;
         Ok((ts, status, bytes))
     }
 
@@ -684,35 +718,43 @@ impl JmProvider {
         path_and_query: &str,
         secret: &str,
         required_substring: Option<&str>,
-    ) -> Result<(u64, String), AgentError> {
+    ) -> Result<(u64, String), JobError> {
         if !self.has_custom_domains {
             let _ = self.refresh_api_domains_from_server().await;
         }
 
-        let mut last_err = AgentError::job("NETWORK", "JMComic 无可用 API 域名", true);
+        let mut last_err = JobError::job("NETWORK", "JMComic 无可用 API 域名", true);
         let domains = self.state.lock().await.api_domains.clone();
         for domain in domains {
-            let (ts, status, bytes) = match self.send_api_request(&domain, path_and_query, secret).await
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
+            let (ts, status, bytes) =
+                match self.send_api_request(&domain, path_and_query, secret).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                };
             if status == 429 {
-                return Err(AgentError::job("RATE_LIMIT", "JMComic 请求被限流，请稍后重试", true));
+                return Err(JobError::job(
+                    "RATE_LIMIT",
+                    "JMComic 请求被限流，请稍后重试",
+                    true,
+                ));
             }
             if status != 200 {
-                last_err = AgentError::job(
-                    if matches!(status, 404 | 410) { "JM_API_404" } else { "JM_HTTP" },
+                last_err = JobError::job(
+                    if matches!(status, 404 | 410) {
+                        "JM_API_404"
+                    } else {
+                        "JM_HTTP"
+                    },
                     format!("JMComic API 返回异常状态 ({domain}): HTTP {status}"),
                     true,
                 );
                 continue;
             }
             let Ok(text) = String::from_utf8(bytes) else {
-                last_err = AgentError::job(
+                last_err = JobError::job(
                     "JM_API",
                     format!("JMComic API 响应编码无效 ({domain})"),
                     true,
@@ -721,7 +763,7 @@ impl JmProvider {
             };
             if let Some(needle) = required_substring {
                 if !text.contains(needle) {
-                    last_err = AgentError::job(
+                    last_err = JobError::job(
                         "JM_API",
                         format!("JMComic API 响应内容不完整 ({domain})"),
                         true,
@@ -736,42 +778,48 @@ impl JmProvider {
         Err(last_err)
     }
 
-    async fn api_get_json(&self, path_and_query: &str) -> Result<Value, AgentError> {
+    async fn api_get_json(&self, path_and_query: &str) -> Result<Value, JobError> {
         if !self.has_custom_domains {
             let _ = self.refresh_api_domains_from_server().await;
         }
 
-        let mut last_err = AgentError::job("NETWORK", "JMComic 无可用 API 域名", true);
+        let mut last_err = JobError::job("NETWORK", "JMComic 无可用 API 域名", true);
         let mut json_not_found: Option<(String, u16, String)> = None;
         let mut saw_retryable_err = false;
         let domains = self.state.lock().await.api_domains.clone();
 
         for domain in domains {
-            let (ts, status, bytes) =
-                match self.send_api_request(&domain, path_and_query, APP_TOKEN_SECRET).await {
-                    Ok(res) => res,
-                    Err(e) => {
-                        let log = serde_json::json!({
-                            "level": "WARNING",
-                            "event": "jm_api_try_failed",
-                            "domain": domain,
-                            "error": e.to_string(),
-                        });
-                        eprintln!("{log}");
-                        if e.code() != "SIZE_LIMIT" {
-                            saw_retryable_err = true;
-                        }
-                        last_err = e;
-                        continue;
+            let (ts, status, bytes) = match self
+                .send_api_request(&domain, path_and_query, APP_TOKEN_SECRET)
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    let log = serde_json::json!({
+                        "level": "WARNING",
+                        "event": "jm_api_try_failed",
+                        "domain": domain,
+                        "error": e.to_string(),
+                    });
+                    eprintln!("{log}");
+                    if e.code() != "SIZE_LIMIT" {
+                        saw_retryable_err = true;
                     }
-                };
+                    last_err = e;
+                    continue;
+                }
+            };
 
             match parse_api_json_response(&domain, status, ts, &bytes) {
                 ApiJsonOutcome::Ok(val) => {
                     self.promote_api_domain(&domain).await;
                     return Ok(val);
                 }
-                ApiJsonOutcome::NotFound { domain, status, msg } => {
+                ApiJsonOutcome::NotFound {
+                    domain,
+                    status,
+                    msg,
+                } => {
                     let log = serde_json::json!({
                         "level": "WARNING",
                         "event": "jm_api_not_found",
@@ -810,7 +858,7 @@ impl JmProvider {
                 } else {
                     format!("JMComic 章节不存在 ({domain}, HTTP {status}: {msg})")
                 };
-                return Err(AgentError::job("JM_NOT_FOUND", detail, false));
+                return Err(JobError::job("JM_NOT_FOUND", detail, false));
             }
         }
 
@@ -858,7 +906,7 @@ impl JmProvider {
         DEFAULT_SCRAMBLE_ID
     }
 
-    async fn get_photo_detail(&self, photo_id: u64) -> Result<PhotoDetail, AgentError> {
+    async fn get_photo_detail(&self, photo_id: u64) -> Result<PhotoDetail, JobError> {
         {
             let st = self.state.lock().await;
             if let Some(cached) = st.photo_cache.get(&photo_id) {
@@ -870,11 +918,13 @@ impl JmProvider {
 
         self.ensure_image_host().await;
 
-        let data = self.api_get_json(&format!("/chapter?id={photo_id}")).await?;
+        let data = self
+            .api_get_json(&format!("/chapter?id={photo_id}"))
+            .await?;
         let raw_images = data
             .get("images")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| AgentError::job("JM_PAGES", "JMComic 章节缺少图片列表", false))?;
+            .ok_or_else(|| JobError::job("JM_PAGES", "JMComic 章节缺少图片列表", false))?;
         let mut images = Vec::with_capacity(raw_images.len());
         for item in raw_images {
             let name = item
@@ -882,12 +932,20 @@ impl JmProvider {
                 .map(|s| s.trim().split('?').next().unwrap_or("").to_string())
                 .unwrap_or_default();
             if !is_safe_filename(&name) {
-                return Err(AgentError::job("JM_PAGES", "JMComic 返回了无效的图片文件名", false));
+                return Err(JobError::job(
+                    "JM_PAGES",
+                    "JMComic 返回了无效的图片文件名",
+                    false,
+                ));
             }
             images.push(name);
         }
         if images.is_empty() || images.len() > self.max_pages {
-            return Err(AgentError::job("PAGE_LIMIT", "JMComic 章节为空或页数超出限制", false));
+            return Err(JobError::job(
+                "PAGE_LIMIT",
+                "JMComic 章节为空或页数超出限制",
+                false,
+            ));
         }
 
         let scramble_id = match parse_u64_field(data.get("scramble_id")) {
@@ -917,42 +975,49 @@ impl JmProvider {
         Ok(detail)
     }
 
-    async fn fetch_image_with_redirects(&self, initial_url: &str) -> Result<reqwest::Response, AgentError> {
+    async fn fetch_image_with_redirects(
+        &self,
+        initial_url: &str,
+    ) -> Result<reqwest::Response, JobError> {
         let mut current = Url::parse(initial_url)
-            .map_err(|_| AgentError::job("JM_IMAGE", "JMComic 图片地址无效", false))?;
+            .map_err(|_| JobError::job("JM_IMAGE", "JMComic 图片地址无效", false))?;
         for redirects in 0..=MAX_REDIRECTS {
             let resp = self
                 .http
                 .get(current.clone())
                 .header("User-Agent", APP_USER_AGENT)
                 .header("Accept-Encoding", "identity")
-                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .header(
+                    "Accept",
+                    "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                )
                 .send()
                 .await
-                .map_err(|e| AgentError::job("NETWORK", format!("JMComic 图片下载失败: {e}"), true))?;
+                .map_err(|e| {
+                    JobError::job("NETWORK", format!("JMComic 图片下载失败: {e}"), true)
+                })?;
 
             let status = resp.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if redirects == MAX_REDIRECTS {
-                    return Err(AgentError::job("NETWORK", "JMComic 图片重定向次数过多", true));
+                    return Err(JobError::job("NETWORK", "JMComic 图片重定向次数过多", true));
                 }
                 let loc = resp
                     .headers()
                     .get("Location")
                     .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| AgentError::job("NETWORK", "JMComic 图片重定向缺少 Location", true))?;
+                    .ok_or_else(|| {
+                        JobError::job("NETWORK", "JMComic 图片重定向缺少 Location", true)
+                    })?;
                 let next = current
                     .join(loc)
-                    .map_err(|_| AgentError::job("NETWORK", "JMComic 图片重定向地址无效", true))?;
+                    .map_err(|_| JobError::job("NETWORK", "JMComic 图片重定向地址无效", true))?;
                 let port_ok = match (next.scheme(), next.port()) {
                     ("https", None | Some(443)) => true,
                     ("http", None | Some(80)) => true,
                     _ => false,
                 };
-                let host_ok = next
-                    .host_str()
-                    .and_then(normalize_domain)
-                    .is_some();
+                let host_ok = next.host_str().and_then(normalize_domain).is_some();
                 if !matches!(next.scheme(), "http" | "https")
                     || (current.scheme() == "https" && next.scheme() != "https")
                     || !next.username().is_empty()
@@ -960,17 +1025,113 @@ impl JmProvider {
                     || !port_ok
                     || !host_ok
                 {
-                    return Err(AgentError::job("NETWORK", "JMComic 图片重定向不安全", true));
+                    return Err(JobError::job("NETWORK", "JMComic 图片重定向不安全", true));
                 }
                 current = next;
                 continue;
             }
             return Ok(resp);
         }
-        Err(AgentError::job("NETWORK", "JMComic 图片重定向失败", true))
+        Err(JobError::job("NETWORK", "JMComic 图片重定向失败", true))
     }
 
-    pub async fn get_pages(&self, chapter_id: &str) -> Result<Vec<Page>, AgentError> {
+    pub async fn get_manga(&self, reference: &str) -> Result<Manga, JobError> {
+        let album_id = parse_photo_id(reference)?;
+        let data = self.api_get_json(&format!("/album?id={album_id}")).await?;
+        let title = data
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| JobError::job("JM_METADATA", "JMComic 漫画缺少标题", false))?
+            .to_string();
+
+        let extract_str_list = |key: &str| -> Vec<String> {
+            match data.get(key) {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect(),
+                Some(Value::String(s)) if !s.trim().is_empty() => vec![s.clone()],
+                _ => vec![],
+            }
+        };
+
+        let authors = extract_str_list("author");
+        let mut combined_tags: Vec<String> = Vec::new();
+        for field in ["actors", "characters", "works", "tags"] {
+            for tag in normalize_tags(extract_str_list(field)) {
+                if !combined_tags.contains(&tag) {
+                    combined_tags.push(tag);
+                }
+            }
+        }
+        let tags = normalize_tags(combined_tags);
+
+        let mut chapters = Vec::new();
+        if let Some(series) = data.get("series").and_then(|v| v.as_array()) {
+            for (idx, item) in series.iter().enumerate() {
+                let cid = item
+                    .get("id")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_default();
+                if cid.is_empty() {
+                    continue;
+                }
+                let raw_name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let sort_label = item
+                    .get("sort")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_else(|| (idx + 1).to_string());
+                let ch_title = if raw_name.is_empty() {
+                    format!("第 {sort_label} 话")
+                } else {
+                    raw_name.to_string()
+                };
+                chapters.push(Chapter {
+                    source_id: cid,
+                    ordinal: (idx + 1) as i64,
+                    title: ch_title,
+                    pages: vec![],
+                    telegraph_url: None,
+                });
+            }
+        }
+        if chapters.is_empty() {
+            chapters.push(Chapter {
+                source_id: album_id.to_string(),
+                ordinal: 1,
+                title: title.clone(),
+                pages: vec![],
+                telegraph_url: None,
+            });
+        }
+
+        Ok(Manga {
+            source: "jmcomic".to_string(),
+            source_id: album_id.to_string(),
+            title,
+            authors,
+            chapters,
+            cover_url: None,
+            tags,
+            index_url: None,
+        })
+    }
+
+    pub async fn get_pages(&self, chapter_id: &str) -> Result<Vec<Page>, JobError> {
         let photo_id = parse_photo_id(chapter_id)?;
         let detail = self.get_photo_detail(photo_id).await?;
         let pages = detail
@@ -989,22 +1150,30 @@ impl JmProvider {
     /// Stream raw image bytes directly to `destination` and return the required descramble
     /// segment count (`0` for unscrambled/GIF images). Descrambling runs in the single-page
     /// optimize pass so each JMComic page is decoded and encoded only ONCE.
-    pub async fn download(&self, page: &Page, destination: &Path, max_bytes: u64) -> Result<usize, AgentError> {
+    pub async fn download(
+        &self,
+        page: &Page,
+        destination: &Path,
+        max_bytes: u64,
+    ) -> Result<usize, JobError> {
         let (photo_id, index) = parse_page_ref(&page.url)?;
         let detail = self.get_photo_detail(photo_id).await?;
         let filename = detail
             .images
             .get(index)
-            .ok_or_else(|| AgentError::job("JM_PAGES", "JMComic 图片索引超出章节页数", false))?
+            .ok_or_else(|| JobError::job("JM_PAGES", "JMComic 图片索引超出章节页数", false))?
             .clone();
 
         let segments = get_num(detail.photo_id, detail.scramble_id, &filename);
         let image_domains = self.state.lock().await.image_domains.clone();
         let mut downloaded = false;
-        let mut last_err = AgentError::job("NETWORK", "JMComic 无可用图床域名", true);
+        let mut last_err = JobError::job("NETWORK", "JMComic 无可用图床域名", true);
 
         for domain in image_domains {
-            let url = format!("https://{domain}/media/photos/{}/{filename}", detail.photo_id);
+            let url = format!(
+                "https://{domain}/media/photos/{}/{filename}",
+                detail.photo_id
+            );
             let resp = match self.fetch_image_with_redirects(&url).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -1014,10 +1183,10 @@ impl JmProvider {
             };
             let status = resp.status().as_u16();
             if status == 429 {
-                return Err(AgentError::job("RATE_LIMIT", "JMComic 图片请求被限流", true));
+                return Err(JobError::job("RATE_LIMIT", "JMComic 图片请求被限流", true));
             }
             if status >= 500 {
-                last_err = AgentError::job(
+                last_err = JobError::job(
                     "SERVER_ERROR",
                     format!("JMComic 图床服务异常 ({domain}): HTTP {status}"),
                     true,
@@ -1025,7 +1194,7 @@ impl JmProvider {
                 continue;
             }
             if matches!(status, 404 | 410) {
-                last_err = AgentError::job(
+                last_err = JobError::job(
                     "JM_NOT_FOUND",
                     format!("JMComic 图片不存在 ({domain}): HTTP {status}"),
                     false,
@@ -1033,7 +1202,7 @@ impl JmProvider {
                 continue;
             }
             if status != 200 {
-                last_err = AgentError::job(
+                last_err = JobError::job(
                     "JM_HTTP",
                     format!("JMComic 图片返回异常状态 ({domain}): HTTP {status}"),
                     true,
@@ -1044,7 +1213,7 @@ impl JmProvider {
             match stream_response_to_file(resp, destination, max_bytes, "JMComic").await {
                 Ok(0) => {
                     let _ = tokio::fs::remove_file(destination).await;
-                    last_err = AgentError::job("BAD_IMAGE", "JMComic 返回了空图片", true);
+                    last_err = JobError::job("BAD_IMAGE", "JMComic 返回了空图片", true);
                     continue;
                 }
                 Ok(_) => {
@@ -1184,10 +1353,7 @@ mod tests {
         }
         let encoded = format!("\u{feff} {}\n", BASE64_STANDARD.encode(&buf));
         let domains = parse_domain_server_payload(&encoded);
-        assert_eq!(
-            domains,
-            vec!["www.fresh-api.example", "cdn.second.example"]
-        );
+        assert_eq!(domains, vec!["www.fresh-api.example", "cdn.second.example"]);
     }
 
     #[test]

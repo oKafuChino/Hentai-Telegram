@@ -1,0 +1,18 @@
+[package]
+name = "ht-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+ht-core = { path = "../ht-core" }
+ht-db = { path = "../ht-db" }
+ht-service = { path = "../ht-service" }
+ht-tg-api = { path = "../ht-tg-api" }
+regex.workspace = true
+rust_xlsxwriter.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

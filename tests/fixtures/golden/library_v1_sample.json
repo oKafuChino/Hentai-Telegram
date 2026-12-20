@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "exported_at": 1797742998.007807,
+  "manga_count": 1,
+  "mangas": [
+    {
+      "source": "jmcomic",
+      "source_id": "123456",
+      "title": "测试漫画标题",
+      "authors": [
+        "作者A",
+        "作者B"
+      ],
+      "tags": [
+        "标签1",
+        "标签2"
+      ],
+      "cover_url": "https://example.com/cover.jpg",
+      "index_url": "https://telegra.ph/test-index-01-01",
+      "created_at": 1797742998.0058072,
+      "chapters": [
+        {
+          "source_id": "123456",
+          "ordinal": 1,
+          "title": "第 1 话",
+          "pages": [
+            {
+              "number": 1,
+              "url": "jm:123456:0",
+              "expected_name": "00001.webp"
+            }
+          ],
+          "image_urls": [
+            "https://cdn.example.com/1.jpg"
+          ],
+          "telegraph_url": "https://telegra.ph/test-ch1-01-01",
+          "telegraph_urls": [
+            "https://telegra.ph/test-ch1-01-01",
+            "https://telegra.ph/test-ch1-p2-01-01"
+          ],
+          "status": "COMPLETED"
+        },
+        {
+          "source_id": "123457",
+          "ordinal": 2,
+          "title": "第 2 话",
+          "pages": null,
+          "image_urls": null,
+          "telegraph_url": null,
+          "telegraph_urls": null,
+          "status": "PENDING"
+        }
+      ],
+      "tasks": [
+        {
+          "id": "0d4285d6bc8842a1801299a885c4f205",
+          "snapshot": {
+            "source": "jmcomic",
+            "source_id": "123456",
+            "title": "测试漫画标题",
+            "authors": [
+              "作者A",
+              "作者B"
+            ],
+            "cover_url": "https://example.com/cover.jpg",
+            "tags": [
+              "标签1",
+              "标签2"
+            ],
+            "index_url": null,
+            "chapters": [
+              {
+                "source_id": "123456",
+                "ordinal": 1,
+                "title": "第 1 话",
+                "telegraph_url": null,
+                "pages": []
+              },
+              {
+                "source_id": "123457",
+                "ordinal": 2,
+                "title": "第 2 话",
+                "telegraph_url": null,
+                "pages": []
+              }
+            ]
+          },
+          "user_id": 1001,
+          "chat_id": 1001,
+          "message_id": 42,
+          "channel_message_id": 999,
+          "status": "COMPLETED",
+          "phase": "queued",
+          "attempts": 0,
+          "next_at": 0.0,
+          "cancel_requested": 0,
+          "error_code": null,
+          "error": null,
+          "progress": "",
+          "created_at": 1797742998.0058072,
+          "updated_at": 1797742998.007807
+        }
+      ]
+    }
+  ]
+}

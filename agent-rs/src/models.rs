@@ -1,13 +1,6 @@
+pub use ht_core::{ImagePolicy, Page};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Page {
-    pub number: u32,
-    pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_name: Option<String>,
-}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChapterSnapshot {
@@ -48,78 +41,6 @@ pub struct ClaimedChapter {
     pub image_urls: Option<Vec<String>>,
     #[serde(default)]
     pub telegraph_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ImagePolicy {
-    #[serde(default = "default_page_bytes")]
-    pub max_page_bytes: u64,
-    #[serde(default = "default_max_pixels")]
-    pub max_pixels: u64,
-    #[serde(default = "default_max_chapter_pages")]
-    pub max_chapter_pages: usize,
-    #[serde(default = "default_max_task_bytes")]
-    pub max_task_bytes: u64,
-    #[serde(default = "default_image_format")]
-    pub image_format: String,
-    #[serde(default = "default_true")]
-    pub image_optimize_enabled: bool,
-    #[serde(default = "default_max_width_bw")]
-    pub max_width_bw: u32,
-    #[serde(default = "default_max_width_color")]
-    pub max_width_color: u32,
-    #[serde(default = "default_max_slice_height")]
-    pub max_slice_height: u32,
-    #[serde(default = "default_quality_bw")]
-    pub quality_bw: u8,
-    #[serde(default = "default_quality_color")]
-    pub quality_color: u8,
-    #[serde(default = "default_gray_threshold")]
-    pub grayscale_threshold: f32,
-    #[serde(default = "default_min_compress_bytes")]
-    pub image_min_compress_bytes: u64,
-    #[serde(default = "default_true")]
-    pub telegraph_cover_jpeg: bool,
-}
-
-fn default_page_bytes() -> u64 {
-    30 * 1024 * 1024
-}
-fn default_max_pixels() -> u64 {
-    50_000_000
-}
-fn default_max_chapter_pages() -> usize {
-    2000
-}
-fn default_max_task_bytes() -> u64 {
-    10 * 1024 * 1024 * 1024
-}
-fn default_image_format() -> String {
-    "JPEG".to_string()
-}
-fn default_true() -> bool {
-    true
-}
-fn default_max_width_bw() -> u32 {
-    1280
-}
-fn default_max_width_color() -> u32 {
-    1440
-}
-fn default_max_slice_height() -> u32 {
-    2400
-}
-fn default_quality_bw() -> u8 {
-    75
-}
-fn default_quality_color() -> u8 {
-    80
-}
-fn default_gray_threshold() -> f32 {
-    3.5
-}
-fn default_min_compress_bytes() -> u64 {
-    100 * 1024
 }
 
 #[derive(Debug, Clone, Deserialize)]

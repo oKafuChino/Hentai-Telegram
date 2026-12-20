@@ -1,7 +1,6 @@
 use crate::client::MasterClient;
 use crate::config::AgentConfig;
 use crate::error::AgentError;
-use crate::image_opt::optimize_and_slice_page;
 use crate::models::{ClaimResponse, CompleteChapterPayload, HeartbeatRequest, Page};
 use crate::providers::command::CommandProvider;
 use crate::providers::ehentai::EHentaiProvider;
@@ -10,6 +9,8 @@ use crate::providers::nhentai::NHentaiProvider;
 use crate::providers::{detect_image_ext, SourceProvider};
 use crate::telemetry::{collect_telemetry, disk_free_bytes};
 use crate::upload::{upload_catbox, upload_presigned_s3};
+use ht_media::optimize_and_slice_page;
+use ht_providers::jmcomic::descramble_dynamic_image;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -88,8 +89,12 @@ impl AgentRunner {
                 }
                 "jmcomic" => {
                     if let Some(cmd_raw) = &cfg.provider_command {
-                        let bridge = CommandProvider::from_command_str(cmd_raw, cfg.operation_timeout_secs)?;
-                        providers.insert("jmcomic".to_string(), Arc::new(SourceProvider::Command(bridge)));
+                        let bridge =
+                            CommandProvider::from_command_str(cmd_raw, cfg.operation_timeout_secs)?;
+                        providers.insert(
+                            "jmcomic".to_string(),
+                            Arc::new(SourceProvider::Command(bridge)),
+                        );
                     } else {
                         providers.insert(
                             "jmcomic".to_string(),
@@ -133,7 +138,10 @@ impl AgentRunner {
         if !self.cfg.disk_space_check_enabled {
             return false;
         }
-        let min_bytes = self.cfg.min_free_space_gb.saturating_mul(1024 * 1024 * 1024);
+        let min_bytes = self
+            .cfg
+            .min_free_space_gb
+            .saturating_mul(1024 * 1024 * 1024);
         disk_free_bytes(&self.cfg.storage_root)
             .map(|free| free < min_bytes)
             .unwrap_or(false)
@@ -187,10 +195,18 @@ impl AgentRunner {
         let (can_claim, telemetry) = if let (Some(ok), Some(tel)) = (can_claim, telemetry) {
             (ok, tel)
         } else {
-            let tel = collect_telemetry(self.started, &self.cfg.storage_root, self.cfg.download_concurrency);
+            let tel = collect_telemetry(
+                self.started,
+                &self.cfg.storage_root,
+                self.cfg.download_concurrency,
+            );
             let low_disk = self.is_disk_low();
             let hb_req = HeartbeatRequest {
-                status: if low_disk { "DEGRADED".to_string() } else { "ONLINE".to_string() },
+                status: if low_disk {
+                    "DEGRADED".to_string()
+                } else {
+                    "ONLINE".to_string()
+                },
                 capabilities: caps.clone(),
                 meta: tel.clone(),
                 last_error: if low_disk {
@@ -347,7 +363,15 @@ impl AgentRunner {
             Err(AgentError::Cancelled) => {
                 let _ = self
                     .client
-                    .fail_task(&task_id, &lease_token, "CANCELLED", "任务已取消", false, 0.0, true)
+                    .fail_task(
+                        &task_id,
+                        &lease_token,
+                        "CANCELLED",
+                        "任务已取消",
+                        false,
+                        0.0,
+                        true,
+                    )
                     .await;
             }
             Err(err) => {
@@ -407,14 +431,19 @@ impl AgentRunner {
         })?;
 
         let total_chapters = claimed.chapters.len();
-        let mut completed_payloads: Vec<CompleteChapterPayload> = Vec::with_capacity(total_chapters);
+        let mut completed_payloads: Vec<CompleteChapterPayload> =
+            Vec::with_capacity(total_chapters);
         let mut last_progress_at = Instant::now() - Duration::from_secs(10);
 
         for (ch_idx, chapter) in claimed.chapters.iter().enumerate() {
             self.check_guards(cancel, lost)?;
 
             // Skip already published chapters
-            if chapter.telegraph_url.as_deref().is_some_and(|u| !u.is_empty()) {
+            if chapter
+                .telegraph_url
+                .as_deref()
+                .is_some_and(|u| !u.is_empty())
+            {
                 continue;
             }
             // Skip chapters already uploaded in a previous checkpoint
@@ -432,10 +461,19 @@ impl AgentRunner {
             let pages: Vec<Page> = match &chapter.pages {
                 Some(existing) if !existing.is_empty() => existing.clone(),
                 _ => {
-                    let msg = format!("章节 {}/{total_chapters}: 正在获取分页信息", chapter.ordinal);
+                    let msg = format!(
+                        "章节 {}/{total_chapters}: 正在获取分页信息",
+                        chapter.ordinal
+                    );
                     let res = self
                         .client
-                        .report_progress(task_id, lease_token, Some("DOWNLOADING"), Some("download"), Some(&msg))
+                        .report_progress(
+                            task_id,
+                            lease_token,
+                            Some("DOWNLOADING"),
+                            Some("download"),
+                            Some(&msg),
+                        )
                         .await?;
                     if res.cancel_requested {
                         cancel.store(true, Ordering::SeqCst);
@@ -443,7 +481,11 @@ impl AgentRunner {
                     }
                     let fetched = provider.get_pages(&chapter.source_id).await?;
                     if fetched.is_empty() || fetched.len() > policy.max_chapter_pages {
-                        return Err(AgentError::job("PAGE_LIMIT", "章节为空或页数超出限制", false));
+                        return Err(AgentError::job(
+                            "PAGE_LIMIT",
+                            "章节为空或页数超出限制",
+                            false,
+                        ));
                     }
                     let cp = self
                         .client
@@ -460,7 +502,9 @@ impl AgentRunner {
             let chapter_stage = task_stage.join(chapter.id.to_string());
             tokio::fs::create_dir_all(&chapter_stage)
                 .await
-                .map_err(|e| AgentError::job("FILESYSTEM", format!("创建章节缓存目录失败: {e}"), false))?;
+                .map_err(|e| {
+                    AgentError::job("FILESYSTEM", format!("创建章节缓存目录失败: {e}"), false)
+                })?;
 
             let msg = format!(
                 "章节 {}/{total_chapters}: 正在下载图片 (0/{})",
@@ -469,7 +513,13 @@ impl AgentRunner {
             );
             let res = self
                 .client
-                .report_progress(task_id, lease_token, Some("DOWNLOADING"), Some("download"), Some(&msg))
+                .report_progress(
+                    task_id,
+                    lease_token,
+                    Some("DOWNLOADING"),
+                    Some("download"),
+                    Some(&msg),
+                )
                 .await?;
             if res.cancel_requested {
                 cancel.store(true, Ordering::SeqCst);
@@ -514,9 +564,11 @@ impl AgentRunner {
                         }
                     };
                     let final_path = stage.join(format!("{:06}{ext}", page.number));
-                    tokio::fs::rename(&partial, &final_path).await.map_err(|e| {
-                        AgentError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
-                    })?;
+                    tokio::fs::rename(&partial, &final_path)
+                        .await
+                        .map_err(|e| {
+                            AgentError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
+                        })?;
                     Ok::<(u32, usize), AgentError>((page.number, segments))
                 });
             }
@@ -537,7 +589,11 @@ impl AgentRunner {
                     Err(e) => {
                         join_set.abort_all();
                         let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
-                        return Err(AgentError::job("INTERNAL", format!("下载任务异常: {e}"), true));
+                        return Err(AgentError::job(
+                            "INTERNAL",
+                            format!("下载任务异常: {e}"),
+                            true,
+                        ));
                     }
                 }
             }
@@ -554,8 +610,29 @@ impl AgentRunner {
                 let is_first_image = ch_idx == 0 && page.number == 1;
                 let descramble_segments = page_segments.remove(&page.number).unwrap_or(0);
                 let policy_clone = policy.clone();
+                let stem = img_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("page")
+                    .to_string();
+                let out_dir = img_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
                 let upload_files = tokio::task::spawn_blocking(move || {
-                    optimize_and_slice_page(&img_path, &policy_clone, is_first_image, descramble_segments)
+                    optimize_and_slice_page(
+                        &img_path,
+                        &out_dir,
+                        &stem,
+                        &policy_clone,
+                        is_first_image,
+                        descramble_segments,
+                        if descramble_segments > 0 {
+                            Some(descramble_dynamic_image)
+                        } else {
+                            None
+                        },
+                    )
                 })
                 .await
                 .map_err(|e| AgentError::job("INTERNAL", format!("图片处理失败: {e}"), false))??;
@@ -591,7 +668,9 @@ impl AgentRunner {
                     let _ = tokio::fs::remove_file(upload_file).await;
                 }
 
-                if last_progress_at.elapsed() >= Duration::from_secs(2) || page.number as usize == total_pages {
+                if last_progress_at.elapsed() >= Duration::from_secs(2)
+                    || page.number as usize == total_pages
+                {
                     last_progress_at = Instant::now();
                     let msg = format!(
                         "章节 {}/{total_chapters}: 正在上传图片 ({}/{total_pages})",
@@ -599,7 +678,13 @@ impl AgentRunner {
                     );
                     let res = self
                         .client
-                        .report_progress(task_id, lease_token, Some("UPLOADING"), Some("upload"), Some(&msg))
+                        .report_progress(
+                            task_id,
+                            lease_token,
+                            Some("UPLOADING"),
+                            Some("upload"),
+                            Some(&msg),
+                        )
                         .await?;
                     if res.cancel_requested {
                         cancel.store(true, Ordering::SeqCst);
@@ -610,7 +695,13 @@ impl AgentRunner {
 
             let cp = self
                 .client
-                .checkpoint_chapter(task_id, chapter.id, lease_token, Some(&pages), Some(&image_urls))
+                .checkpoint_chapter(
+                    task_id,
+                    chapter.id,
+                    lease_token,
+                    Some(&pages),
+                    Some(&image_urls),
+                )
                 .await?;
             if cp.cancel_requested {
                 cancel.store(true, Ordering::SeqCst);

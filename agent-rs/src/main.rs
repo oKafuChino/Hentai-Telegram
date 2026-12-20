@@ -1,7 +1,6 @@
 mod client;
 mod config;
 mod error;
-mod image_opt;
 mod models;
 mod providers;
 mod runner;

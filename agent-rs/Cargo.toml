@@ -1,60 +1,21 @@
 [package]
 name = "hentai-telegram-agent"
-version = "1.0.0"
-edition = "2021"
-description = "Ultra-lightweight Rust worker node agent for Hentai-Telegram multi-node download"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+description = "Ultra-lightweight pure-Rust worker node agent for Hentai-Telegram multi-node download"
+license.workspace = true
 
 [[bin]]
 name = "hentai-telegram-agent"
 path = "src/main.rs"
 
-[features]
-default = []
-# Enable C libwebp lossy encoding (requires C toolchain / libwebp-dev).
-# Without this feature the agent stays 100% pure-Rust for easy musl static builds.
-webp-lossy = ["dep:webp"]
-
 [dependencies]
-aes = "0.8"
-base64 = "0.22"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
-md-5 = "0.10"
-regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "time", "fs", "io-util", "sync", "process", "signal"] }
-url = "2"
-webp = { version = "0.3", optional = true }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[profile.release]
-opt-level = "z"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true
-
-# Optimize hot image decoding/resizing/encoding and AES crates for speed so
-# low-spec VPS CPUs spend far less time processing each manga page.
-[profile.release.package.image]
-opt-level = 2
-
-[profile.release.package.zune-jpeg]
-opt-level = 2
-
-[profile.release.package.zune-core]
-opt-level = 2
-
-[profile.release.package.image-webp]
-opt-level = 2
-
-[profile.release.package.moxcms]
-opt-level = 2
-
-[profile.release.package.aes]
-opt-level = 2
+ht-core = { path = "../crates/ht-core" }
+ht-media = { path = "../crates/ht-media" }
+ht-providers = { path = "../crates/ht-providers" }
+ht-storage = { path = "../crates/ht-storage" }
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

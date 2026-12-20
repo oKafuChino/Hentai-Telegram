@@ -22,7 +22,7 @@ services:
     mem_limit: 1g
     cpus: 1.0
     healthcheck:
-      test: [CMD, python, -m, hentai_telegram.main, health]
+      test: [CMD, master-rs, health]
       interval: 30s
       timeout: 5s
       retries: 3

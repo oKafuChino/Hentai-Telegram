@@ -1,0 +1,74 @@
+[
+  {
+    "name": "valid_admin",
+    "init_data": "auth_date=1700000000&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Admin%22%2C%22is_bot%22%3Afalse%7D&query_id=Q1&hash=d6e97674ba4daa9fba916ad77de46d36055d576dac56baf6c8bf331e86cc3fc9",
+    "bot_token": "123456:ABCDEF-test-token",
+    "allowed_user_ids": [
+      1001
+    ],
+    "max_age": 86400,
+    "now": 1700000060,
+    "expect_ok": true,
+    "expect_user_id": 1001
+  },
+  {
+    "name": "expired",
+    "init_data": "auth_date=1699910000&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Admin%22%2C%22is_bot%22%3Afalse%7D&hash=8ec3ce9d4393a41e09b0575e142d30f32b6a3eab6e5eb2a98e3a351116775ca7",
+    "bot_token": "123456:ABCDEF-test-token",
+    "allowed_user_ids": [
+      1001
+    ],
+    "max_age": 86400,
+    "now": 1700000000,
+    "expect_ok": false,
+    "expect_code": "SESSION_EXPIRED"
+  },
+  {
+    "name": "future_clock_skew",
+    "init_data": "auth_date=1700000300&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Admin%22%2C%22is_bot%22%3Afalse%7D&hash=87ad350e5e82e472214f75e04df97dd8f8bad21ff943963c50539422da006b70",
+    "bot_token": "123456:ABCDEF-test-token",
+    "allowed_user_ids": [
+      1001
+    ],
+    "max_age": 86400,
+    "now": 1700000000,
+    "expect_ok": false,
+    "expect_code": "UNAUTHORIZED"
+  },
+  {
+    "name": "bot_forbidden",
+    "init_data": "auth_date=1700000000&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Bot%22%2C%22is_bot%22%3Atrue%7D&hash=810a2f45e906ae3a4d27a5daab1c8a697e5c90043e78b1c168bf5dce736e1a21",
+    "bot_token": "123456:ABCDEF-test-token",
+    "allowed_user_ids": [
+      1001
+    ],
+    "max_age": 86400,
+    "now": 1700000000,
+    "expect_ok": false,
+    "expect_code": "FORBIDDEN"
+  },
+  {
+    "name": "non_admin_forbidden",
+    "init_data": "auth_date=1700000000&user=%7B%22id%22%3A9999%2C%22first_name%22%3A%22Guest%22%2C%22is_bot%22%3Afalse%7D&hash=427e2bbd0148e4d75abb928ce3a34ab8cf20a8a10e70769404e8d7dd94da40e2",
+    "bot_token": "123456:ABCDEF-test-token",
+    "allowed_user_ids": [
+      1001
+    ],
+    "max_age": 86400,
+    "now": 1700000000,
+    "expect_ok": false,
+    "expect_code": "FORBIDDEN"
+  },
+  {
+    "name": "bad_signature",
+    "init_data": "auth_date=1700000000&user=%7B%22id%22%3A1001%2C%22first_name%22%3A%22Admin%22%2C%22is_bot%22%3Afalse%7D&hash=37311a03d9d6a95d85a2069683b95550b57c1a9a4d55f565ef39c12469309705",
+    "bot_token": "123456:ABCDEF-test-token",
+    "allowed_user_ids": [
+      1001
+    ],
+    "max_age": 86400,
+    "now": 1700000000,
+    "expect_ok": false,
+    "expect_code": "UNAUTHORIZED"
+  }
+]

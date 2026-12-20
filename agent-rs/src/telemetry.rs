@@ -3,7 +3,11 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-pub fn collect_telemetry(started: Instant, storage_root: &Path, download_concurrency: usize) -> Value {
+pub fn collect_telemetry(
+    started: Instant,
+    storage_root: &Path,
+    download_concurrency: usize,
+) -> Value {
     let disk = read_disk_metrics(storage_root);
     let memory = read_process_memory_mb();
     json!({
@@ -77,7 +81,11 @@ fn read_process_memory_mb() -> Value {
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
                     rss_mb = Some(((kb as f64 / 1024.0) * 10.0).round() / 10.0);
                     break;
                 }

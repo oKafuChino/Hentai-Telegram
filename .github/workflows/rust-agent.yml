@@ -20,16 +20,11 @@ jobs:
   check-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: agent-rs
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: agent-rs
-      - run: cargo test
+      - run: cargo test -p hentai-telegram-agent
 
   build-musl:
     timeout-minutes: 30
@@ -53,15 +48,13 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: agent-rs
           key: ${{ matrix.target }}
       - name: Build static musl binary
-        working-directory: agent-rs
         run: |
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --target ${{ matrix.target }} -p hentai-telegram-agent
           cp target/${{ matrix.target }}/release/hentai-telegram-agent \
-             ../hentai-telegram-agent-linux-${{ matrix.arch }}-musl
-          ls -lh ../hentai-telegram-agent-linux-${{ matrix.arch }}-musl
+             ./hentai-telegram-agent-linux-${{ matrix.arch }}-musl
+          ls -lh ./hentai-telegram-agent-linux-${{ matrix.arch }}-musl
       - uses: actions/upload-artifact@v4
         with:
           name: hentai-telegram-agent-linux-${{ matrix.arch }}-musl

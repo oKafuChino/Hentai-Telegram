@@ -1,6 +1,6 @@
-use crate::error::AgentError;
-use crate::models::Page;
-use crate::providers::stream_response_to_file;
+use crate::stream_response_to_file;
+use ht_core::JobError;
+use ht_core::{normalize_tags, Chapter, Manga, Page};
 use regex::Regex;
 use reqwest::Client;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,12 +21,17 @@ fn gallery_path_re() -> &'static Regex {
 
 fn page_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)^/s/[0-9a-f]{10}/([1-9][0-9]{0,15})-([1-9][0-9]{0,5})/?$").unwrap()
+    })
 }
 
 fn page_count_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)<td[^>]*class=[^>]*\bgdt2\b[^>]*>\s*([1-9][0-9]{0,6})\s+pages?\s*</td>").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)<td[^>]*class=[^>]*\bgdt2\b[^>]*>\s*([1-9][0-9]{0,6})\s+pages?\s*</td>")
+            .unwrap()
+    })
 }
 
 fn gdt_section_re() -> &'static Regex {
@@ -65,12 +70,64 @@ pub struct ParsedGalleryPage {
     pub page_links: Vec<String>,
     pub image_url: Option<String>,
     pub reload_token: Option<String>,
+    pub title_en: Option<String>,
+    pub title_jp: Option<String>,
+    pub artists: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+fn title_gn_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)<h1[^>]*\bid=["']gn["'][^>]*>(.*?)</h1>"#).unwrap())
+}
+
+fn title_gj_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)<h1[^>]*\bid=["']gj["'][^>]*>(.*?)</h1>"#).unwrap())
+}
+
+fn tag_anchor_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)<a[^>]*\bid=["'](ta_[^"']+)["'][^>]*>(.*?)</a>"#).unwrap())
+}
+
+fn strip_html_tags(input: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    let plain = re.replace_all(input, "");
+    unescape_html_basic(&plain)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn parse_gallery_html(html: &str) -> ParsedGalleryPage {
     let mut out = ParsedGalleryPage::default();
     if let Some(caps) = page_count_re().captures(html) {
         out.page_count = caps[1].parse::<usize>().unwrap_or(0);
+    }
+    if let Some(caps) = title_gn_re().captures(html) {
+        let t = strip_html_tags(&caps[1]);
+        if !t.is_empty() {
+            out.title_en = Some(t);
+        }
+    }
+    if let Some(caps) = title_gj_re().captures(html) {
+        let t = strip_html_tags(&caps[1]);
+        if !t.is_empty() {
+            out.title_jp = Some(t);
+        }
+    }
+    for caps in tag_anchor_re().captures_iter(html) {
+        let id = &caps[1];
+        let val = strip_html_tags(&caps[2]);
+        if val.is_empty() {
+            continue;
+        }
+        out.tags.push(val.clone());
+        if id.starts_with("ta_artist:") {
+            out.artists.push(val);
+        }
     }
 
     // Collect /s/... links inside the gallery HTML
@@ -103,7 +160,11 @@ pub fn parse_gallery_html(html: &str) -> ParsedGalleryPage {
 }
 
 pub fn extract_exhentai_cookie(raw_header: &str) -> Option<String> {
-    if raw_header.is_empty() || raw_header.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if raw_header.is_empty()
+        || raw_header
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+    {
         return None;
     }
     let names = ["ipb_member_id", "ipb_pass_hash", "igneous"];
@@ -115,7 +176,12 @@ pub fn extract_exhentai_cookie(raw_header: &str) -> Option<String> {
         };
         let k = k.trim();
         let v = v.trim();
-        if names.contains(&k) && !v.is_empty() && !v.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20 || b == b';') {
+        if names.contains(&k)
+            && !v.is_empty()
+            && !v
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == b';')
+        {
             map.entry(k).or_insert_with(|| v.to_string());
         }
     }
@@ -186,17 +252,17 @@ impl EHentaiProvider {
         }
     }
 
-    fn err(&self, code: &str, msg: &str) -> AgentError {
-        AgentError::job(
+    fn err(&self, code: &str, msg: &str) -> JobError {
+        JobError::job(
             format!("{}_{}", self.source.to_ascii_uppercase(), code),
             format!("{} {msg}", self.name),
             false,
         )
     }
 
-    fn parse_gallery_url(&self, reference: &str) -> Result<(String, String), AgentError> {
-        let parsed = Url::parse(reference.trim())
-            .map_err(|_| self.err("REF", "画廊链接格式无效"))?;
+    fn parse_gallery_url(&self, reference: &str) -> Result<(String, String), JobError> {
+        let parsed =
+            Url::parse(reference.trim()).map_err(|_| self.err("REF", "画廊链接格式无效"))?;
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         if parsed.scheme() != "https" || host != self.host {
             return Err(self.err("REF", "画廊域名不受支持"));
@@ -205,13 +271,17 @@ impl EHentaiProvider {
             .captures(parsed.path())
             .ok_or_else(|| self.err("REF", "无法解析画廊 ID 与 Token"))?;
         let gid = caps[1].to_string();
-        let canonical = format!("https://{}{}/", self.host, parsed.path().to_ascii_lowercase().trim_end_matches('/'));
+        let canonical = format!(
+            "https://{}{}/",
+            self.host,
+            parsed.path().to_ascii_lowercase().trim_end_matches('/')
+        );
         Ok((gid, canonical))
     }
 
-    fn ensure_cookie(&self) -> Result<(), AgentError> {
+    fn ensure_cookie(&self) -> Result<(), JobError> {
         if self.exhentai_required && self.cookie_header.is_none() {
-            return Err(AgentError::job(
+            return Err(JobError::job(
                 "EXHENTAI_CONFIG",
                 "请在工作节点配置有效的 EXHENTAI_COOKIE 后重试",
                 false,
@@ -220,15 +290,23 @@ impl EHentaiProvider {
         Ok(())
     }
 
-    fn check_status(&self, status: u16, site: bool) -> Result<(), AgentError> {
+    fn check_status(&self, status: u16, site: bool) -> Result<(), JobError> {
         if status == 509 {
             return Err(self.err("QUOTA", "图片配额已用完"));
         }
         if status == 429 {
-            return Err(AgentError::job("RATE_LIMIT", format!("{} 请求被限流，请稍后重试", self.name), true));
+            return Err(JobError::job(
+                "RATE_LIMIT",
+                format!("{} 请求被限流，请稍后重试", self.name),
+                true,
+            ));
         }
         if status >= 500 {
-            return Err(AgentError::job("SERVER_ERROR", format!("{} 服务暂时不可用", self.name), true));
+            return Err(JobError::job(
+                "SERVER_ERROR",
+                format!("{} 服务暂时不可用", self.name),
+                true,
+            ));
         }
         if site && ((300..400).contains(&status) || matches!(status, 401 | 403)) {
             return Err(self.err("ACCESS", "拒绝访问，请检查链接、权限和 Cookie"));
@@ -237,7 +315,11 @@ impl EHentaiProvider {
             return Err(self.err("NOT_FOUND", "画廊或图片页面不存在"));
         }
         if !site && matches!(status, 403 | 404 | 410) {
-            return Err(AgentError::job("IMAGE_SERVER", format!("{} 图片服务器返回 HTTP {status}", self.name), true));
+            return Err(JobError::job(
+                "IMAGE_SERVER",
+                format!("{} 图片服务器返回 HTTP {status}", self.name),
+                true,
+            ));
         }
         if status != 200 {
             return Err(self.err("HTTP", "返回了意外的 HTTP 状态"));
@@ -245,35 +327,79 @@ impl EHentaiProvider {
         Ok(())
     }
 
-    async fn fetch_html(&self, url: &str) -> Result<ParsedGalleryPage, AgentError> {
+    async fn fetch_html(&self, url: &str) -> Result<ParsedGalleryPage, JobError> {
         self.ensure_cookie()?;
         let mut req = self
             .http
             .get(url)
             .header("User-Agent", USER_AGENT)
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
             .header("Accept-Language", "en-US,en;q=0.9");
         if let Some(cookie) = &self.cookie_header {
             req = req.header("Cookie", cookie);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AgentError::job("NETWORK", format!("{} 页面连接失败: {e}", self.name), true))?;
+        let resp = req.send().await.map_err(|e| {
+            JobError::job("NETWORK", format!("{} 页面连接失败: {e}", self.name), true)
+        })?;
         self.check_status(resp.status().as_u16(), true)?;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AgentError::job("NETWORK", format!("{} 页面读取失败: {e}", self.name), true))?;
+        let bytes = resp.bytes().await.map_err(|e| {
+            JobError::job("NETWORK", format!("{} 页面读取失败: {e}", self.name), true)
+        })?;
         if bytes.len() > HTML_LIMIT {
-            return Err(AgentError::job("SIZE_LIMIT", format!("{} 页面超出大小限制", self.name), false));
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                format!("{} 页面超出大小限制", self.name),
+                false,
+            ));
         }
         let text = String::from_utf8_lossy(&bytes);
         Ok(parse_gallery_html(&text))
     }
 
-    pub async fn get_pages(&self, chapter_id: &str) -> Result<Vec<Page>, AgentError> {
+    pub fn source_name(&self) -> &'static str {
+        self.source
+    }
+
+    pub async fn get_manga(&self, reference: &str) -> Result<Manga, JobError> {
+        let (gid, url) = self.parse_gallery_url(reference)?;
+        let parsed = self.fetch_html(&url).await?;
+        let title = parsed
+            .title_en
+            .or(parsed.title_jp)
+            .ok_or_else(|| self.err("GALLERY", "画廊信息不可读，请检查链接、权限和 Cookie"))?;
+        if parsed.page_count == 0 {
+            return Err(self.err("GALLERY", "画廊信息不可读，请检查链接、权限和 Cookie"));
+        }
+        if parsed.page_count > self.max_pages {
+            return Err(JobError::job(
+                "PAGE_LIMIT",
+                format!("{} 画廊页数超出限制", self.name),
+                false,
+            ));
+        }
+        Ok(Manga {
+            source: self.source.to_string(),
+            source_id: gid,
+            title,
+            authors: normalize_tags(parsed.artists),
+            chapters: vec![Chapter {
+                source_id: url,
+                ordinal: 1,
+                title: "全本".to_string(),
+                pages: vec![],
+                telegraph_url: None,
+            }],
+            cover_url: None,
+            tags: normalize_tags(parsed.tags),
+            index_url: None,
+        })
+    }
+
+    pub async fn get_pages(&self, chapter_id: &str) -> Result<Vec<Page>, JobError> {
         let (gid, url) = self.parse_gallery_url(chapter_id)?;
         let mut html = self.fetch_html(&url).await?;
         let count = html.page_count;
@@ -281,7 +407,11 @@ impl EHentaiProvider {
             return Err(self.err("GALLERY", "画廊信息不可读，请检查访问权限和 Cookie"));
         }
         if count > self.max_pages {
-            return Err(AgentError::job("PAGE_LIMIT", format!("{} 画廊页数超出限制", self.name), false));
+            return Err(JobError::job(
+                "PAGE_LIMIT",
+                format!("{} 画廊页数超出限制", self.name),
+                false,
+            ));
         }
 
         let mut pages: BTreeMap<u32, Page> = BTreeMap::new();
@@ -328,7 +458,7 @@ impl EHentaiProvider {
         page_url: &str,
         destination: &Path,
         max_bytes: u64,
-    ) -> Result<(), AgentError> {
+    ) -> Result<(), JobError> {
         let raw_img = html
             .image_url
             .as_deref()
@@ -350,13 +480,24 @@ impl EHentaiProvider {
             .header("Referer", page_url)
             .send()
             .await
-            .map_err(|e| AgentError::job("NETWORK", format!("{} 图片服务器连接失败: {e}", self.name), true))?;
+            .map_err(|e| {
+                JobError::job(
+                    "NETWORK",
+                    format!("{} 图片服务器连接失败: {e}", self.name),
+                    true,
+                )
+            })?;
         self.check_status(resp.status().as_u16(), false)?;
         stream_response_to_file(resp, destination, max_bytes, self.name).await?;
         Ok(())
     }
 
-    pub async fn download(&self, page: &Page, destination: &Path, max_bytes: u64) -> Result<(), AgentError> {
+    pub async fn download(
+        &self,
+        page: &Page,
+        destination: &Path,
+        max_bytes: u64,
+    ) -> Result<(), JobError> {
         self.ensure_cookie()?;
         let parsed = Url::parse(&page.url).map_err(|_| self.err("IMAGE", "图片页面地址无效"))?;
         let caps = page_path_re()
@@ -371,11 +512,17 @@ impl EHentaiProvider {
         let mut reloads = 0usize;
 
         loop {
-            match self.fetch_image_file(&html, &page_url, destination, max_bytes).await {
+            match self
+                .fetch_image_file(&html, &page_url, destination, max_bytes)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     let _ = tokio::fs::remove_file(destination).await;
-                    let recoverable = matches!(err.code(), "NETWORK" | "TIMEOUT" | "SERVER_ERROR" | "IMAGE_SERVER");
+                    let recoverable = matches!(
+                        err.code(),
+                        "NETWORK" | "TIMEOUT" | "SERVER_ERROR" | "IMAGE_SERVER"
+                    );
                     let tok = html.reload_token.clone();
                     if !recoverable
                         || reloads >= MAX_RELOADS

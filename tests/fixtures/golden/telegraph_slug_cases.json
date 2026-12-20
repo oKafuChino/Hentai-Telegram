@@ -1,0 +1,32 @@
+[
+  {
+    "manga_title": "短标题",
+    "chapter_title": "第1话",
+    "ordinal": 1,
+    "expected": "短标题 - 第1话"
+  },
+  {
+    "manga_title": "超长中文漫画标题超长中文漫画标题超长中文漫画标题超长中文漫画标题超长中文漫画标题超长中文漫画标题超长中文漫画标题超长中文漫画标题超长中文漫画标题超长中文漫画标题",
+    "chapter_title": "特别篇",
+    "ordinal": 2,
+    "expected": "超长中文漫画标题超长中文漫画标题超长中文"
+  },
+  {
+    "manga_title": "Title",
+    "chapter_title": "Title - Extra",
+    "ordinal": 1,
+    "expected": "Title - Extra"
+  },
+  {
+    "manga_title": "",
+    "chapter_title": "第 3 话",
+    "ordinal": 3,
+    "expected": "- 第3话"
+  },
+  {
+    "manga_title": "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD",
+    "chapter_title": "单行本",
+    "ordinal": 1,
+    "expected": "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDABCDAB - 第1话"
+  }
+]

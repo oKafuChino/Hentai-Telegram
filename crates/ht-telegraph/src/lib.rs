@@ -1,0 +1,1064 @@
+use futures_util::StreamExt;
+use ht_core::{manga_display_id, source_display_name, JobError};
+use ht_storage::{upload_catbox, upload_telegraph_proxy, S3Client};
+use regex::Regex;
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::{Mutex, Semaphore};
+use tracing::{debug, info, warn};
+use url::Url;
+use uuid::Uuid;
+
+const TELEGRAM_BOT_UA: &str = "TelegramBot (like TwitterBot)";
+
+fn flood_wait_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)FLOOD_WAIT_?(\d+)?").unwrap())
+}
+
+fn og_image_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)<meta\b(?=[^>]*\bproperty=["']og:image["'])(?=[^>]*\bcontent=["']([^"']+)["'])[^>]*>"#).unwrap()
+    })
+}
+
+fn img_src_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)<img\b[^>]*\bsrc=["']([^"']+)["']"#).unwrap())
+}
+
+fn unescape_basic(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+}
+
+pub fn extract_telegraph_path(path_or_url: &str) -> String {
+    let raw = path_or_url.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return String::new();
+    }
+    let clean = if raw.contains("://") {
+        let Ok(parsed) = Url::parse(raw) else {
+            return String::new();
+        };
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref() != Some("telegra.ph")
+        {
+            return String::new();
+        }
+        parsed.path().trim_matches('/').to_string()
+    } else {
+        raw.split('?')
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim_matches('/')
+            .to_string()
+    };
+    if clean.is_empty() || clean.contains('/') || clean == "." || clean == ".." {
+        return String::new();
+    }
+    clean
+}
+
+pub fn is_valid_telegraph_url(value: &str) -> Option<String> {
+    let v = value.trim();
+    if v.is_empty() || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let parsed = Url::parse(v).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref() != Some("telegra.ph")
+    {
+        return None;
+    }
+    let path = parsed.path().trim_end_matches('/');
+    let slug = path.strip_prefix('/')?;
+    if slug.is_empty()
+        || slug.contains('/')
+        || slug.contains('\\')
+        || slug.contains('<')
+        || slug.contains('>')
+        || slug.contains('\'')
+        || slug.contains('"')
+        || slug == "."
+        || slug == ".."
+    {
+        return None;
+    }
+    Some(format!("https://telegra.ph{path}"))
+}
+
+pub fn flood_wait_seconds(error_msg: &str, attempt: usize) -> Option<u64> {
+    if !error_msg.to_ascii_uppercase().contains("FLOOD_WAIT") {
+        return None;
+    }
+    let raw = flood_wait_re()
+        .captures(error_msg)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+        .unwrap_or(((attempt + 1) * 2) as u64);
+    Some(raw.clamp(1, 120))
+}
+
+fn percent_encoded_len(text: &str) -> usize {
+    let mut len = 0usize;
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
+            len += 1;
+        } else {
+            len += 3;
+        }
+    }
+    len
+}
+
+pub fn trim_to_slug_budget(
+    head: &str,
+    suffix: &str,
+    max_len: usize,
+    max_slug_bytes: usize,
+) -> String {
+    let candidate = if !head.trim().is_empty() {
+        format!("{}{suffix}", head.trim_end())
+    } else {
+        suffix.trim().to_string()
+    };
+    if candidate.chars().count() <= max_len && percent_encoded_len(&candidate) <= max_slug_bytes {
+        return candidate;
+    }
+    let head_chars: Vec<char> = head.chars().collect();
+    if !suffix.is_empty()
+        && suffix.chars().count() < max_len
+        && percent_encoded_len(suffix) < max_slug_bytes
+    {
+        let mut lo = 0usize;
+        let mut hi = head_chars.len().min(max_len - suffix.chars().count());
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let prefix: String = head_chars[..mid].iter().collect();
+            let trial = format!("{}{suffix}", prefix.trim_end());
+            if trial.chars().count() <= max_len && percent_encoded_len(&trial) <= max_slug_bytes {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return if lo > 0 {
+            let prefix: String = head_chars[..lo].iter().collect();
+            format!("{}{suffix}", prefix.trim_end())
+        } else {
+            suffix.trim_start_matches([' ', '-']).to_string()
+        };
+    }
+
+    let combined: Vec<char> = format!("{head}{suffix}").trim().chars().collect();
+    let mut lo = 0usize;
+    let mut hi = combined.len().min(max_len);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let trial: String = combined[..mid].iter().collect();
+        let trial_trimmed = trial.trim_end();
+        if trial_trimmed.chars().count() <= max_len
+            && percent_encoded_len(trial_trimmed) <= max_slug_bytes
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let out: String = combined[..lo].iter().collect();
+    let out = out.trim_end().to_string();
+    if out.is_empty() {
+        combined.into_iter().take(1).collect()
+    } else {
+        out
+    }
+}
+
+pub fn format_chapter_page_title(manga_title: &str, chapter_title: &str, ordinal: i64) -> String {
+    let m = manga_title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let c = chapter_title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let generic = [
+        format!("第{ordinal}话"),
+        format!("第 {ordinal} 话"),
+        format!("第{ordinal}話"),
+        format!("第 {ordinal} 話"),
+        "全本".to_string(),
+        "单行本".to_string(),
+    ];
+    let fallback = format!("第{ordinal}话");
+    let (head, suffix) =
+        if c.is_empty() || c == m || m.starts_with(&c) || generic.iter().any(|g| g == &c) {
+            (m, format!(" - 第{ordinal}话"))
+        } else if c.starts_with(&m) {
+            (c, String::new())
+        } else {
+            let h = if !m.is_empty() {
+                format!("{m} - 第{ordinal}话 {c}").trim().to_string()
+            } else {
+                c
+            };
+            (h, String::new())
+        };
+    if head.is_empty() && suffix.is_empty() {
+        return fallback;
+    }
+    let res = trim_to_slug_budget(&head, &suffix, 64, 180);
+    if res.is_empty() {
+        fallback
+    } else {
+        res
+    }
+}
+
+pub fn extract_og_image(page_html: &str) -> Option<String> {
+    let caps = og_image_re().captures(page_html)?;
+    let url = unescape_basic(&caps[1]).trim().to_string();
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+pub fn extract_img_srcs(page_html: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    for caps in img_src_re().captures_iter(page_html) {
+        let url = unescape_basic(&caps[1]).trim().to_string();
+        if (url.starts_with("http://") || url.starts_with("https://")) && !seen.contains(&url) {
+            seen.push(url);
+        }
+    }
+    seen
+}
+
+pub fn extract_node_images(nodes: &Value) -> Vec<String> {
+    fn walk(node: &Value, seen: &mut Vec<String>) {
+        match node {
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, seen);
+                }
+            }
+            Value::Object(map) => {
+                if map
+                    .get("tag")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("img"))
+                    .unwrap_or(false)
+                {
+                    if let Some(src) = map
+                        .get("attrs")
+                        .and_then(|a| a.get("src"))
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                    {
+                        if (src.starts_with("http://") || src.starts_with("https://"))
+                            && !seen.iter().any(|x| x == src)
+                        {
+                            seen.push(src.to_string());
+                        }
+                    }
+                }
+                if let Some(children) = map.get("children") {
+                    walk(children, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = Vec::new();
+    walk(nodes, &mut seen);
+    seen
+}
+
+async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let rem = max_bytes.saturating_sub(out.len());
+        if rem == 0 {
+            break;
+        }
+        let take = chunk.len().min(rem);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
+    if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return false;
+    }
+    let mut page_ok = false;
+    let mut og_image: Option<String> = None;
+    let mut html_text = String::new();
+
+    for attempt in 0..3 {
+        if let Ok(resp) = http
+            .get(page_url)
+            .header("User-Agent", TELEGRAM_BOT_UA)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            if resp.status().as_u16() == 200 {
+                let bytes = read_bounded(resp, 2 * 1024 * 1024).await;
+                html_text = String::from_utf8_lossy(&bytes).into_owned();
+                page_ok = true;
+                og_image = extract_og_image(&html_text);
+                if og_image.is_some() {
+                    break;
+                }
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(500 * (attempt + 1) as u64)).await;
+        }
+    }
+
+    if !page_ok {
+        warn!(url = %page_url, "warm_telegraph_page_unready");
+        return false;
+    }
+
+    async fn fetch_img(http: &Client, url: &str, retries: usize) -> bool {
+        for attempt in 0..=retries {
+            if let Ok(resp) = http
+                .get(url)
+                .header("User-Agent", TELEGRAM_BOT_UA)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                let status = resp.status().as_u16();
+                let ct = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let _ = read_bounded(resp, 8 * 1024 * 1024).await;
+                if status == 200 && (ct.is_empty() || ct.starts_with("image/")) {
+                    return true;
+                }
+                return false;
+            }
+            if attempt < retries {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        false
+    }
+
+    let mut cover_ok = true;
+    if let Some(ref cover) = og_image {
+        cover_ok = fetch_img(http, cover, 1).await;
+    }
+
+    let extra: Vec<String> = extract_img_srcs(&html_text)
+        .into_iter()
+        .filter(|u| Some(u) != og_image.as_ref())
+        .collect();
+    if !extra.is_empty() {
+        let sem = Arc::new(Semaphore::new(8));
+        let mut handles = Vec::with_capacity(extra.len());
+        for u in extra {
+            let http = http.clone();
+            let sem = sem.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire().await.ok()?;
+                Some(fetch_img(&http, &u, 0).await)
+            }));
+        }
+        for h in handles {
+            if let Ok(Some(false)) = h.await {
+                return false;
+            }
+        }
+    }
+    cover_ok
+}
+
+#[derive(Debug, Clone)]
+pub struct ChapterPageResult {
+    pub primary_url: String,
+    pub all_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexChapterLink {
+    pub ordinal: i64,
+    pub title: String,
+    pub telegraph_url: String,
+}
+
+#[derive(Clone)]
+pub struct TelegraphClient {
+    http: Client,
+    pub api_url: String,
+    pub upload_url: String,
+    initial_token: String,
+    token_state: Arc<Mutex<Option<String>>>,
+    pub author_name: String,
+    pub author_url: String,
+    pub token_file: Option<PathBuf>,
+    pub catbox_userhash: String,
+    pub s3: Option<S3Client>,
+    pub max_images_per_page: usize,
+}
+
+impl TelegraphClient {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        api_url: &str,
+        upload_url: &str,
+        access_token: &str,
+        author_name: &str,
+        author_url: &str,
+        token_file: Option<PathBuf>,
+        catbox_userhash: &str,
+        s3: Option<S3Client>,
+        max_images_per_page: usize,
+    ) -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        let initial = access_token.trim().to_string();
+        let state = if initial.is_empty() {
+            None
+        } else {
+            Some(initial.clone())
+        };
+        Self {
+            http,
+            api_url: api_url.trim_end_matches('/').to_string(),
+            upload_url: {
+                let u = upload_url.trim();
+                if u.is_empty() {
+                    "https://catbox.moe/user/api.php".to_string()
+                } else {
+                    u.to_string()
+                }
+            },
+            initial_token: initial,
+            token_state: Arc::new(Mutex::new(state)),
+            author_name: author_name.to_string(),
+            author_url: author_url.to_string(),
+            token_file,
+            catbox_userhash: catbox_userhash.trim().to_string(),
+            s3,
+            max_images_per_page: max_images_per_page.max(1),
+        }
+    }
+
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
+    pub async fn has_token_ready(&self) -> bool {
+        if !self.initial_token.is_empty() {
+            return true;
+        }
+        if self.token_state.lock().await.is_some() {
+            return true;
+        }
+        self.token_file
+            .as_ref()
+            .map(|p| p.is_file())
+            .unwrap_or(false)
+    }
+
+    pub async fn ensure_token(&self) -> Result<String, JobError> {
+        let mut guard = self.token_state.lock().await;
+        if let Some(ref t) = *guard {
+            return Ok(t.clone());
+        }
+        let token = self.load_or_create_token().await?;
+        *guard = Some(token.clone());
+        Ok(token)
+    }
+
+    async fn load_or_create_token(&self) -> Result<String, JobError> {
+        if let Some(ref path) = self.token_file {
+            if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+                if meta.file_type().is_symlink() {
+                    return Err(JobError::job(
+                        "TELEGRAPH_ERROR",
+                        "Telegraph 令牌文件不能是符号链接",
+                        false,
+                    ));
+                }
+                if meta.is_file() {
+                    let content = tokio::fs::read_to_string(path).await.unwrap_or_default();
+                    let trimmed = content.trim().to_string();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed);
+                    }
+                }
+            }
+        }
+
+        info!(author = %self.author_name, "creating_telegraph_account");
+        let payload = json!({
+            "short_name": self.author_name.chars().take(32).collect::<String>(),
+            "author_name": self.author_name.chars().take(128).collect::<String>(),
+            "author_url": self.author_url.chars().take(512).collect::<String>(),
+        });
+        let resp = self
+            .http
+            .post(format!("{}/createAccount", self.api_url))
+            .json(&payload)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| {
+                JobError::job(
+                    "TELEGRAPH_ERROR",
+                    format!("创建 Telegraph 账号网络失败: {e}"),
+                    true,
+                )
+            })?;
+        let data: Value = resp.json().await.map_err(|e| {
+            JobError::job(
+                "TELEGRAPH_ERROR",
+                format!("创建 Telegraph 账号响应无效: {e}"),
+                true,
+            )
+        })?;
+        if !data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let err = data
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("未知错误");
+            return Err(JobError::job(
+                "TELEGRAPH_ERROR",
+                format!("创建 Telegraph 账号失败: {err}"),
+                true,
+            ));
+        }
+        let token = data
+            .get("result")
+            .and_then(|r| r.get("access_token"))
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| {
+                JobError::job(
+                    "TELEGRAPH_ERROR",
+                    "创建 Telegraph 账号缺少 access_token",
+                    false,
+                )
+            })?
+            .to_string();
+
+        if let Some(ref path) = self.token_file {
+            if let Some(parent) = path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+                let tmp = parent.join(format!(".telegraph-token-{}", Uuid::new_v4().simple()));
+                if tokio::fs::write(&tmp, &token).await.is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                    }
+                    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+                        warn!(error = %e, "save_telegraph_token_failed");
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                    }
+                }
+            }
+        }
+        Ok(token)
+    }
+
+    pub async fn upload_image(
+        &self,
+        image_path: &Path,
+        s3_key: Option<&str>,
+    ) -> Result<String, JobError> {
+        if !image_path.is_file() {
+            return Err(JobError::job(
+                "TELEGRAPH_ERROR",
+                format!("图片不存在: {}", image_path.display()),
+                false,
+            ));
+        }
+        if let Some(ref s3) = self.s3 {
+            if s3.is_configured() {
+                return s3.upload_file(image_path, s3_key).await;
+            }
+        }
+        let target = {
+            let u = self.upload_url.trim();
+            if u.is_empty() || u.trim_end_matches('/') == "https://telegra.ph/upload" {
+                "https://catbox.moe/user/api.php"
+            } else {
+                u
+            }
+        };
+        if target.contains("catbox.moe") {
+            return upload_catbox(&self.http, target, &self.catbox_userhash, image_path).await;
+        }
+        match upload_telegraph_proxy(&self.http, target, image_path).await {
+            Ok(url) => Ok(url),
+            Err(e) => {
+                warn!(url = %target, error = %e, "custom_upload_failed_falling_back_to_catbox");
+                upload_catbox(
+                    &self.http,
+                    "https://catbox.moe/user/api.php",
+                    &self.catbox_userhash,
+                    image_path,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn post_api(
+        &self,
+        endpoint: &str,
+        payload: &[(&str, String)],
+        action_label: &str,
+        skip_errors: &[&str],
+        retryable_on_error: Option<bool>,
+    ) -> Result<Option<Value>, JobError> {
+        for attempt in 0..3 {
+            match self
+                .http
+                .post(format!("{}/{endpoint}", self.api_url))
+                .form(payload)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if status != 200 {
+                        let text = resp.text().await.unwrap_or_default();
+                        if (status == 429 || status >= 500) && attempt < 2 {
+                            tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                            continue;
+                        }
+                        return Err(JobError::job(
+                            "TELEGRAPH_ERROR",
+                            format!(
+                                "Telegraph 操作失败: HTTP {status}: {}",
+                                text.chars().take(200).collect::<String>()
+                            ),
+                            true,
+                        ));
+                    }
+                    let data: Value = resp.json().await.map_err(|e| {
+                        JobError::job(
+                            "TELEGRAPH_ERROR",
+                            format!("Telegraph {action_label}响应无效: {e}"),
+                            true,
+                        )
+                    })?;
+                    if !data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let err_msg = data
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("未知错误");
+                        if skip_errors.iter().any(|e| err_msg.contains(e)) {
+                            debug!(endpoint = %endpoint, error = %err_msg, "telegraph_error_skipped");
+                            return Ok(None);
+                        }
+                        if let Some(wait) = flood_wait_seconds(err_msg, attempt) {
+                            if attempt < 2 {
+                                info!(endpoint = %endpoint, wait = wait, "telegraph_flood_wait");
+                                tokio::time::sleep(Duration::from_secs(wait)).await;
+                                continue;
+                            }
+                        }
+                        let retryable = retryable_on_error
+                            .unwrap_or_else(|| err_msg.to_ascii_uppercase().contains("FLOOD_WAIT"));
+                        return Err(JobError::job(
+                            "TELEGRAPH_ERROR",
+                            format!("Telegraph {action_label}失败: {err_msg}"),
+                            retryable,
+                        ));
+                    }
+                    return Ok(Some(data));
+                }
+                Err(e) => {
+                    if attempt == 2 {
+                        return Err(JobError::job(
+                            "TELEGRAPH_ERROR",
+                            format!("Telegraph {action_label}网络失败: {e}"),
+                            true,
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                }
+            }
+        }
+        Err(JobError::job(
+            "TELEGRAPH_ERROR",
+            format!("Telegraph {action_label}重试耗尽"),
+            true,
+        ))
+    }
+
+    pub async fn create_page(&self, title: &str, content: &Value) -> Result<String, JobError> {
+        let token = self.ensure_token().await?;
+        let final_title: String = {
+            let t = title.trim();
+            if t.is_empty() {
+                "Manga".to_string()
+            } else {
+                t.chars().take(250).collect()
+            }
+        };
+        let temp_title = Uuid::new_v4().to_string();
+        let eff_author: String = self.author_name.chars().take(128).collect();
+        let eff_author_url: String = self.author_url.chars().take(512).collect();
+        let content_json = serde_json::to_string(content).unwrap_or_else(|_| "[]".to_string());
+
+        let data = self
+            .post_api(
+                "createPage",
+                &[
+                    ("access_token", token),
+                    ("title", temp_title),
+                    ("author_name", eff_author.clone()),
+                    ("author_url", eff_author_url.clone()),
+                    ("content", content_json),
+                    ("return_content", "false".to_string()),
+                ],
+                "发布页面",
+                &[],
+                None,
+            )
+            .await?
+            .ok_or_else(|| JobError::job("TELEGRAPH_ERROR", "发布页面未返回数据", true))?;
+
+        let result = data
+            .get("result")
+            .ok_or_else(|| JobError::job("TELEGRAPH_ERROR", "发布页面缺少 result 字段", true))?;
+        let page_url = result
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| JobError::job("TELEGRAPH_ERROR", "发布页面缺少 url", true))?
+            .to_string();
+        let page_path = result
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&page_url);
+
+        if let Ok(false) = self
+            .edit_page(
+                page_path,
+                &final_title,
+                content,
+                Some(&eff_author),
+                Some(&eff_author_url),
+            )
+            .await
+        {
+            warn!(url = %page_url, title = %final_title, "telegraph_title_replace_failed");
+        }
+        Ok(page_url)
+    }
+
+    pub async fn get_page_images(&self, path_or_url: &str) -> Result<Vec<String>, JobError> {
+        let clean = extract_telegraph_path(path_or_url);
+        if clean.is_empty() {
+            return Ok(vec![]);
+        }
+        let data = self
+            .post_api(
+                "getPage",
+                &[("path", clean), ("return_content", "true".to_string())],
+                "读取页面",
+                &["PAGE_NOT_FOUND"],
+                Some(true),
+            )
+            .await?;
+        let Some(data) = data else {
+            return Ok(vec![]);
+        };
+        let content = data
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .unwrap_or(&Value::Null);
+        Ok(extract_node_images(content))
+    }
+
+    pub async fn edit_page(
+        &self,
+        path: &str,
+        title: &str,
+        content: &Value,
+        author_name: Option<&str>,
+        author_url: Option<&str>,
+    ) -> Result<bool, JobError> {
+        let clean = extract_telegraph_path(path);
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let token = self.ensure_token().await?;
+        let eff_author: String = author_name
+            .unwrap_or(&self.author_name)
+            .chars()
+            .take(128)
+            .collect();
+        let eff_author_url: String = author_url
+            .unwrap_or(&self.author_url)
+            .chars()
+            .take(512)
+            .collect();
+        let final_title: String = {
+            let t = title.chars().take(250).collect::<String>();
+            if t.is_empty() {
+                "已删除".to_string()
+            } else {
+                t
+            }
+        };
+        let content_json = serde_json::to_string(content).unwrap_or_else(|_| "[]".to_string());
+        let res = self
+            .post_api(
+                "editPage",
+                &[
+                    ("access_token", token),
+                    ("path", clean),
+                    ("title", final_title),
+                    ("author_name", eff_author),
+                    ("author_url", eff_author_url),
+                    ("content", content_json),
+                    ("return_content", "false".to_string()),
+                ],
+                "编辑页面",
+                &["PAGE_NOT_FOUND", "ACCESS_DENIED", "PAGE_SAVE_FAILED"],
+                Some(true),
+            )
+            .await?;
+        Ok(res.is_some())
+    }
+
+    pub async fn delete_page(&self, path_or_url: &str) -> Result<bool, JobError> {
+        let empty = json!([{ "tag": "p", "children": ["该内容已被删除或下架。"] }]);
+        self.edit_page(path_or_url, "已删除", &empty, Some(""), Some(""))
+            .await
+    }
+
+    pub async fn delete_pages(&self, urls: &[String]) -> usize {
+        let mut count = 0usize;
+        for u in urls {
+            match self.delete_page(u).await {
+                Ok(true) => count += 1,
+                Ok(false) => {}
+                Err(e) => warn!(url = %u, error = %e, "delete_telegraph_page_failed"),
+            }
+        }
+        count
+    }
+
+    pub async fn create_chapter_page(
+        &self,
+        manga_title: &str,
+        chapter_title: &str,
+        ordinal: i64,
+        image_urls: &[String],
+    ) -> Result<ChapterPageResult, JobError> {
+        if image_urls.is_empty() {
+            return Err(JobError::job(
+                "TELEGRAPH_ERROR",
+                "没有图片可发布到 Telegraph",
+                false,
+            ));
+        }
+        let page_title = format_chapter_page_title(manga_title, chapter_title, ordinal);
+        let limit = self.max_images_per_page;
+
+        if image_urls.len() <= limit {
+            let nodes: Vec<Value> = image_urls
+                .iter()
+                .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
+                .collect();
+            let url = self.create_page(&page_title, &Value::Array(nodes)).await?;
+            return Ok(ChapterPageResult {
+                primary_url: url.clone(),
+                all_urls: vec![url],
+            });
+        }
+
+        let num_pages = (image_urls.len() + limit - 1) / limit;
+        let suffixes: Vec<String> = if num_pages == 2 {
+            vec![" (上)".into(), " (下)".into()]
+        } else if num_pages == 3 {
+            vec![" (上)".into(), " (中)".into(), " (下)".into()]
+        } else {
+            (0..num_pages)
+                .map(|i| format!(" (第{}/{num_pages}卷)", i + 1))
+                .collect()
+        };
+        let subtitles: Vec<String> = suffixes
+            .iter()
+            .map(|s| trim_to_slug_budget(&page_title, s, 64, 180))
+            .collect();
+        let chunks: Vec<&[String]> = image_urls.chunks(limit).collect();
+
+        let mut page_urls = Vec::with_capacity(num_pages);
+        for (idx, (sub, chunk)) in subtitles.iter().zip(chunks.iter()).enumerate() {
+            let nodes: Vec<Value> = chunk
+                .iter()
+                .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
+                .collect();
+            let url = self.create_page(sub, &Value::Array(nodes)).await?;
+            page_urls.push(url);
+            if idx + 1 < num_pages {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+
+        for (idx, ((sub, part_url), chunk)) in subtitles
+            .iter()
+            .zip(page_urls.iter())
+            .zip(chunks.iter())
+            .enumerate()
+        {
+            let mut nav_children: Vec<Value> = Vec::new();
+            if idx > 0 {
+                nav_children.push(json!({
+                    "tag": "a", "attrs": { "href": page_urls[idx - 1] }, "children": ["⬅️ 上一卷"]
+                }));
+            }
+            if idx > 0 && idx + 1 < num_pages {
+                nav_children.push(json!("  |  "));
+            }
+            if idx + 1 < num_pages {
+                nav_children.push(json!({
+                    "tag": "a", "attrs": { "href": page_urls[idx + 1] }, "children": ["➡️ 下一卷"]
+                }));
+            }
+            let nav_bar = json!({ "tag": "p", "children": nav_children });
+            let img_nodes: Vec<Value> = chunk
+                .iter()
+                .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
+                .collect();
+            let mut full = Vec::with_capacity(img_nodes.len() + 2);
+            if idx == 0 {
+                full.extend(img_nodes);
+                full.push(nav_bar);
+            } else {
+                full.push(nav_bar.clone());
+                full.extend(img_nodes);
+                full.push(nav_bar);
+            }
+            if let Err(e) = self
+                .edit_page(part_url, sub, &Value::Array(full), None, None)
+                .await
+            {
+                warn!(url = %part_url, error = %e, "telegraph_chapter_nav_update_failed");
+            }
+        }
+
+        Ok(ChapterPageResult {
+            primary_url: page_urls[0].clone(),
+            all_urls: page_urls,
+        })
+    }
+
+    pub async fn create_index_page(
+        &self,
+        manga_title: &str,
+        authors: &[String],
+        tags: &[String],
+        source_id: &str,
+        chapters: &[IndexChapterLink],
+        source: &str,
+    ) -> Result<String, JobError> {
+        let clean = manga_title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let page_title = if clean.is_empty() {
+            "目录".to_string()
+        } else {
+            trim_to_slug_budget(&clean, " - 目录", 64, 180)
+        };
+        let display_id = manga_display_id(source, source_id.trim());
+        let source_label = source_display_name(source);
+        let authors_text = if authors.is_empty() {
+            "未知".to_string()
+        } else {
+            authors.join(", ")
+        };
+        let tags_text = if tags.is_empty() {
+            "无".to_string()
+        } else {
+            tags.join(", ")
+        };
+
+        let items: Vec<Value> = chapters
+            .iter()
+            .map(|ch| {
+                json!({
+                    "tag": "li",
+                    "children": [{
+                        "tag": "a",
+                        "attrs": { "href": ch.telegraph_url },
+                        "children": [format!("第 {} 话: {}", ch.ordinal, ch.title)],
+                    }]
+                })
+            })
+            .collect();
+
+        let nodes = json!([
+            { "tag": "h3", "children": [manga_title] },
+            { "tag": "p", "children": [format!("📝 作者: {authors_text}")] },
+            { "tag": "p", "children": [format!("🏷 标签: {tags_text}")] },
+            { "tag": "p", "children": [format!("🆔 漫画ID: {display_id}")] },
+            { "tag": "p", "children": [format!("📖 来源: {source_label}")] },
+            { "tag": "hr" },
+            { "tag": "h4", "children": ["📖 章节列表"] },
+            { "tag": "ol", "children": items },
+        ]);
+
+        self.create_page(&page_title, &nodes).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct SlugCase {
+        manga_title: String,
+        chapter_title: String,
+        ordinal: i64,
+        expected: String,
+    }
+
+    #[test]
+    fn golden_telegraph_slug_cases() {
+        let raw = include_str!("../../../tests/fixtures/golden/telegraph_slug_cases.json");
+        let cases: Vec<SlugCase> = serde_json::from_str(raw).unwrap();
+        for c in cases {
+            assert_eq!(
+                format_chapter_page_title(&c.manga_title, &c.chapter_title, c.ordinal),
+                c.expected
+            );
+        }
+    }
+}

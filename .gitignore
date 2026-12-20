@@ -9,3 +9,4 @@ data/
 dist/
 *.egg-info/
 webapp/node_modules/
+target/

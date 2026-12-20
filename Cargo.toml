@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ht-core",
+    "crates/ht-db",
+    "crates/ht-storage",
+    "crates/ht-media",
+    "crates/ht-providers",
+    "crates/ht-telegraph",
+    "crates/ht-tg-api",
+    "crates/ht-service",
+    "crates/ht-worker",
+    "crates/ht-bot",
+    "crates/ht-web",
+    "agent-rs",
+    "master-rs",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+aes = "0.8"
+aws-credential-types = "1"
+aws-sigv4 = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+md-5 = "0.10"
+quick-xml = "0.37"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+rust_xlsxwriter = "0.79"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "fs", "io-util", "sync", "process", "signal"] }
+tokio-util = "0.7"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "limit", "set-header"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Optimize hot image decoding/resizing/encoding and AES crates for speed so
+# low-spec VPS CPUs spend far less time processing each manga page.
+[profile.release.package.image]
+opt-level = 2
+
+[profile.release.package.zune-jpeg]
+opt-level = 2
+
+[profile.release.package.zune-core]
+opt-level = 2
+
+[profile.release.package.image-webp]
+opt-level = 2
+
+[profile.release.package.moxcms]
+opt-level = 2
+
+[profile.release.package.aes]
+opt-level = 2

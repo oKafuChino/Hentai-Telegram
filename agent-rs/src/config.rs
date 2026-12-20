@@ -93,12 +93,21 @@ impl AgentConfig {
             poll_interval_secs: parse_u64("WORKER_POLL_INTERVAL", 3).clamp(1, 60),
             disk_space_check_enabled: parse_bool("DISK_SPACE_CHECK_ENABLED", false),
             min_free_space_gb: parse_u64("MIN_FREE_SPACE_GB", 2),
-            exhentai_cookie: env::var("EXHENTAI_COOKIE").unwrap_or_default().trim().to_string(),
-            nhentai_api_key: env::var("NHENTAI_API_KEY").unwrap_or_default().trim().to_string(),
+            exhentai_cookie: env::var("EXHENTAI_COOKIE")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            nhentai_api_key: env::var("NHENTAI_API_KEY")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             jm_api_domains,
             provider_command,
             telegraph_upload_url,
-            catbox_userhash: env::var("CATBOX_USERHASH").unwrap_or_default().trim().to_string(),
+            catbox_userhash: env::var("CATBOX_USERHASH")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             max_chapter_pages: parse_usize("MAX_CHAPTER_PAGES", 2000).max(1),
         })
     }
@@ -146,7 +155,10 @@ fn parse_csv(raw: &str) -> Vec<String> {
 fn parse_bool(name: &str, default: bool) -> bool {
     match env::var(name) {
         Ok(val) if !val.trim().is_empty() => {
-            matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+            matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes"
+            )
         }
         _ => default,
     }

@@ -1,0 +1,131 @@
+[
+  {
+    "input": "123456",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "jmcomic",
+    "source_id": "123456",
+    "canonical": "123456"
+  },
+  {
+    "input": "JM123456",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "jmcomic",
+    "source_id": "123456",
+    "canonical": "123456"
+  },
+  {
+    "input": "jm42",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "jmcomic",
+    "source_id": "42",
+    "canonical": "42"
+  },
+  {
+    "input": "https://18comic.vip/album/123456/",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "jmcomic",
+    "source_id": "123456",
+    "canonical": "123456"
+  },
+  {
+    "input": "https://18comic.vip/photo/654321/foo",
+    "gallery_source": null,
+    "domains": [
+      "18comic.vip"
+    ],
+    "ok": true,
+    "source": "jmcomic",
+    "source_id": "654321",
+    "canonical": "654321"
+  },
+  {
+    "input": "https://evil.example/album/123456/",
+    "gallery_source": null,
+    "domains": [
+      "18comic.vip"
+    ],
+    "ok": false,
+    "error": "链接域名 evil.example 不在白名单配置中"
+  },
+  {
+    "input": "nh654321",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "nhentai",
+    "source_id": "654321",
+    "canonical": "https://nhentai.net/g/654321/"
+  },
+  {
+    "input": "https://nhentai.net/g/654321/",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "nhentai",
+    "source_id": "654321",
+    "canonical": "https://nhentai.net/g/654321/"
+  },
+  {
+    "input": "https://e-hentai.org/g/123456/0123456789/",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "ehentai",
+    "source_id": "123456",
+    "canonical": "https://e-hentai.org/g/123456/0123456789/"
+  },
+  {
+    "input": "https://exhentai.org/g/123456/abcdef0123/",
+    "gallery_source": null,
+    "domains": [],
+    "ok": true,
+    "source": "exhentai",
+    "source_id": "123456",
+    "canonical": "https://exhentai.org/g/123456/abcdef0123/"
+  },
+  {
+    "input": "eh123456",
+    "gallery_source": null,
+    "domains": [],
+    "ok": false,
+    "error": "请输入 E-Hentai HTTPS 画廊链接，例如 https://e-hentai.org/g/123456/0123456789/"
+  },
+  {
+    "input": "ex123456",
+    "gallery_source": null,
+    "domains": [],
+    "ok": false,
+    "error": "请输入 ExHentai HTTPS 画廊链接，例如 https://exhentai.org/g/123456/0123456789/"
+  },
+  {
+    "input": "654321",
+    "gallery_source": "nhentai",
+    "domains": [],
+    "ok": true,
+    "source": "nhentai",
+    "source_id": "654321",
+    "canonical": "https://nhentai.net/g/654321/"
+  },
+  {
+    "input": "http://nhentai.net/g/654321/",
+    "gallery_source": null,
+    "domains": [],
+    "ok": false,
+    "error": "请输入 nHentai HTTPS 画廊链接，例如 https://nhentai.net/g/123456/"
+  },
+  {
+    "input": "123 456",
+    "gallery_source": null,
+    "domains": [],
+    "ok": false,
+    "error": "每行仅支持输入一个漫画 ID 或链接（请换行分隔）"
+  }
+]

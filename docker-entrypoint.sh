@@ -28,26 +28,18 @@ _maybe_wrap_main() {
     esac
 }
 
-# If running as root, adjust user/group and fix directory permissions
 if [ "$(id -u)" = "0" ]; then
-    if [ "$(id -u app 2>/dev/null)" != "$PUID" ]; then
-        usermod -o -u "$PUID" app 2>/dev/null || true
-    fi
-    if [ "$(id -g app 2>/dev/null)" != "$PGID" ]; then
-        groupmod -o -g "$PGID" app 2>/dev/null || true
-    fi
-
     mkdir -p /app-data /storage
-    chown -R app:app /app-data /storage 2>/dev/null || true
+    chown -R "${PUID}:${PGID}" /app-data /storage 2>/dev/null || true
     chmod -R u+rwX /app-data /storage 2>/dev/null || true
 
     if _maybe_wrap_main "$1"; then
-        set -- python -m hentai_telegram.main "$@"
+        set -- master-rs "$@"
     fi
-    exec gosu app "$@"
+    exec su-exec "${PUID}:${PGID}" "$@"
 else
     if _maybe_wrap_main "$1"; then
-        set -- python -m hentai_telegram.main "$@"
+        set -- master-rs "$@"
     fi
     exec "$@"
 fi

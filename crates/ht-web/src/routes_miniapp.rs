@@ -1,0 +1,1357 @@
+use crate::auth::TgSession;
+use crate::{json_err, json_ok, AppState};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::Json;
+use chrono::Local;
+use ht_bot::{
+    batch_cancel_markup, build_library_excel, describe_batch, format_library_summary,
+    MAX_BATCH_ITEMS,
+};
+use ht_core::reference::{original_work_url, parse_batch_lines, resolve_submission_reference};
+use ht_core::security::html_escape;
+use ht_core::{
+    manga_display_id, normalize_source_alias, normalize_tags, JobError, GALLERY_SOURCES,
+};
+use ht_db::{BatchRow, MangaPatch, NodeConfigPatch, TaskRow};
+use ht_tg_api::channel_post_link;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+fn format_task_summary(task: &TaskRow, channel_id: &str) -> Value {
+    let snap: Value = serde_json::from_str(&task.snapshot).unwrap_or_default();
+    let source = task
+        .source
+        .as_deref()
+        .or_else(|| snap.get("source").and_then(|v| v.as_str()))
+        .unwrap_or("jmcomic");
+    let source_id = task
+        .jm_id
+        .as_deref()
+        .or_else(|| snap.get("source_id").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let title = task
+        .title
+        .as_deref()
+        .or_else(|| snap.get("title").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let c_link = task
+        .channel_message_id
+        .filter(|_| !channel_id.trim().is_empty())
+        .map(|mid| channel_post_link(channel_id, mid));
+    json!({
+        "id": task.id,
+        "manga_id": task.manga_id,
+        "source": source,
+        "source_id": source_id,
+        "display_id": if source_id.is_empty() { String::new() } else { manga_display_id(source, source_id) },
+        "title": title,
+        "status": task.status,
+        "phase": task.phase,
+        "progress": task.progress,
+        "error_code": task.error_code,
+        "error": task.error,
+        "channel_message_id": task.channel_message_id,
+        "channel_link": c_link,
+        "assigned_node_id": task.assigned_node_id,
+        "assigned_node_name": task.assigned_node_name,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+    })
+}
+
+fn serialize_batch(batch: &BatchRow, state: &AppState) -> Value {
+    let items: Vec<Value> = serde_json::from_str(&batch.items).unwrap_or_default();
+    let task_ids: Vec<String> = items
+        .iter()
+        .filter_map(|it| it.get("task_id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    let tasks = state.db.get_tasks_by_ids(&task_ids).unwrap_or_default();
+    let ch_id = state.settings.telegram_channel_id.trim();
+
+    let (mut pending, mut queued, mut skipped, mut sub_failed) = (0usize, 0, 0, 0);
+    let (mut completed, mut active, mut failed, mut cancelled) = (0usize, 0, 0, 0);
+    let mut enriched = Vec::with_capacity(items.len());
+
+    for (idx, entry) in items.iter().enumerate() {
+        let st = entry
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
+        let tid = entry.get("task_id").and_then(|v| v.as_str());
+        let task = tid.and_then(|id| tasks.get(id));
+        let source = task
+            .and_then(|t| t.source.as_deref())
+            .or_else(|| entry.get("source").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let source_id = task
+            .and_then(|t| t.jm_id.as_deref())
+            .or_else(|| entry.get("source_id").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let display_id = if !source.is_empty() && !source_id.is_empty() {
+            manga_display_id(source, source_id)
+        } else {
+            entry
+                .get("raw")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let title = task
+            .and_then(|t| t.title.as_deref())
+            .or_else(|| entry.get("title").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        let task_status = task.map(|t| t.status.as_str());
+        let c_link = task
+            .and_then(|t| t.channel_message_id)
+            .filter(|_| !ch_id.is_empty())
+            .map(|mid| channel_post_link(ch_id, mid));
+
+        match st {
+            "pending" => pending += 1,
+            "skipped" => skipped += 1,
+            "failed" => sub_failed += 1,
+            _ => {
+                queued += 1;
+                match task_status {
+                    Some("COMPLETED") => completed += 1,
+                    Some("FAILED") => failed += 1,
+                    Some("CANCELLED") => cancelled += 1,
+                    Some(_) => active += 1,
+                    None => {}
+                }
+            }
+        }
+        enriched.push(json!({
+            "index": idx + 1,
+            "raw": entry.get("raw").and_then(|v| v.as_str()).unwrap_or(""),
+            "source": source,
+            "source_id": source_id,
+            "display_id": display_id,
+            "title": title,
+            "state": st,
+            "reason": entry.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+            "task_id": tid,
+            "task_status": task_status,
+            "assigned_node_id": task.and_then(|t| t.assigned_node_id.clone()),
+            "assigned_node_name": task.and_then(|t| t.assigned_node_name.clone()),
+            "progress": task.map(|t| t.progress.as_str()).unwrap_or(""),
+            "error": task.and_then(|t| t.error.as_deref()).unwrap_or(""),
+            "channel_link": c_link,
+        }));
+    }
+
+    let has_active = batch.submit_state == "SUBMITTING" || active > 0;
+    json!({
+        "id": batch.id,
+        "user_id": batch.user_id,
+        "completed": batch.completed,
+        "submit_state": batch.submit_state,
+        "submit_progress": batch.submit_progress,
+        "has_active": has_active,
+        "stats": {
+            "total": items.len(), "pending": pending, "queued": queued, "skipped": skipped,
+            "submit_failed": sub_failed, "completed": completed, "active": active,
+            "failed": failed, "cancelled": cancelled,
+        },
+        "items": enriched,
+        "created_at": batch.created_at,
+        "updated_at": batch.updated_at,
+    })
+}
+
+pub async fn get_me(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+) -> Response {
+    let ch = state.settings.telegram_channel_id.trim();
+    let ch_url = ch.strip_prefix('@').map(|u| format!("https://t.me/{u}"));
+    json_ok(
+        json!({
+            "user": sess.user,
+            "channel_id": ch,
+            "channel_url": ch_url,
+            "send_bot_notifications": state.settings.miniapp_send_bot_notifications,
+            "r2_configured": state.s3.as_ref().map(|s| s.is_configured()).unwrap_or(false),
+            "updater_configured": state.updater.is_some(),
+            "git_revision": state.inspector.git_revision(),
+            "max_batch_items": MAX_BATCH_ITEMS,
+            "features": {
+                "multi_node": state.settings.multi_node_enabled,
+                "metadata_edit": true,
+            }
+        }),
+        StatusCode::OK,
+    )
+}
+
+pub async fn get_overview(State(state): State<AppState>) -> Response {
+    let stats = state.db.overview_stats().ok();
+    let local_node = state.inspector.collect_local_snapshot().await;
+    let recent: Vec<Value> = state
+        .db
+        .list_tasks(10, false)
+        .unwrap_or_default()
+        .iter()
+        .map(|t| format_task_summary(t, &state.settings.telegram_channel_id))
+        .collect();
+    json_ok(
+        json!({
+            "stats": stats,
+            "local_node": local_node,
+            "recent_tasks": recent,
+        }),
+        StatusCode::OK,
+    )
+}
+
+pub async fn preview_batch(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_src = body
+        .get("gallery_source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let gallery_source = if raw_src.is_empty() {
+        None
+    } else {
+        match normalize_source_alias(raw_src) {
+            Some("jmcomic") => None,
+            Some(s) => Some(s),
+            None => {
+                return json_err(
+                    format!("不支持的图源: {raw_src}"),
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        }
+    };
+    let (items, global_force) = parse_batch_lines(text);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let (mut valid_cnt, mut dup_cnt, mut inv_cnt) = (0usize, 0, 0);
+
+    for (idx, (raw_ref, line_force)) in items.iter().take(MAX_BATCH_ITEMS).enumerate() {
+        let eff_force = global_force || *line_force;
+        match resolve_submission_reference(raw_ref, gallery_source, &state.service.domains) {
+            Err(e) => {
+                inv_cnt += 1;
+                out.push(json!({
+                    "index": idx + 1, "raw": raw_ref.chars().take(120).collect::<String>(),
+                    "valid": false, "duplicate": false, "force": eff_force,
+                    "source": gallery_source.unwrap_or(""), "source_id": "",
+                    "display_id": raw_ref.chars().take(40).collect::<String>(),
+                    "existing_status": Value::Null, "reason": e,
+                }));
+            }
+            Ok((src, sid, canon)) => {
+                let key = (src.clone(), sid.clone());
+                let is_dup = seen.contains(&key);
+                if is_dup && !eff_force {
+                    dup_cnt += 1;
+                } else {
+                    valid_cnt += 1;
+                    seen.insert(key);
+                }
+                let existing_status = state
+                    .db
+                    .get_manga_with_details(&src, &sid)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.tasks.first().map(|t| t.status.clone()));
+                let reason = if is_dup && !eff_force {
+                    "批内重复（未启用 force 将跳过）"
+                } else if existing_status.as_deref() == Some("COMPLETED") && !eff_force {
+                    "已在库中（未启用 force 将跳过）"
+                } else {
+                    ""
+                };
+                out.push(json!({
+                    "index": idx + 1, "raw": raw_ref.chars().take(120).collect::<String>(),
+                    "valid": true, "duplicate": is_dup, "force": eff_force,
+                    "source": src, "source_id": sid, "display_id": manga_display_id(&src, &sid),
+                    "canonical_ref": canon, "existing_status": existing_status, "reason": reason,
+                }));
+            }
+        }
+    }
+
+    json_ok(
+        json!({
+            "total": items.len(),
+            "exceeds_limit": items.len() > MAX_BATCH_ITEMS,
+            "max_items": MAX_BATCH_ITEMS,
+            "global_force": global_force,
+            "valid_count": valid_cnt,
+            "duplicate_count": dup_cnt,
+            "invalid_count": inv_cnt,
+            "items": out,
+        }),
+        StatusCode::OK,
+    )
+}
+
+pub async fn create_batch(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Json(body): Json<Value>,
+) -> Response {
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let notify_bot = body
+        .get("notify_bot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(state.settings.miniapp_send_bot_notifications);
+    let raw_src = body
+        .get("gallery_source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let gallery_source = if raw_src.is_empty() {
+        None
+    } else {
+        match normalize_source_alias(raw_src) {
+            Some("jmcomic") => None,
+            Some(s) => Some(s.to_string()),
+            None => {
+                return json_err(
+                    format!("不支持的图源: {raw_src}"),
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        }
+    };
+
+    let (items, global_force) = parse_batch_lines(text);
+    let eff_global = force || global_force;
+    if items.is_empty() {
+        return json_err(
+            "请至少输入一条有效漫画 ID 或链接",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    }
+    if items.len() > MAX_BATCH_ITEMS {
+        return json_err(
+            format!(
+                "批量数量超出上限：单次最多 {MAX_BATCH_ITEMS} 条，当前共 {} 条",
+                items.len()
+            ),
+            StatusCode::BAD_REQUEST,
+            "BATCH_LIMIT_EXCEEDED",
+        );
+    }
+
+    let initial: Vec<Value> = items
+        .iter()
+        .map(|(r, _)| {
+            json!({
+                "raw": r.chars().take(120).collect::<String>(),
+                "source": gallery_source.as_deref().unwrap_or(""),
+                "source_id": "", "title": "", "state": "pending",
+                "task_id": Value::Null, "reason": "等待解析入队",
+            })
+        })
+        .collect();
+    let initial_json = serde_json::to_string(&initial).unwrap_or_else(|_| "[]".to_string());
+    let batch_row = match state.db.create_batch(
+        sess.user_id,
+        sess.user_id,
+        None,
+        &initial_json,
+        false,
+        "SUBMITTING",
+        &format!("0/{}", items.len()),
+    ) {
+        Ok(b) => b,
+        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    };
+    let bid = batch_row.id.clone();
+    let uid = sess.user_id;
+    let st = state.clone();
+
+    tokio::spawn(async move {
+        let total = items.len();
+        let mut bot_mid: Option<i64> = None;
+        if notify_bot {
+            if let Some(ref tg) = st.tg {
+                if let Ok(sent) = tg
+                    .send_message(
+                        &json!(uid),
+                        &format!("⏳ <b>已通过管理面板发起批量下载</b>\n正在解析并提交 <b>{total}</b> 个任务 (0/{total})..."),
+                        Some("HTML"),
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                {
+                    bot_mid = Some(sent.message_id);
+                    let _ = st.db.update_batch(&bid, bot_mid, None, None, None, None);
+                }
+            }
+        }
+
+        let mut working = initial;
+        let mut seen = HashSet::new();
+        let mut queued = HashSet::new();
+        for (idx, (raw_ref, line_force)) in items.iter().enumerate() {
+            let eff_force = eff_global || *line_force;
+            match resolve_submission_reference(
+                raw_ref,
+                gallery_source.as_deref(),
+                &st.service.domains,
+            ) {
+                Err(e) => {
+                    working[idx] = json!({
+                        "raw": raw_ref.chars().take(120).collect::<String>(),
+                        "source": gallery_source.as_deref().unwrap_or(""),
+                        "source_id": "", "title": "", "state": "failed",
+                        "task_id": Value::Null, "reason": e.chars().take(200).collect::<String>(),
+                    });
+                }
+                Ok((src, sid, canon)) => {
+                    let key = (src.clone(), sid.clone());
+                    if seen.contains(&key) && (queued.contains(&key) || !eff_force) {
+                        working[idx] = json!({
+                            "raw": raw_ref.chars().take(120).collect::<String>(),
+                            "source": src, "source_id": sid, "title": "",
+                            "state": "skipped", "task_id": Value::Null, "reason": "批内重复，已跳过",
+                        });
+                    } else {
+                        seen.insert(key.clone());
+                        let sub = if GALLERY_SOURCES.contains(&src.as_str()) {
+                            st.service
+                                .download_gallery(&canon, &src, uid, uid, None, eff_force)
+                                .await
+                        } else {
+                            st.service.download(&canon, uid, uid, None, eff_force).await
+                        };
+                        match sub {
+                            Ok(task) => {
+                                let snap: Value =
+                                    serde_json::from_str(&task.snapshot).unwrap_or_default();
+                                queued.insert(key);
+                                working[idx] = json!({
+                                    "raw": raw_ref.chars().take(120).collect::<String>(),
+                                    "source": snap.get("source").and_then(|v| v.as_str()).unwrap_or(&src),
+                                    "source_id": snap.get("source_id").and_then(|v| v.as_str()).unwrap_or(&sid),
+                                    "title": snap.get("title").and_then(|v| v.as_str()).unwrap_or("").chars().take(200).collect::<String>(),
+                                    "state": "queued", "task_id": task.id, "reason": "",
+                                });
+                            }
+                            Err(JobError::SubmissionSkipped(msg)) => {
+                                working[idx] = json!({
+                                    "raw": raw_ref.chars().take(120).collect::<String>(),
+                                    "source": src, "source_id": sid, "title": "",
+                                    "state": "skipped", "task_id": Value::Null, "reason": msg.chars().take(200).collect::<String>(),
+                                });
+                            }
+                            Err(e) => {
+                                working[idx] = json!({
+                                    "raw": raw_ref.chars().take(120).collect::<String>(),
+                                    "source": src, "source_id": sid, "title": "",
+                                    "state": "failed", "task_id": Value::Null, "reason": e.to_string().chars().take(200).collect::<String>(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let w_json = serde_json::to_string(&working).unwrap_or_else(|_| "[]".to_string());
+            let _ = st.db.update_batch(
+                &bid,
+                None,
+                Some(&w_json),
+                None,
+                None,
+                Some(&format!("{}/{total}", idx + 1)),
+            );
+        }
+
+        let qids: Vec<String> = working
+            .iter()
+            .filter_map(|x| x.get("task_id").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        let tmap = st.db.get_tasks_by_ids(&qids).unwrap_or_default();
+        let (text_html, has_active) =
+            describe_batch(&working, &tmap, &st.settings.telegram_channel_id);
+        let w_json = serde_json::to_string(&working).unwrap_or_else(|_| "[]".to_string());
+        let _ = st.db.update_batch(
+            &bid,
+            None,
+            Some(&w_json),
+            Some(!has_active),
+            Some("READY"),
+            Some(&format!("{total}/{total}")),
+        );
+        if let (Some(mid), Some(tg)) = (bot_mid, st.tg.as_ref()) {
+            let markup = if has_active {
+                Some(batch_cancel_markup(&bid))
+            } else {
+                None
+            };
+            let _ = tg
+                .edit_message_text(uid, mid, &text_html, Some("HTML"), markup.as_ref())
+                .await;
+        }
+    });
+
+    json_ok(serialize_batch(&batch_row, &state), StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+pub struct BatchListQuery {
+    status: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+pub async fn list_batches(
+    State(state): State<AppState>,
+    Query(q): Query<BatchListQuery>,
+) -> Response {
+    let active_only = match q
+        .status
+        .as_deref()
+        .unwrap_or("all")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "active" => Some(true),
+        "history" => Some(false),
+        _ => None,
+    };
+    let page = q.page.unwrap_or(1).clamp(1, 1_000_000);
+    let page_size = q.page_size.unwrap_or(20).clamp(1, 50);
+    match state
+        .db
+        .list_batches(active_only, page_size, (page - 1) * page_size)
+    {
+        Ok((rows, total)) => {
+            let items: Vec<Value> = rows.iter().map(|b| serialize_batch(b, &state)).collect();
+            let total_pages = if total > 0 {
+                (total + page_size - 1) / page_size
+            } else {
+                1
+            };
+            json_ok(
+                json!({ "items": items, "total": total, "page": page, "page_size": page_size, "total_pages": total_pages }),
+                StatusCode::OK,
+            )
+        }
+        Err(e) => json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    }
+}
+
+pub async fn get_batch(State(state): State<AppState>, Path(batch_id): Path<String>) -> Response {
+    match state.db.get_batch(&batch_id) {
+        Ok(Some(b)) => json_ok(serialize_batch(&b, &state), StatusCode::OK),
+        Ok(None) => json_err("批次不存在", StatusCode::NOT_FOUND, "NOT_FOUND"),
+        Err(e) => json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    }
+}
+
+pub async fn cancel_batch(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Path(batch_id): Path<String>,
+) -> Response {
+    match state.service.cancel_batch(&batch_id, sess.user_id) {
+        Ok(cnt) => json_ok(
+            json!({ "batch_id": batch_id, "cancelled_count": cnt }),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(e.to_string(), StatusCode::NOT_FOUND, "NOT_FOUND"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TaskListQuery {
+    active_only: Option<String>,
+    limit: Option<i64>,
+}
+
+pub async fn list_tasks(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Query(q): Query<TaskListQuery>,
+) -> Response {
+    let active_only = matches!(
+        q.active_only
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    match state.service.list_tasks(sess.user_id, limit, active_only) {
+        Ok(rows) => {
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|r| format_task_summary(r, &state.settings.telegram_channel_id))
+                .collect();
+            json_ok(Value::Array(items), StatusCode::OK)
+        }
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
+pub async fn cancel_task(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Path(task_id): Path<String>,
+) -> Response {
+    if let Err(e) = state.service.cancel(&task_id, sess.user_id) {
+        return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST");
+    }
+    let data = state
+        .db
+        .resolve_task(&task_id)
+        .ok()
+        .flatten()
+        .map(|t| format_task_summary(&t, &state.settings.telegram_channel_id))
+        .unwrap_or_else(|| json!({ "id": task_id }));
+    json_ok(data, StatusCode::OK)
+}
+
+pub async fn retry_task(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Path(task_id): Path<String>,
+) -> Response {
+    match state.service.retry(&task_id, sess.user_id) {
+        Ok(t) => json_ok(
+            format_task_summary(&t, &state.settings.telegram_channel_id),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
+pub async fn get_nodes(State(state): State<AppState>) -> Response {
+    json_ok(state.inspector.list_nodes_payload().await, StatusCode::OK)
+}
+
+pub async fn create_node(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let caps: Vec<String> = body
+        .get("capabilities")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec!["jmcomic", "exhentai", "ehentai", "nhentai"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        });
+    let priority = body.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+    match state.db.create_worker_node(name, &caps, None, priority) {
+        Ok((row, token)) => json_ok(
+            json!({ "node": state.inspector.format_worker_node(&row, None), "token": token }),
+            StatusCode::CREATED,
+        ),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
+pub async fn update_node(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if node_id == "local" {
+        let _ = state.inspector.collect_local_snapshot().await;
+    }
+    let patch = NodeConfigPatch {
+        name: body.get("name").and_then(|v| v.as_str()).map(String::from),
+        capabilities: body
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            }),
+        drain_requested: body.get("drain_requested").and_then(|v| v.as_bool()),
+        enabled: body.get("enabled").and_then(|v| v.as_bool()),
+        affinity_mode: body
+            .get("affinity_mode")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        priority: body.get("priority").and_then(|v| v.as_i64()),
+    };
+    let row = match state.db.update_node_config(&node_id, patch) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("不存在") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return json_err(
+                msg,
+                status,
+                if status == StatusCode::NOT_FOUND {
+                    "NOT_FOUND"
+                } else {
+                    "BAD_REQUEST"
+                },
+            );
+        }
+    };
+    let payload = if node_id == "local" {
+        state.inspector.collect_local_snapshot().await
+    } else {
+        let active = state.db.get_node_active_tasks().unwrap_or_default();
+        state.inspector.format_worker_node(&row, Some(&active))
+    };
+    json_ok(json!({ "node": payload }), StatusCode::OK)
+}
+
+pub async fn rotate_node_token(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+) -> Response {
+    match state.db.rotate_node_token(&node_id) {
+        Ok((row, token)) => {
+            let active = state.db.get_node_active_tasks().unwrap_or_default();
+            json_ok(
+                json!({ "node": state.inspector.format_worker_node(&row, Some(&active)), "token": token }),
+                StatusCode::OK,
+            )
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("不存在") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_err(msg, status, "BAD_REQUEST")
+        }
+    }
+}
+
+pub async fn delete_node(State(state): State<AppState>, Path(node_id): Path<String>) -> Response {
+    match state.db.delete_node(&node_id) {
+        Ok(()) => json_ok(
+            json!({ "deleted": true, "node_id": node_id }),
+            StatusCode::OK,
+        ),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("不存在") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_err(msg, status, "BAD_REQUEST")
+        }
+    }
+}
+
+pub async fn run_node_probes(State(state): State<AppState>, body: Option<Json<Value>>) -> Response {
+    let force = body
+        .and_then(|b| b.0.get("force").and_then(|v| v.as_bool()))
+        .unwrap_or(true);
+    json_ok(state.inspector.run_probes(force).await, StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+pub struct LogsQuery {
+    level: Option<String>,
+    q: Option<String>,
+}
+
+pub async fn get_logs(State(state): State<AppState>, Query(q): Query<LogsQuery>) -> Response {
+    let level = q
+        .level
+        .unwrap_or_else(|| "ALL".to_string())
+        .trim()
+        .to_ascii_uppercase();
+    let keyword = q.q.unwrap_or_default().trim().to_ascii_lowercase();
+    let all = state.diagnostics.logs.lines();
+    let filtered: Vec<String> = all
+        .into_iter()
+        .filter(|line| level.is_empty() || level == "ALL" || line.contains(&format!(" {level} ")))
+        .filter(|line| keyword.is_empty() || line.to_ascii_lowercase().contains(&keyword))
+        .collect();
+    let total = filtered.len();
+    let start = total.saturating_sub(100);
+    json_ok(
+        json!({ "lines": &filtered[start..], "total": total }),
+        StatusCode::OK,
+    )
+}
+
+#[derive(Deserialize)]
+pub struct MangaListQuery {
+    q: Option<String>,
+    source: Option<String>,
+    status: Option<String>,
+    sort: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+pub async fn list_manga(
+    State(state): State<AppState>,
+    Query(q): Query<MangaListQuery>,
+) -> Response {
+    let mut data = match state.db.search_manga(
+        q.q.as_deref().unwrap_or(""),
+        q.source.as_deref().unwrap_or(""),
+        q.status.as_deref().unwrap_or(""),
+        q.sort.as_deref().unwrap_or("newest"),
+        q.page.unwrap_or(1),
+        q.page_size.unwrap_or(20),
+    ) {
+        Ok(d) => d,
+        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    };
+    let ch_id = state.settings.telegram_channel_id.trim();
+    for item in &mut data.items {
+        if let Some(obj) = item.as_object_mut() {
+            let link = obj
+                .get("channel_message_id")
+                .and_then(|v| v.as_i64())
+                .filter(|_| !ch_id.is_empty())
+                .map(|mid| channel_post_link(ch_id, mid));
+            let src = obj.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = obj.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+            obj.insert("channel_link".to_string(), json!(link));
+            obj.insert(
+                "source_url".to_string(),
+                json!(original_work_url(src, sid, &[])),
+            );
+        }
+    }
+    json_ok(
+        serde_json::to_value(data).unwrap_or(json!({})),
+        StatusCode::OK,
+    )
+}
+
+pub async fn get_manga_detail(
+    State(state): State<AppState>,
+    Path((raw_src, source_id)): Path<(String, String)>,
+) -> Response {
+    let Some(source) = normalize_source_alias(&raw_src) else {
+        return json_err(
+            format!("不支持的图源: {raw_src}"),
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    };
+    let detail = match state.db.get_manga_with_details(source, source_id.trim()) {
+        Ok(Some(d)) => d,
+        Ok(None) => return json_err("漫画不存在", StatusCode::NOT_FOUND, "NOT_FOUND"),
+        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    };
+    let ch_id = state.settings.telegram_channel_id.trim();
+    let ch_sids: Vec<String> = detail
+        .chapters
+        .iter()
+        .map(|c| c.source_id.clone())
+        .collect();
+    let chapters: Vec<Value> = detail
+        .chapters
+        .iter()
+        .map(|ch| {
+            let page_cnt = ch
+                .pages
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let mut tg_urls: Vec<String> = ch
+                .telegraph_urls
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            if let Some(ref single) = ch.telegraph_url {
+                if !single.is_empty() && !tg_urls.contains(single) {
+                    tg_urls.insert(0, single.clone());
+                }
+            }
+            json!({
+                "id": ch.id, "source_id": ch.source_id, "ordinal": ch.ordinal, "title": ch.title,
+                "page_count": page_cnt, "status": ch.status,
+                "telegraph_url": ch.telegraph_url, "telegraph_urls": tg_urls,
+            })
+        })
+        .collect();
+    let tasks: Vec<Value> = detail
+        .tasks
+        .iter()
+        .map(|t| format_task_summary(t, ch_id))
+        .collect();
+    let c_mid = detail.tasks.iter().find_map(|t| t.channel_message_id);
+    let preview = detail
+        .manga
+        .index_url
+        .clone()
+        .or_else(|| detail.chapters.iter().find_map(|c| c.telegraph_url.clone()));
+
+    json_ok(
+        json!({
+            "id": detail.manga.id,
+            "source": detail.manga.source,
+            "source_id": detail.manga.source_id,
+            "display_id": manga_display_id(&detail.manga.source, &detail.manga.source_id),
+            "title": detail.manga.title,
+            "authors": serde_json::from_str::<Value>(&detail.manga.authors).unwrap_or_else(|_| json!([])),
+            "tags": serde_json::from_str::<Value>(&detail.manga.tags).unwrap_or_else(|_| json!([])),
+            "cover_url": detail.manga.cover_url,
+            "index_url": detail.manga.index_url,
+            "telegraph_preview_url": preview,
+            "source_url": original_work_url(&detail.manga.source, &detail.manga.source_id, &ch_sids),
+            "channel_message_id": c_mid,
+            "channel_link": c_mid.filter(|_| !ch_id.is_empty()).map(|id| channel_post_link(ch_id, id)),
+            "created_at": detail.manga.created_at,
+            "chapters": chapters,
+            "tasks": tasks,
+        }),
+        StatusCode::OK,
+    )
+}
+
+pub async fn patch_manga(
+    State(state): State<AppState>,
+    Path((raw_src, source_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(source) = normalize_source_alias(&raw_src) else {
+        return json_err(
+            format!("不支持的图源: {raw_src}"),
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    };
+    let existing = match state.db.get_manga(source, source_id.trim()) {
+        Ok(Some(m)) => m,
+        Ok(None) => return json_err("漫画不存在", StatusCode::NOT_FOUND, "NOT_FOUND"),
+        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    };
+    let mut patch = MangaPatch::default();
+    if let Some(t) = body.get("title") {
+        let title: String = t
+            .as_str()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect();
+        if title.is_empty() {
+            return json_err("漫画标题不能为空", StatusCode::BAD_REQUEST, "BAD_REQUEST");
+        }
+        patch.title = Some(title);
+    }
+    if let Some(a) = body.get("authors") {
+        let list: Vec<String> = match a {
+            Value::String(s) => s
+                .split([',', '，', '、', '\n'])
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(|x| x.chars().take(100).collect())
+                .take(30)
+                .collect(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(|x| x.chars().take(100).collect())
+                .take(30)
+                .collect(),
+            _ => {
+                return json_err(
+                    "authors 字段格式无效",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        };
+        patch.authors = Some(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()));
+    }
+    if let Some(t) = body.get("tags") {
+        let list: Vec<String> = match t {
+            Value::String(s) => normalize_tags(s.split([',', '，', '、', '\n'])),
+            Value::Array(arr) => normalize_tags(arr.iter().filter_map(|v| v.as_str())),
+            _ => return json_err("tags 字段格式无效", StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        };
+        patch.tags = Some(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()));
+    }
+    if patch.title.is_none() && patch.authors.is_none() && patch.tags.is_none() {
+        return json_err(
+            "未提供需要修改的字段",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    }
+    if let Err(e) = state.db.update_manga(existing.id, patch) {
+        return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR");
+    }
+    let syncer = state.syncer.clone();
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        syncer.sync_to_r2(&db).await;
+    });
+    get_manga_detail(State(state), Path((raw_src, source_id))).await
+}
+
+pub async fn republish_manga(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Path((raw_src, source_id)): Path<(String, String)>,
+) -> Response {
+    let Some(source) = normalize_source_alias(&raw_src) else {
+        return json_err(
+            format!("不支持的图源: {raw_src}"),
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    };
+    if state
+        .db
+        .get_manga(source, source_id.trim())
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return json_err("漫画不存在", StatusCode::NOT_FOUND, "NOT_FOUND");
+    }
+    let Some(publisher) = state.publisher.clone() else {
+        return json_err("未配置频道发布器", StatusCode::BAD_REQUEST, "BAD_REQUEST");
+    };
+    let target = manga_display_id(source, source_id.trim());
+    let job = state.jobs.create(
+        "republish",
+        sess.user_id,
+        &format!("正在准备重新生成 {target} 的 Telegraph 页面..."),
+    );
+    let jid = job.id.clone();
+    let st = state.clone();
+    let uid = sess.user_id;
+    tokio::spawn(async move {
+        let jobs = st.jobs.clone();
+        let jid2 = jid.clone();
+        let res = st
+            .service
+            .republish_telegraph(
+                &target,
+                uid,
+                &publisher,
+                st.settings.telegraph_publish_delay,
+                Some(uid),
+                move |msg| {
+                    jobs.update_progress(&jid2, msg);
+                },
+            )
+            .await;
+        match res {
+            Ok(r) => {
+                let mut val = serde_json::to_value(&r).unwrap_or(json!({}));
+                let ch_id = st.settings.telegram_channel_id.trim();
+                if !ch_id.is_empty() {
+                    val["new_channel_link"] =
+                        json!(channel_post_link(ch_id, r.new_channel_message_id));
+                }
+                st.jobs
+                    .finish_ok(&jid, "Telegraph 页面已重新生成并发布", val);
+            }
+            Err(e) => st.jobs.finish_err(&jid, "重新生成失败", &e.to_string()),
+        }
+    });
+    json_ok(
+        serde_json::to_value(job).unwrap_or(json!({})),
+        StatusCode::ACCEPTED,
+    )
+}
+
+pub async fn redownload_manga(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Path((raw_src, source_id)): Path<(String, String)>,
+) -> Response {
+    let Some(source) = normalize_source_alias(&raw_src) else {
+        return json_err(
+            format!("不支持的图源: {raw_src}"),
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    };
+    let detail = match state.db.get_manga_with_details(source, source_id.trim()) {
+        Ok(Some(d)) => d,
+        Ok(None) => return json_err("漫画不存在", StatusCode::NOT_FOUND, "NOT_FOUND"),
+        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    };
+    let ch_sids: Vec<String> = detail
+        .chapters
+        .iter()
+        .map(|c| c.source_id.clone())
+        .collect();
+    let reference = if matches!(source, "ehentai" | "exhentai") {
+        match original_work_url(source, &detail.manga.source_id, &ch_sids) {
+            Some(u) => u,
+            None => {
+                return json_err(
+                    "缺少原始画廊链接（含 Token），无法直接重新抓取",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        }
+    } else if source == "nhentai" {
+        format!("https://nhentai.net/g/{}/", detail.manga.source_id)
+    } else {
+        detail.manga.source_id.clone()
+    };
+    let res = if GALLERY_SOURCES.contains(&source) {
+        state
+            .service
+            .download_gallery(&reference, source, sess.user_id, sess.user_id, None, true)
+            .await
+    } else {
+        state
+            .service
+            .download(&reference, sess.user_id, sess.user_id, None, true)
+            .await
+    };
+    match res {
+        Ok(t) => json_ok(
+            format_task_summary(&t, &state.settings.telegram_channel_id),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
+pub async fn delete_manga(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Path((raw_src, source_id)): Path<(String, String)>,
+) -> Response {
+    let Some(source) = normalize_source_alias(&raw_src) else {
+        return json_err(
+            format!("不支持的图源: {raw_src}"),
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    };
+    let target = manga_display_id(source, source_id.trim());
+    match state
+        .service
+        .delete(
+            &target,
+            sess.user_id,
+            state.tg.as_ref(),
+            &state.settings.telegram_channel_id,
+        )
+        .await
+    {
+        Ok(res) => json_ok(
+            serde_json::to_value(res).unwrap_or(json!({})),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
+pub async fn export_manga_excel(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+) -> Response {
+    let Some(ref tg) = state.tg else {
+        return json_err(
+            "Bot 实例未就绪，无法发送导出文件",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BOT_UNAVAILABLE",
+        );
+    };
+    let mangas = match state.service.list_library(sess.user_id) {
+        Ok(m) => m,
+        Err(e) => return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    };
+    if mangas.is_empty() {
+        return json_ok(
+            json!({ "sent": false, "count": 0, "message": "当前在库暂无任何漫画" }),
+            StatusCode::OK,
+        );
+    }
+    let ch_id = state.settings.telegram_channel_id.clone();
+    let count = mangas.len();
+    let caption = format_library_summary(&mangas);
+    let bytes =
+        match tokio::task::spawn_blocking(move || build_library_excel(&mangas, &ch_id)).await {
+            Ok(Ok(b)) => b,
+            _ => {
+                return json_err(
+                    "生成导出表格失败",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "EXPORT_FAILED",
+                )
+            }
+        };
+    let filename = format!(
+        "manga_library_{}.xlsx",
+        Local::now().format("%Y%m%d_%H%M%S")
+    );
+    match tg
+        .send_document(sess.user_id, &filename, bytes, &caption, Some("HTML"))
+        .await
+    {
+        Ok(_) => json_ok(
+            json!({ "sent": true, "count": count, "filename": filename }),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(
+            format!("通过 Bot 发送导出文件失败: {e}"),
+            StatusCode::BAD_GATEWAY,
+            "BOT_SEND_FAILED",
+        ),
+    }
+}
+
+pub async fn backup_r2(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+) -> Response {
+    match state.service.backup_library_to_r2(sess.user_id).await {
+        Ok(v) => json_ok(v, StatusCode::OK),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
+pub async fn trigger_update(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let Some(updater) = state.updater.clone() else {
+        return json_err(
+            "当前运行模式未启用自动更新服务",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    };
+    let force = body
+        .and_then(|b| b.0.get("force").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let job = state.jobs.create("update", sess.user_id, "正在检查更新...");
+    let jid = job.id.clone();
+    let st = state.clone();
+    let uid = sess.user_id;
+    tokio::spawn(async move {
+        let jobs = st.jobs.clone();
+        let jid2 = jid.clone();
+        let res = updater
+            .run_update(uid, None, force, move |msg| {
+                jobs.update_progress(&jid2, msg);
+            })
+            .await;
+        match res {
+            Ok(v) => {
+                let updated = v.get("updated").and_then(|x| x.as_bool()).unwrap_or(false);
+                let restarting = v
+                    .get("restarting")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if updated && restarting {
+                    st.jobs
+                        .finish_ok(&jid, "代码更新完成，正在重启机器人...", v.clone());
+                    if let Some(ref tg) = st.tg {
+                        let rev: String = v["new_commit"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .take(7)
+                            .collect();
+                        let _ = tg.send_message(&json!(uid), &format!("🔄 <b>已通过管理面板触发更新重启</b>\n• 目标版本：<code>{}</code>", html_escape(&rev)), Some("HTML"), None, None, false).await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    updater.trigger_restart();
+                } else {
+                    let msg = if !updated {
+                        "当前已是最新版本"
+                    } else {
+                        "宿主机更新已完成"
+                    };
+                    st.jobs.finish_ok(&jid, msg, v);
+                }
+            }
+            Err(e) => st.jobs.finish_err(&jid, "更新失败", &e),
+        }
+    });
+    json_ok(
+        serde_json::to_value(job).unwrap_or(json!({})),
+        StatusCode::ACCEPTED,
+    )
+}
+
+pub async fn delete_all(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    Json(body): Json<Value>,
+) -> Response {
+    if body
+        .get("confirm_phrase")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        != "DELETE ALL"
+    {
+        return json_err(
+            "请输入确认口令 \"DELETE ALL\" 以清空全部内容",
+            StatusCode::BAD_REQUEST,
+            "CONFIRM_REQUIRED",
+        );
+    }
+    let job = state.jobs.create(
+        "delete_all",
+        sess.user_id,
+        "正在清理全部漫画、缓存、R2 对象、Telegraph 页面与频道消息...",
+    );
+    let jid = job.id.clone();
+    let st = state.clone();
+    let uid = sess.user_id;
+    tokio::spawn(async move {
+        match st
+            .service
+            .delete_all(uid, st.tg.as_ref(), &st.settings.telegram_channel_id)
+            .await
+        {
+            Ok(res) => st.jobs.finish_ok(&jid, "全部内容已清理", res),
+            Err(e) => st.jobs.finish_err(&jid, "清空失败", &e.to_string()),
+        }
+    });
+    json_ok(
+        serde_json::to_value(job).unwrap_or(json!({})),
+        StatusCode::ACCEPTED,
+    )
+}
+
+pub async fn get_job(State(state): State<AppState>, Path(job_id): Path<String>) -> Response {
+    match state.jobs.get(&job_id) {
+        Some(j) => json_ok(serde_json::to_value(j).unwrap_or(json!({})), StatusCode::OK),
+        None => json_err("作业不存在或已过期", StatusCode::NOT_FOUND, "NOT_FOUND"),
+    }
+}

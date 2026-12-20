@@ -1,0 +1,345 @@
+//! Subprocess bridge aligned strictly with docs/PROVIDER_PROTOCOL.md and command.py.
+
+use ht_core::{normalize_tags, Chapter, JobError, Manga, Page};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const PRIVATE_ENV_PREFIXES: &[&str] = &[
+    "TELEGRAM_",
+    "TG_",
+    "TELEGRAPH_",
+    "CATBOX_",
+    "S3_",
+    "R2_",
+    "B2_",
+    "AWS_",
+    "KOMGA_",
+    "AGENT_",
+    "DOWNLOAD_AGENT_",
+    "DISTRIBUTED_",
+    "EXHENTAI_",
+    "NHENTAI_",
+    "DATABASE_",
+];
+
+fn code_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Z_]{1,64}$").unwrap())
+}
+
+fn error_message(code: &str) -> &'static str {
+    match code {
+        "MEMORY_LIMIT" => "下载进程内存不足，请降低节点并发或增加可用内存。",
+        "IMAGE_LIMIT" => "图片尺寸超过节点允许的解码上限，请使用内存更充足的节点。",
+        "PROVIDER_KILLED" => "下载子进程被系统强制结束，请检查节点内存限制和系统 OOM 日志。",
+        "TIMEOUT" => "禁漫请求超时，请检查 VPS 到数据源的连接。",
+        "DISK_FULL" => "磁盘已满，释放空间后可手动重试。",
+        "SIZE_LIMIT" => "下载内容超出大小限制。",
+        "NETWORK" => "禁漫网络连接失败，请检查 DNS、代理及 TLS 连接。",
+        "RATE_LIMIT" => "禁漫请求被限流，请稍后重试。",
+        "SERVER_ERROR" => "禁漫服务暂时不可用，请稍后重试。",
+        "JM_ACCESS_DENIED" => "禁漫拒绝访问（401/403），请检查数据源访问限制。",
+        "JM_NOT_FOUND" => "数据源未找到内容或接口，请核对漫画 ID 和 API 域名。",
+        "JM_SDK_INCOMPATIBLE" => "JMComic SDK 接口不兼容或依赖缺失，请查看 provider_error 日志。",
+        "JM_CONFIG_ERROR" => "JMComic 客户端初始化失败，请查看 provider_error 日志。",
+        "JM_RESPONSE_UNEXPECTED" => "禁漫返回了 SDK 不接受的响应，请稍后重试。",
+        "JM_CLIENT_ERROR" => "JMComic 请求失败，请查看 provider_error 日志。",
+        _ => "数据源请求失败，请查看 provider_error 日志。",
+    }
+}
+
+pub struct CommandProvider {
+    argv: Vec<String>,
+    timeout: Duration,
+}
+
+impl CommandProvider {
+    pub fn from_command_str(raw: &str, timeout_secs: u64) -> Result<Self, String> {
+        let argv: Vec<String> = serde_json::from_str(raw)
+            .map_err(|e| format!("PROVIDER_COMMAND must be a nonempty JSON argv list: {e}"))?;
+        if argv.is_empty() || argv.iter().any(|s| s.is_empty()) {
+            return Err("PROVIDER_COMMAND must be a nonempty JSON argv list".to_string());
+        }
+        Ok(Self {
+            argv,
+            timeout: Duration::from_secs(timeout_secs),
+        })
+    }
+
+    async fn request(&self, payload: Value) -> Result<Value, JobError> {
+        let mut cmd = Command::new(&self.argv[0]);
+        cmd.args(&self.argv[1..])
+            .env_clear()
+            .envs(std::env::vars().filter(|(k, _)| {
+                let up = k.to_ascii_uppercase();
+                !PRIVATE_ENV_PREFIXES.iter().any(|p| up.starts_with(p))
+            }))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            JobError::job(
+                "PROVIDER_FAILED",
+                format!("启动外部图源命令失败: {e}"),
+                false,
+            )
+        })?;
+
+        let pid = child.id();
+        let line = format!("{}\n", serde_json::to_string(&payload).unwrap_or_default());
+        let mut stdin = child.stdin.take();
+        let mut stdout = child.stdout.take();
+
+        let run_future = async {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(line.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+            let mut out = Vec::new();
+            if let Some(mut r) = stdout.take() {
+                let mut chunk = [0u8; 65536];
+                loop {
+                    let n = r.read(&mut chunk).await.map_err(|_| {
+                        JobError::job("PROVIDER_FAILED", "读取数据源输出失败", true)
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len() + n > MAX_STDOUT_BYTES {
+                        return Err(JobError::job(
+                            "PROVIDER_PROTOCOL",
+                            "数据源输出超出限制",
+                            false,
+                        ));
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|_| JobError::job("PROVIDER_FAILED", "等待数据源进程失败", true))?;
+            Ok((status, out))
+        };
+
+        let result = tokio::time::timeout(self.timeout, run_future).await;
+        let (status, out) = match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                kill_process_group(pid, &mut child).await;
+                return Err(e);
+            }
+            Err(_) => {
+                kill_process_group(pid, &mut child).await;
+                return Err(JobError::job("TIMEOUT", "数据源请求超时", true));
+            }
+        };
+
+        if !status.success() {
+            let code = status.code().unwrap_or(-1);
+            #[cfg(unix)]
+            if code == 137 {
+                return Err(JobError::job(
+                    "PROVIDER_KILLED",
+                    error_message("PROVIDER_KILLED"),
+                    true,
+                ));
+            }
+            return Err(JobError::job("PROVIDER_FAILED", "数据源进程执行失败", true));
+        }
+
+        let parsed: Value = serde_json::from_slice(&out)
+            .map_err(|_| JobError::job("PROVIDER_PROTOCOL", "数据源返回格式不正确", false))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源返回格式不正确", false))?;
+
+        if let Some(err_val) = obj.get("error") {
+            let err_obj = err_val
+                .as_object()
+                .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源返回格式不正确", false))?;
+            let raw_code = err_obj
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PROVIDER_FAILED");
+            let code = if code_re().is_match(raw_code) {
+                raw_code
+            } else {
+                "PROVIDER_FAILED"
+            };
+            let retryable = matches!(
+                code,
+                "TIMEOUT" | "RATE_LIMIT" | "NETWORK" | "SERVER_ERROR" | "JM_RESPONSE_UNEXPECTED"
+            );
+            let raw_delay = err_obj
+                .get("retry_after")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let delay = if raw_delay.is_finite() {
+                raw_delay.clamp(0.0, 86400.0)
+            } else {
+                0.0
+            };
+            return Err(JobError::job_delay(
+                code,
+                format!("[{code}] {}", error_message(code)),
+                retryable,
+                delay,
+            ));
+        }
+
+        Ok(parsed)
+    }
+
+    pub async fn get_manga(&self, source_id: &str) -> Result<Manga, JobError> {
+        let res = self
+            .request(json!({ "operation": "metadata", "id": source_id }))
+            .await?;
+        let title = res
+            .get("title")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源章节信息不完整", false))?
+            .to_string();
+        let ch_arr = res
+            .get("chapters")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源章节信息不完整", false))?;
+
+        let mut chapters = Vec::with_capacity(ch_arr.len());
+        let mut seen = HashSet::new();
+        for (idx, item) in ch_arr.iter().enumerate() {
+            let cid = item
+                .get("id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源章节信息不完整", false))?;
+            let ctitle = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !seen.insert(cid.clone()) {
+                return Err(JobError::job(
+                    "PROVIDER_PROTOCOL",
+                    "数据源章节信息不完整",
+                    false,
+                ));
+            }
+            chapters.push(Chapter {
+                source_id: cid,
+                ordinal: (idx + 1) as i64,
+                title: ctitle,
+                pages: vec![],
+                telegraph_url: None,
+            });
+        }
+        if chapters.is_empty() {
+            return Err(JobError::job(
+                "PROVIDER_PROTOCOL",
+                "数据源章节信息不完整",
+                false,
+            ));
+        }
+
+        let authors = res
+            .get("authors")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tags = res
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|a| normalize_tags(a.iter().filter_map(|v| v.as_str())))
+            .unwrap_or_default();
+
+        Ok(Manga {
+            source: "jmcomic".to_string(),
+            source_id: source_id.to_string(),
+            title,
+            authors,
+            chapters,
+            cover_url: None,
+            tags,
+            index_url: None,
+        })
+    }
+
+    pub async fn get_pages(&self, chapter_id: &str) -> Result<Vec<Page>, JobError> {
+        let res = self
+            .request(json!({ "operation": "pages", "chapter_id": chapter_id }))
+            .await?;
+        let arr = res
+            .get("pages")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源页清单不正确", false))?;
+        let mut pages = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let url = item
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源页清单不正确", false))?;
+            pages.push(Page {
+                number: (idx + 1) as u32,
+                url: url.to_string(),
+                expected_name: None,
+            });
+        }
+        Ok(pages)
+    }
+
+    pub async fn download(
+        &self,
+        page: &Page,
+        destination: &Path,
+        max_bytes: u64,
+    ) -> Result<(), JobError> {
+        let abs = std::fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+        let _ = self
+            .request(json!({
+                "operation": "download",
+                "url": page.url,
+                "destination": abs.to_string_lossy(),
+                "max_bytes": max_bytes,
+            }))
+            .await?;
+        Ok(())
+    }
+}
+
+async fn kill_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        unsafe {
+            libc::kill(-(p as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}

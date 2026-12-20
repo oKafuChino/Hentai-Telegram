@@ -1,0 +1,353 @@
+use crate::client::{LinkPreviewOptions, TgClient};
+use ht_core::reference::original_work_url;
+use ht_core::security::html_escape;
+use ht_core::{manga_display_id, source_display_name, JobError, Manga};
+use ht_telegraph::warm_telegraph_preview;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    pub id: i64,
+    pub title: String,
+    pub username: String,
+    pub can_delete_messages: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublishChapterRef {
+    pub ordinal: i64,
+    pub title: String,
+    pub telegraph_url: String,
+}
+
+pub fn normalize_chat_target(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        Some(json!(n))
+    } else {
+        Some(json!(trimmed))
+    }
+}
+
+pub fn channel_post_link(channel_id: &str, message_id: i64) -> String {
+    let target = channel_id.trim();
+    if let Some(rest) = target.strip_prefix('@') {
+        return format!("https://t.me/{rest}/{message_id}");
+    }
+    if let Ok(num) = target.parse::<i64>() {
+        if num < 0 {
+            let pure = num.unsigned_abs().to_string();
+            let stripped = pure.strip_prefix("100").unwrap_or(&pure);
+            return format!("https://t.me/c/{stripped}/{message_id}");
+        }
+    }
+    format!("https://t.me/{target}/{message_id}")
+}
+
+fn bound_text(value: &str, limit: usize, default: &str) -> String {
+    let clean = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return default.to_string();
+    }
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() > limit {
+        let mut s: String = chars[..limit.saturating_sub(1)].iter().collect();
+        s.push('…');
+        s
+    } else {
+        clean
+    }
+}
+
+fn format_tags(tags: &[String], limit: usize, max_len: usize) -> String {
+    let mut formatted = Vec::new();
+    for raw in tags {
+        let clean = raw
+            .trim()
+            .trim_start_matches('#')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_");
+        if clean.is_empty() {
+            continue;
+        }
+        let tag = format!("#{clean}");
+        if !formatted.contains(&tag) {
+            formatted.push(tag);
+        }
+        if formatted.len() >= limit {
+            break;
+        }
+    }
+    if formatted.is_empty() {
+        return "无".to_string();
+    }
+    let mut selected = Vec::new();
+    let mut cur_len = 0usize;
+    for tag in formatted {
+        let sep = usize::from(!selected.is_empty());
+        if cur_len + sep + tag.chars().count() > max_len {
+            if selected.is_empty() {
+                let mut truncated: String = tag.chars().take(max_len.saturating_sub(1)).collect();
+                truncated.push('…');
+                selected.push(truncated);
+            }
+            break;
+        }
+        cur_len += sep + tag.chars().count();
+        selected.push(tag);
+    }
+    selected.join(" ")
+}
+
+#[derive(Clone)]
+pub struct ChannelPublisher {
+    pub tg: TgClient,
+    pub channel_id: String,
+    pub cache_chat_id: String,
+    pub prewarm_delay: f64,
+}
+
+impl ChannelPublisher {
+    pub fn new(tg: TgClient, channel_id: &str, cache_chat_id: &str, prewarm_delay: f64) -> Self {
+        Self {
+            tg,
+            channel_id: channel_id.trim().to_string(),
+            cache_chat_id: cache_chat_id.trim().to_string(),
+            prewarm_delay: prewarm_delay.max(0.0),
+        }
+    }
+
+    pub async fn verify_channel(&self) -> Result<ChannelInfo, JobError> {
+        let target = normalize_chat_target(&self.channel_id)
+            .ok_or_else(|| JobError::validation("未配置 TELEGRAM_CHANNEL_ID"))?;
+        let chat =
+            self.tg.get_chat(&target).await.map_err(|e| {
+                JobError::job("CHANNEL_ERROR", format!("获取频道信息失败: {e}"), true)
+            })?;
+        if chat.chat_type != "channel" {
+            return Err(JobError::validation(format!(
+                "目标必须是频道 (Channel)，当前类型为: {}",
+                chat.chat_type
+            )));
+        }
+        let me = self.tg.get_me().await.map_err(|e| {
+            JobError::job("CHANNEL_ERROR", format!("获取机器人信息失败: {e}"), true)
+        })?;
+        let member =
+            self.tg.get_chat_member(chat.id, me.id).await.map_err(|e| {
+                JobError::job("CHANNEL_ERROR", format!("检查频道权限失败: {e}"), true)
+            })?;
+        if !matches!(member.status.as_str(), "creator" | "administrator") {
+            return Err(JobError::validation(
+                "机器人不是该频道的管理员，请先将机器人添加到频道并设为管理员",
+            ));
+        }
+        if member.status == "administrator" && !member.can_post_messages.unwrap_or(false) {
+            return Err(JobError::validation(
+                "机器人缺少频道的『发布消息』(can_post_messages) 权限，请在频道管理设置中开启",
+            ));
+        }
+        let can_delete = member.status == "creator" || member.can_delete_messages.unwrap_or(false);
+        Ok(ChannelInfo {
+            id: chat.id,
+            title: chat.title.unwrap_or_default(),
+            username: chat.username.unwrap_or_default(),
+            can_delete_messages: can_delete,
+        })
+    }
+
+    pub async fn publish(
+        &self,
+        manga: &Manga,
+        chapters: &[PublishChapterRef],
+        prewarm_chat_id: Option<i64>,
+        http: Option<&reqwest::Client>,
+        prewarm_delay_override: Option<f64>,
+    ) -> Result<i64, JobError> {
+        let target = normalize_chat_target(&self.channel_id)
+            .ok_or_else(|| JobError::validation("未配置 TELEGRAM_CHANNEL_ID，无法发布至频道"))?;
+
+        let source = manga.source.to_ascii_lowercase();
+        let source_name = source_display_name(&source);
+        let ch_ids: Vec<String> = manga.chapters.iter().map(|c| c.source_id.clone()).collect();
+        let source_text = match original_work_url(&source, &manga.source_id, &ch_ids) {
+            Some(url) => format!(
+                r#"<a href="{}">{}</a>"#,
+                html_escape(&url),
+                html_escape(source_name)
+            ),
+            None => html_escape(source_name),
+        };
+
+        let authors_text = html_escape(&bound_text(&manga.authors.join(", "), 150, "未知"));
+        let tags_text = html_escape(&format_tags(&manga.tags, 15, 250));
+        let title_text = html_escape(&bound_text(&manga.title, 200, "未知标题"));
+        let id_text = html_escape(&manga_display_id(&source, &manga.source_id));
+
+        let mut lines = vec![
+            format!("📚 <b>{title_text}</b>"),
+            format!("📝 作者：{authors_text}"),
+            format!("🏷 标签：{tags_text}"),
+            format!("🆔 漫画 ID：<code>{id_text}</code>"),
+            format!("📖 来源:{source_text}"),
+        ];
+
+        let preview_url = chapters
+            .iter()
+            .find(|c| {
+                c.telegraph_url.starts_with("http://") || c.telegraph_url.starts_with("https://")
+            })
+            .map(|c| c.telegraph_url.clone())
+            .or_else(|| {
+                manga
+                    .index_url
+                    .as_ref()
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .cloned()
+            });
+
+        let mut ch_lines = Vec::new();
+        if chapters.len() > 1 {
+            let fmt_ch = |ch: &PublishChapterRef| {
+                let u = html_escape(&ch.telegraph_url);
+                let t = html_escape(&bound_text(&ch.title, 80, &format!("第 {} 话", ch.ordinal)));
+                format!(r#"• <a href="{u}">第 {} 话：{t}</a>"#, ch.ordinal)
+            };
+            ch_lines.push(String::new());
+            ch_lines.push("📑 <b>章节列表</b>：".to_string());
+            if chapters.len() <= 12 {
+                for ch in chapters {
+                    ch_lines.push(fmt_ch(ch));
+                }
+            } else {
+                if let Some(ref idx_url) = manga.index_url {
+                    ch_lines.push(format!(
+                        r#"• <a href="{}">📑 查看全本完整目录（共 {} 话）</a>"#,
+                        html_escape(idx_url),
+                        chapters.len()
+                    ));
+                }
+                for ch in &chapters[..5] {
+                    ch_lines.push(fmt_ch(ch));
+                }
+                ch_lines.push("• ... （更多章节请查看完整目录）".to_string());
+                for ch in &chapters[chapters.len() - 3..] {
+                    ch_lines.push(fmt_ch(ch));
+                }
+            }
+        }
+
+        let mut cur_len: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+        for l in ch_lines {
+            let add = l.chars().count() + 1;
+            if cur_len + add > 3500 {
+                if let Some(ref idx_url) = manga.index_url {
+                    lines.push(format!(
+                        r#"• <a href="{}">📑 更多章节详见全本目录...</a>"#,
+                        html_escape(idx_url)
+                    ));
+                } else {
+                    lines.push("• ... (更多章节请在线阅读)".to_string());
+                }
+                break;
+            }
+            lines.push(l);
+            cur_len += add;
+        }
+        let caption = lines.join("\n");
+
+        let link_preview = LinkPreviewOptions {
+            is_disabled: Some(preview_url.is_none()),
+            url: preview_url.clone(),
+            prefer_large_media: Some(true),
+            show_above_text: Some(true),
+        };
+
+        if let Some(ref p_url) = preview_url {
+            if let Some(client) = http {
+                if !warm_telegraph_preview(client, p_url).await {
+                    warn!(url = %p_url, "publish_telegraph_warm_incomplete");
+                }
+            }
+            let prewarm_target = normalize_chat_target(&self.cache_chat_id)
+                .or_else(|| prewarm_chat_id.filter(|&id| id != 0).map(|id| json!(id)));
+            if let Some(pt) = prewarm_target {
+                if pt != target {
+                    let delay = prewarm_delay_override
+                        .unwrap_or(self.prewarm_delay)
+                        .max(0.0);
+                    let text = format!("⏳ 正在预热频道 Instant View 预览...\n{p_url}");
+                    let sent = self
+                        .tg
+                        .send_message(&pt, &text, None, None, Some(&link_preview), true)
+                        .await;
+                    match sent {
+                        Ok(msg) => {
+                            if delay > 0.0 {
+                                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                            }
+                            if let Err(e) = self.tg.delete_message(&pt, msg.message_id).await {
+                                debug!(error = %e, "prewarm_cleanup_failed");
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(wait) = e.retry_after {
+                                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 15))).await;
+                            } else {
+                                warn!(error = %e, "prewarm_instant_view_failed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for attempt in 0..3 {
+            match self
+                .tg
+                .send_message(
+                    &target,
+                    &caption,
+                    Some("HTML"),
+                    None,
+                    Some(&link_preview),
+                    false,
+                )
+                .await
+            {
+                Ok(msg) => {
+                    info!(manga = %manga.source_id, message_id = msg.message_id, "manga_published_to_channel");
+                    return Ok(msg.message_id);
+                }
+                Err(e) => {
+                    if let Some(wait) = e.retry_after {
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_secs((wait + 1).min(60))).await;
+                            continue;
+                        }
+                    }
+                    if e.code == 400 || e.code == 403 || attempt == 2 {
+                        return Err(JobError::job(
+                            "CHANNEL_PUBLISH_FAILED",
+                            format!("发布到频道失败: {e}"),
+                            e.code >= 500 || e.code == 429 || e.code < 0,
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+        Err(JobError::job(
+            "CHANNEL_PUBLISH_FAILED",
+            "发布到频道失败",
+            true,
+        ))
+    }
+}

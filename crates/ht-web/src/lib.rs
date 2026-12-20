@@ -1,0 +1,319 @@
+pub mod auth;
+pub mod jobs;
+pub mod routes_miniapp;
+pub mod routes_worker;
+
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{header, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::Router;
+use ht_core::Settings;
+use ht_db::Db;
+use ht_service::{Diagnostics, NodeInspector, SelfUpdater, TaskService};
+use ht_storage::{LibrarySyncer, S3Client};
+use ht_telegraph::TelegraphClient;
+use ht_tg_api::{ChannelPublisher, TgClient};
+use jobs::JobTracker;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tower_http::limit::RequestBodyLimitLayer;
+use tracing::{debug, info};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub settings: Settings,
+    pub db: Db,
+    pub service: TaskService,
+    pub diagnostics: Diagnostics,
+    pub inspector: NodeInspector,
+    pub publisher: Option<ChannelPublisher>,
+    pub tg: Option<TgClient>,
+    pub s3: Option<S3Client>,
+    pub syncer: LibrarySyncer,
+    pub telegraph: Option<TelegraphClient>,
+    pub updater: Option<SelfUpdater>,
+    pub jobs: JobTracker,
+    pub static_dir: PathBuf,
+}
+
+pub(crate) fn json_ok(data: Value, status: StatusCode) -> Response {
+    (status, Json(json!({ "ok": true, "data": data }))).into_response()
+}
+
+pub(crate) fn json_err(message: impl Into<String>, status: StatusCode, code: &str) -> Response {
+    (
+        status,
+        Json(json!({ "ok": false, "code": code, "error": message.into() })),
+    )
+        .into_response()
+}
+
+async fn security_headers(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.entry("x-content-type-options")
+        .or_insert_with(|| http::HeaderValue::from_static("nosniff"));
+    h.entry("referrer-policy")
+        .or_insert_with(|| http::HeaderValue::from_static("no-referrer"));
+    h.entry("content-security-policy").or_insert_with(|| {
+        http::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' https://telegram.org; \
+             style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; \
+             connect-src 'self'; font-src 'self' data:; \
+             frame-ancestors 'self' https://web.telegram.org https://*.telegram.org; \
+             base-uri 'self'; form-action 'self'",
+        )
+    });
+    resp
+}
+
+async fn serve_spa_path(state: State<AppState>, rel: String) -> Response {
+    if rel.starts_with("api/") {
+        return json_err("接口不存在", StatusCode::NOT_FOUND, "NOT_FOUND");
+    }
+    if rel.contains('\0') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let root =
+        std::fs::canonicalize(&state.static_dir).unwrap_or_else(|_| state.static_dir.clone());
+    if !rel.is_empty() {
+        let candidate = root.join(&rel);
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if canon.starts_with(&root) && canon.is_file() {
+                if let Ok(bytes) = tokio::fs::read(&canon).await {
+                    let mime = guess_mime(&canon);
+                    let cache = if rel.starts_with("assets/") {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "no-cache"
+                    };
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(header::CACHE_CONTROL, cache)
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+            }
+        }
+        let file_name = std::path::Path::new(&rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if file_name.contains('.') || rel.starts_with("assets/") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
+    let index = root.join("index.html");
+    match tokio::fs::read(&index).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "Mini App 前端静态资源尚未构建（webapp/dist）。",
+        )
+            .into_response(),
+    }
+}
+
+async fn spa_root(state: State<AppState>) -> Response {
+    serve_spa_path(state, String::new()).await
+}
+
+async fn spa_tail(state: State<AppState>, Path(tail): Path<String>) -> Response {
+    serve_spa_path(state, tail.trim_start_matches('/').to_string()).await
+}
+
+fn guess_mime(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let worker_routes = Router::new()
+        .route("/api/worker/v1/heartbeat", post(routes_worker::heartbeat))
+        .route(
+            "/api/worker/v1/tasks/claim",
+            post(routes_worker::claim_task),
+        )
+        .route(
+            "/api/worker/v1/tasks/{task_id}/progress",
+            post(routes_worker::task_progress),
+        )
+        .route(
+            "/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/checkpoint",
+            post(routes_worker::chapter_checkpoint),
+        )
+        .route(
+            "/api/worker/v1/tasks/{task_id}/complete",
+            post(routes_worker::complete_task),
+        )
+        .route(
+            "/api/worker/v1/tasks/{task_id}/fail",
+            post(routes_worker::fail_task),
+        )
+        .route(
+            "/api/worker/v1/storage/presign",
+            post(routes_worker::presign_upload),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::worker_auth_middleware,
+        ));
+
+    let mut router = Router::new()
+        .route("/worker/install.sh", get(routes_worker::install_script))
+        .merge(worker_routes);
+
+    if state.settings.miniapp_enabled {
+        let api_routes = Router::new()
+            .route("/api/v1/me", get(routes_miniapp::get_me))
+            .route("/api/v1/overview", get(routes_miniapp::get_overview))
+            .route(
+                "/api/v1/batches/preview",
+                post(routes_miniapp::preview_batch),
+            )
+            .route(
+                "/api/v1/batches",
+                get(routes_miniapp::list_batches).post(routes_miniapp::create_batch),
+            )
+            .route("/api/v1/batches/{batch_id}", get(routes_miniapp::get_batch))
+            .route(
+                "/api/v1/batches/{batch_id}/cancel",
+                post(routes_miniapp::cancel_batch),
+            )
+            .route("/api/v1/tasks", get(routes_miniapp::list_tasks))
+            .route(
+                "/api/v1/tasks/{task_id}/cancel",
+                post(routes_miniapp::cancel_task),
+            )
+            .route(
+                "/api/v1/tasks/{task_id}/retry",
+                post(routes_miniapp::retry_task),
+            )
+            .route(
+                "/api/v1/nodes",
+                get(routes_miniapp::get_nodes).post(routes_miniapp::create_node),
+            )
+            .route(
+                "/api/v1/nodes/{node_id}",
+                patch(routes_miniapp::update_node).delete(routes_miniapp::delete_node),
+            )
+            .route(
+                "/api/v1/nodes/{node_id}/rotate-token",
+                post(routes_miniapp::rotate_node_token),
+            )
+            .route(
+                "/api/v1/nodes/probes",
+                post(routes_miniapp::run_node_probes),
+            )
+            .route("/api/v1/logs", get(routes_miniapp::get_logs))
+            .route("/api/v1/manga", get(routes_miniapp::list_manga))
+            .route(
+                "/api/v1/manga/export",
+                post(routes_miniapp::export_manga_excel),
+            )
+            .route(
+                "/api/v1/manga/{source}/{source_id}",
+                get(routes_miniapp::get_manga_detail)
+                    .patch(routes_miniapp::patch_manga)
+                    .delete(routes_miniapp::delete_manga),
+            )
+            .route(
+                "/api/v1/manga/{source}/{source_id}/republish",
+                post(routes_miniapp::republish_manga),
+            )
+            .route(
+                "/api/v1/manga/{source}/{source_id}/redownload",
+                post(routes_miniapp::redownload_manga),
+            )
+            .route("/api/v1/system/backup", post(routes_miniapp::backup_r2))
+            .route(
+                "/api/v1/system/update",
+                post(routes_miniapp::trigger_update),
+            )
+            .route(
+                "/api/v1/system/delete-all",
+                post(routes_miniapp::delete_all),
+            )
+            .route("/api/v1/jobs/{job_id}", get(routes_miniapp::get_job))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::miniapp_auth_middleware,
+            ));
+
+        router = router
+            .merge(api_routes)
+            .route("/", get(spa_root))
+            .route("/{*tail}", get(spa_tail));
+    }
+
+    router
+        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+pub async fn run_server(
+    state: AppState,
+    host: &str,
+    port: u16,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| format!("无效监听地址 {host}:{port}: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("绑定端口 {addr} 失败: {e}"))?;
+    info!(host = %host, port = port, "miniapp_server_started");
+
+    let inspector = Arc::new(state.inspector.clone());
+    let hb_cancel = cancel.clone();
+    let hb_task = tokio::spawn(async move {
+        while !hb_cancel.is_cancelled() {
+            let _ = inspector.collect_local_snapshot().await;
+            if let Err(e) = inspector.db.reclaim_expired_leases() {
+                debug!(error = %e, "web_reclaim_leases_failed");
+            }
+            tokio::select! {
+                _ = hb_cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
+        }
+    });
+
+    let app = build_router(state);
+    let res = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            cancel.cancelled().await;
+        })
+        .await
+        .map_err(|e| format!("Web 服务异常退出: {e}"));
+
+    let _ = hb_task.await;
+    res
+}

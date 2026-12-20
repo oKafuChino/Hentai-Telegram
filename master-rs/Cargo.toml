@@ -1,0 +1,29 @@
+[package]
+name = "master-rs"
+version.workspace = true
+edition.workspace = true
+description = "100% pure-Rust main controller for Hentai-Telegram"
+license.workspace = true
+
+[[bin]]
+name = "master-rs"
+path = "src/main.rs"
+
+[dependencies]
+ht-core = { path = "../crates/ht-core" }
+ht-db = { path = "../crates/ht-db" }
+ht-storage = { path = "../crates/ht-storage" }
+ht-providers = { path = "../crates/ht-providers" }
+ht-telegraph = { path = "../crates/ht-telegraph" }
+ht-tg-api = { path = "../crates/ht-tg-api" }
+ht-service = { path = "../crates/ht-service" }
+ht-worker = { path = "../crates/ht-worker" }
+ht-bot = { path = "../crates/ht-bot" }
+ht-web = { path = "../crates/ht-web" }
+clap = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

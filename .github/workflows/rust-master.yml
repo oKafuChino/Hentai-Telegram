@@ -1,0 +1,82 @@
+name: rust-master
+on:
+  push:
+    branches:
+      - 'rust-master'
+      - 'main'
+    tags:
+      - 'v*'
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'master-rs/**'
+      - 'agent-rs/**'
+      - '.github/workflows/rust-master.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'master-rs/**'
+      - 'agent-rs/**'
+      - '.github/workflows/rust-master.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  build-musl:
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: master-${{ matrix.target }}
+      - name: Build static musl binary
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p master-rs -p hentai-telegram-agent
+          cp target/${{ matrix.target }}/release/master-rs ./hentai-telegram-master-linux-${{ matrix.arch }}-musl
+          cp target/${{ matrix.target }}/release/hentai-telegram-agent ./hentai-telegram-agent-linux-${{ matrix.arch }}-musl
+          file ./hentai-telegram-master-linux-${{ matrix.arch }}-musl
+          ls -lh ./hentai-telegram-*-linux-${{ matrix.arch }}-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hentai-telegram-master-linux-${{ matrix.arch }}-musl
+          path: |
+            hentai-telegram-master-linux-${{ matrix.arch }}-musl
+            hentai-telegram-agent-linux-${{ matrix.arch }}-musl
