@@ -173,7 +173,7 @@ impl AgentRunner {
             return false;
         }
 
-        let hb_interval = Duration::from_secs(self.cfg.heartbeat_interval_secs.max(5));
+        let hb_interval = Duration::from_secs(self.cfg.heartbeat_interval_secs.clamp(5, 60));
         let (can_claim, telemetry) = {
             let cached = self.hb_state.lock().await;
             match &*cached {
@@ -204,7 +204,12 @@ impl AgentRunner {
             let hb = match self.client.heartbeat(&hb_req).await {
                 Ok(res) => res,
                 Err(err) => {
-                    eprintln!("{{\"level\":\"WARNING\",\"event\":\"heartbeat_failed\",\"error\":\"{err}\"}}");
+                    let log = serde_json::json!({
+                        "level": "WARNING",
+                        "event": "heartbeat_failed",
+                        "error": err.to_string(),
+                    });
+                    eprintln!("{log}");
                     return false;
                 }
             };
@@ -217,7 +222,7 @@ impl AgentRunner {
             (ok, tel)
         };
 
-        if !can_claim {
+        if !can_claim || self.is_disk_low() {
             return false;
         }
 
@@ -225,7 +230,12 @@ impl AgentRunner {
             Ok(Some(c)) => c,
             Ok(None) => return false,
             Err(err) => {
-                eprintln!("{{\"level\":\"WARNING\",\"event\":\"claim_failed\",\"error\":\"{err}\"}}");
+                let log = serde_json::json!({
+                    "level": "WARNING",
+                    "event": "claim_failed",
+                    "error": err.to_string(),
+                });
+                eprintln!("{log}");
                 return false;
             }
         };

@@ -56,15 +56,40 @@ echo '已备份配置和服务数据库。'
 read -r APP_UID APP_GID < <(python3 scripts/configure.py ids)
 "${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" data data/app data/storage
 "${SUDO[@]}" chown "$APP_UID:$APP_GID" data
+write_app_meta() {
+  local target="$1"
+  local content="$2"
+  "${SUDO[@]}" python3 - "$target" "$content" "$APP_UID" "$APP_GID" <<'PY'
+import os, sys, tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+content = sys.argv[2]
+uid, gid = int(sys.argv[3]), int(sys.argv[4])
+fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fchmod(fh.fileno(), 0o644)
+        os.fchown(fh.fileno(), uid, gid)
+    os.replace(tmp, target)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
 new_commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
 if [[ -n "$new_commit" ]]; then
-  printf '%s\n' "$new_commit" | "${SUDO[@]}" tee data/app/.app_commit >/dev/null
-  "${SUDO[@]}" chmod 644 data/app/.app_commit
+  write_app_meta data/app/.app_commit "${new_commit}"$'\n'
 fi
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet hentai-telegram-updater.path 2>/dev/null; then
   chmod +x scripts/host_update_runner.sh 2>/dev/null || true
-  "${SUDO[@]}" touch data/app/.host_updater_ready
-  "${SUDO[@]}" chmod 644 data/app/.host_updater_ready
+  write_app_meta data/app/.host_updater_ready ""
 fi
 for directory in data/app data/storage; do
   "${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" "$directory"

@@ -808,6 +808,8 @@ class MiniAppHandlers:
         try:
             drain_req = _strict_bool(body["drain_requested"], "drain_requested") if "drain_requested" in body else None
             enabled_val = _strict_bool(body["enabled"], "enabled") if "enabled" in body else None
+            if "priority" in body and body["priority"] is None:
+                raise TypeError("priority 必须是整数")
             row = self.store.update_node_config(
                 node_id,
                 name=body.get("name") if "name" in body else None,
@@ -815,7 +817,7 @@ class MiniAppHandlers:
                 drain_requested=drain_req,
                 enabled=enabled_val,
                 affinity_mode=body.get("affinity_mode") if "affinity_mode" in body else None,
-                priority=body.get("priority") if "priority" in body else None,
+                priority=body.get("priority"),
             )
         except (ValueError, TypeError) as exc:
             status = 404 if "不存在" in str(exc) else 400
@@ -1183,7 +1185,12 @@ class MiniAppHandlers:
                     await asyncio.sleep(0.8)
                     self.updater.trigger_restart()
                 else:
-                    msg = "当前已是最新版本" if not res.get("updated") else "更新命令执行完成"
+                    if not res.get("updated"):
+                        msg = "当前已是最新版本"
+                    elif res.get("mode") == "host_trigger":
+                        msg = "宿主机更新已完成"
+                    else:
+                        msg = "更新命令执行完成"
                     self.jobs.update(job_id, status="COMPLETED", progress=msg, result=res)
             except Exception as exc:  # noqa: BLE001
                 self.jobs.update(job_id, status="FAILED", progress="更新失败", error=_safe_error(exc))
@@ -1289,9 +1296,10 @@ class WorkerApiHandlers:
         self.s3_client = s3_client
 
     async def install_script(self, request: web.Request) -> web.Response:
-        if not INSTALL_SCRIPT_PATH.is_file():
+        exists = await asyncio.to_thread(INSTALL_SCRIPT_PATH.is_file)
+        if not exists:
             return web.Response(text="#!/bin/sh\necho 'install script missing' >&2\nexit 1\n", status=404)
-        content = INSTALL_SCRIPT_PATH.read_text(encoding="utf-8")
+        content = await asyncio.to_thread(INSTALL_SCRIPT_PATH.read_text, encoding="utf-8")
         return web.Response(
             text=content,
             status=200,
@@ -1504,6 +1512,8 @@ class WorkerApiHandlers:
             retryable = _strict_bool(body.get("retryable", False), "retryable")
             cancelled = _strict_bool(body.get("cancelled", False), "cancelled")
             raw_delay = body.get("delay")
+            if isinstance(raw_delay, bool):
+                raise TypeError("delay 必须是数字")
             delay = 0.0 if raw_delay is None else float(raw_delay)
             if not math.isfinite(delay):
                 raise ValueError("delay 必须是有限数字")

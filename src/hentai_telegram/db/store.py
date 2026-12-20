@@ -1550,7 +1550,8 @@ class Store:
             specialized_online_sources: set[str] = set()
             specialized_idle_sources: set[str] = set()
             higher_priority_idle_sources: set[str] = set()
-            check_affinity = policy in {"affinity", "strict"} and len(my_caps) >= len(ALL_SOURCES)
+            is_full_node = len(my_caps) >= len(ALL_SOURCES)
+            check_affinity = policy in {"affinity", "strict"} and is_full_node
             peer_active_map = {
                 r[0]: int(r[1])
                 for r in db.execute(
@@ -1561,8 +1562,11 @@ class Store:
                 ).fetchall()
             }
             all_nodes = db.execute(
-                "SELECT * FROM nodes WHERE enabled=1 AND drain_requested=0"
+                "SELECT * FROM nodes WHERE enabled=1 AND drain_requested=0 "
+                "AND concurrency_limit > 0 AND status NOT IN ('DISABLED', 'OFFLINE')"
             ).fetchall()
+            online_peers: list[tuple[sqlite3.Row, set[str], bool, int]] = []
+            all_specialized_online_sources: set[str] = set() if is_full_node else set(my_caps)
             for peer in all_nodes:
                 if peer["id"] == node_id:
                     continue
@@ -1574,11 +1578,24 @@ class Store:
                     continue
                 peer_idle = peer_active_map.get(peer["id"], 0) == 0
                 peer_priority = int(peer["priority"] or 0)
+                if len(peer_caps) < len(ALL_SOURCES):
+                    all_specialized_online_sources.update(peer_caps)
+                online_peers.append((peer, peer_caps, peer_idle, peer_priority))
+
+            for _, peer_caps, peer_idle, peer_priority in online_peers:
                 if peer_idle and peer_priority > my_priority:
-                    higher_priority_idle_sources.update(peer_caps)
+                    peer_is_full = len(peer_caps) >= len(ALL_SOURCES)
+                    for cap in peer_caps:
+                        # Under strict policy, a full-capability peer cannot claim sources
+                        # covered by an online specialized node, so don't yield to it.
+                        if policy == "strict" and peer_is_full and cap in all_specialized_online_sources:
+                            continue
+                        higher_priority_idle_sources.add(cap)
                 if check_affinity and len(peer_caps) < len(ALL_SOURCES):
                     specialized_online_sources.update(peer_caps)
-                    if peer_idle:
+                    # Only yield to a specialized peer when its priority >= ours so
+                    # specialized/full nodes never mutually defer to each other.
+                    if peer_idle and (policy == "strict" or peer_priority >= my_priority):
                         specialized_idle_sources.update(peer_caps)
 
             chosen = None
@@ -1587,7 +1604,7 @@ class Store:
                 src = str(cand["source"] or "").lower()
                 if src not in my_caps:
                     continue
-                if policy == "strict" and len(my_caps) >= len(ALL_SOURCES) and src in specialized_online_sources:
+                if policy == "strict" and is_full_node and src in specialized_online_sources:
                     continue
                 task_age = max(0.0, now - float(cand["created_at"] or now))
                 if src in higher_priority_idle_sources:
@@ -1596,7 +1613,7 @@ class Store:
                     if fallback is None:
                         fallback = cand
                     continue
-                if policy == "affinity" and len(my_caps) >= len(ALL_SOURCES) and src in specialized_idle_sources:
+                if policy == "affinity" and is_full_node and src in specialized_idle_sources:
                     if task_age < affinity_grace_seconds:
                         continue
                     if fallback is None:
@@ -1666,7 +1683,7 @@ class Store:
             not row
             or row["assigned_node_id"] != node_id
             or not lease_token
-            or not hmac.compare_digest(stored_token, str(lease_token))
+            or not hmac.compare_digest(stored_token.encode("utf-8"), str(lease_token).encode("utf-8"))
             or row["status"] not in ACTIVE_LEASE_STATUSES
             or expired
         ):

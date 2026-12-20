@@ -19,11 +19,23 @@ DOWNLOAD_CONCURRENCY="${DOWNLOAD_CONCURRENCY:-2}"
 KEEP_BUILD_DEPS=0
 SERVICE_NAME="hentai-telegram-agent"
 TMP_BUILD=""
+TMP_BIN=""
 INSTALLED_ALPINE_DEPS=""
 INSTALLED_APT_DEPS=""
 INSTALLED_RUSTUP=0
+HAD_HOME_CARGO=0
+HAD_HOME_RUSTUP=0
+HAD_ROOT_CARGO=0
+HAD_ROOT_RUSTUP=0
+[ -e "$HOME/.cargo" ] && HAD_HOME_CARGO=1
+[ -e "$HOME/.rustup" ] && HAD_HOME_RUSTUP=1
+[ -e "/root/.cargo" ] && HAD_ROOT_CARGO=1
+[ -e "/root/.rustup" ] && HAD_ROOT_RUSTUP=1
 
 cleanup() {
+  if [ -n "$TMP_BIN" ] && [ -f "$TMP_BIN" ]; then
+    rm -f "$TMP_BIN"
+  fi
   if [ -n "$TMP_BUILD" ] && [ -d "$TMP_BUILD" ]; then
     rm -rf "$TMP_BUILD"
   fi
@@ -31,16 +43,17 @@ cleanup() {
     if [ -n "$INSTALLED_ALPINE_DEPS" ] && command -v apk >/dev/null 2>&1; then
       # shellcheck disable=SC2086
       apk del $INSTALLED_ALPINE_DEPS >/dev/null 2>&1 || true
-      rm -rf "$HOME/.cargo" /root/.cargo
     fi
     if [ -n "$INSTALLED_APT_DEPS" ] && command -v apt-get >/dev/null 2>&1; then
       # shellcheck disable=SC2086
       apt-get purge -y $INSTALLED_APT_DEPS >/dev/null 2>&1 || true
-      apt-get autoremove -y >/dev/null 2>&1 || true
       rm -rf /var/lib/apt/lists/*
     fi
     if [ "$INSTALLED_RUSTUP" -eq 1 ]; then
-      rm -rf "$HOME/.cargo" "$HOME/.rustup" /root/.cargo /root/.rustup
+      [ "$HAD_HOME_CARGO" -eq 0 ] && rm -rf "$HOME/.cargo"
+      [ "$HAD_HOME_RUSTUP" -eq 0 ] && rm -rf "$HOME/.rustup"
+      [ "$HAD_ROOT_CARGO" -eq 0 ] && rm -rf /root/.cargo
+      [ "$HAD_ROOT_RUSTUP" -eq 0 ] && rm -rf /root/.rustup
     fi
   fi
 }
@@ -108,8 +121,47 @@ case "$WORKER_TOKEN" in
 "*) echo "错误: --token 不能包含空白字符" >&2; exit 2 ;;
 esac
 
+reject_control_chars() {
+  _name="$1"
+  _val="$2"
+  case "$_val" in
+    *"
+"*|*"$(printf '\r')"*)
+      echo "错误: $_name 不能包含换行符" >&2
+      exit 2
+      ;;
+  esac
+}
+
+reject_control_chars "--master" "$MASTER_URL"
+reject_control_chars "--token" "$WORKER_TOKEN"
+reject_control_chars "--sources" "$WORKER_SOURCES"
+reject_control_chars "--jm-domains" "$JM_API_DOMAINS"
+reject_control_chars "--ex-cookie" "$EXHENTAI_COOKIE"
+reject_control_chars "--nh-key" "$NHENTAI_API_KEY"
+reject_control_chars "--cache-dir" "$CACHE_DIR"
+reject_control_chars "--repo" "$REPO_URL"
+reject_control_chars "--branch" "$REPO_BRANCH"
+reject_control_chars "--bin-url" "$BIN_URL"
+
+if [ -n "$BIN_URL" ]; then
+  case "$BIN_URL" in
+    https://*) ;;
+    *) echo "错误: --bin-url 必须是 https:// 地址" >&2; exit 2 ;;
+  esac
+fi
+
+case "$REPO_URL" in
+  https://*) ;;
+  *) echo "错误: --repo 必须是 https:// 地址" >&2; exit 2 ;;
+esac
+
+case "$REPO_BRANCH" in
+  ''|-*) echo "错误: --branch 不能以 '-' 开头或为空" >&2; exit 2 ;;
+esac
+
 case "$DOWNLOAD_CONCURRENCY" in
-  ''|*[!0-9]*) echo "错误: --concurrency 必须是正整数" >&2; exit 2 ;;
+  ''|0|*[!0-9]*) echo "错误: --concurrency 必须是正整数" >&2; exit 2 ;;
 esac
 
 # Detect OS family (alpine / debian / ubuntu)
@@ -199,7 +251,7 @@ install_deps_for_build() {
     apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config
     if ! command -v cargo >/dev/null 2>&1; then
       INSTALLED_RUSTUP=1
-      curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+      curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -fsSL -- https://sh.rustup.rs | sh -s -- -y --profile minimal
       if [ -f "$HOME/.cargo/env" ]; then
         # shellcheck disable=SC1091
         . "$HOME/.cargo/env"
@@ -210,13 +262,15 @@ install_deps_for_build() {
 
 download_binary() {
   url="$1"
-  tmp_bin="$(mktemp)"
-  if curl -fsSL "$url" -o "$tmp_bin" && [ -s "$tmp_bin" ]; then
-    mv "$tmp_bin" "$BIN_PATH"
-    chmod +x "$BIN_PATH"
+  TMP_BIN="$(mktemp "$(dirname "$BIN_PATH")/.agent-bin.XXXXXX")"
+  if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL -o "$TMP_BIN" -- "$url" && [ -s "$TMP_BIN" ]; then
+    chmod 0755 "$TMP_BIN"
+    mv -f "$TMP_BIN" "$BIN_PATH"
+    TMP_BIN=""
     return 0
   fi
-  rm -f "$tmp_bin"
+  rm -f "$TMP_BIN"
+  TMP_BIN=""
   return 1
 }
 
@@ -263,21 +317,50 @@ if [ "$BINARY_READY" -eq 0 ]; then
   fi
   TMP_BUILD="$(mktemp -d)"
   echo "[2/3] 正在拉取 agent-rs 源码并编译（单线程低内存模式）..."
-  git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$TMP_BUILD/repo"
+  git clone --depth 1 --branch "$REPO_BRANCH" -- "$REPO_URL" "$TMP_BUILD/repo"
   (cd "$TMP_BUILD/repo/agent-rs" && CARGO_BUILD_JOBS=1 cargo build --release)
-  cp "$TMP_BUILD/repo/agent-rs/target/release/hentai-telegram-agent" "$BIN_PATH"
-  chmod +x "$BIN_PATH"
+  TMP_BIN="$(mktemp "$(dirname "$BIN_PATH")/.agent-bin.XXXXXX")"
+  cp "$TMP_BUILD/repo/agent-rs/target/release/hentai-telegram-agent" "$TMP_BIN"
+  chmod 0755 "$TMP_BIN"
+  mv -f "$TMP_BIN" "$BIN_PATH"
+  TMP_BIN=""
   BINARY_READY=1
 fi
 
 # Remove any orphaned staging cache files from previous runs
-rm -rf "$CACHE_DIR/staging"
+if [ -n "$CACHE_DIR" ] && [ "$CACHE_DIR" != "/" ] && [ ! -L "$CACHE_DIR/staging" ]; then
+  rm -rf "$CACHE_DIR/staging"
+fi
 mkdir -p "$CACHE_DIR/staging"
 
 if [ -f "$BIN_PATH" ]; then
   BIN_SIZE="$(ls -lh "$BIN_PATH" | awk '{print $5}')"
   echo "[信息] Agent 二进制体积: $BIN_SIZE ($BIN_PATH)"
 fi
+
+# Safe launcher script: loads KEY=VALUE lines without shell-sourcing (. "$ENV_FILE"),
+# so cookies containing ';' / spaces / '$()' cannot break parsing or execute commands.
+RUN_WRAPPER="$CONFIG_DIR/run.sh"
+cat > "$RUN_WRAPPER" <<'WRAP_EOF'
+#!/bin/sh
+set -eu
+ENV_FILE="$1"
+BIN_PATH="$2"
+while IFS= read -r _line || [ -n "$_line" ]; do
+  case "$_line" in
+    ''|\#*) continue ;;
+    *=*)
+      _key="${_line%%=*}"
+      _val="${_line#*=}"
+      case "$_key" in
+        [A-Za-z_][A-Za-z0-9_]*) export "$_key=$_val" ;;
+      esac
+      ;;
+  esac
+done < "$ENV_FILE"
+exec "$BIN_PATH"
+WRAP_EOF
+chmod 0700 "$RUN_WRAPPER"
 
 # Configure init service: systemd (Ubuntu/Debian) or OpenRC (Alpine)
 if [ "$(id -u)" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -295,6 +378,13 @@ ExecStart=$BIN_PATH
 Restart=always
 RestartSec=5
 MemoryMax=128M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+ReadWritePaths=$CACHE_DIR
 
 [Install]
 WantedBy=multi-user.target
@@ -304,13 +394,17 @@ EOF
   echo "✅ 安装完成！查看日志: journalctl -u $SERVICE_NAME -f"
 elif [ "$(id -u)" -eq 0 ] && command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
   echo "[3/3] 配置并启动 Alpine OpenRC 服务 ($SERVICE_NAME)..."
+  touch "$LOG_FILE"
+  chmod 0600 "$LOG_FILE"
   cat > "/etc/init.d/$SERVICE_NAME" <<EOF
 #!/sbin/openrc-run
 
 name="hentai-telegram-agent"
 description="Hentai-Telegram Rust Worker Agent"
 command="/bin/sh"
-command_args="-c 'set -a && . \"$ENV_FILE\" && set +a && exec \"$BIN_PATH\" >> \"$LOG_FILE\" 2>&1'"
+command_args="'$RUN_WRAPPER' '$ENV_FILE' '$BIN_PATH'"
+output_log="$LOG_FILE"
+error_log="$LOG_FILE"
 command_background=true
 pidfile="/run/${SERVICE_NAME}.pid"
 
@@ -325,6 +419,8 @@ EOF
   echo "✅ 安装完成！查看日志: tail -f $LOG_FILE"
 else
   echo "[3/3] 未检测到 systemd/OpenRC，以后台进程启动..."
-  nohup sh -c "set -a && . \"$ENV_FILE\" && set +a && exec \"$BIN_PATH\"" >> "$LOG_FILE" 2>&1 &
+  touch "$LOG_FILE"
+  chmod 0600 "$LOG_FILE"
+  nohup "$RUN_WRAPPER" "$ENV_FILE" "$BIN_PATH" >> "$LOG_FILE" 2>&1 &
   echo "✅ 安装完成！PID: $! | 查看日志: tail -f $LOG_FILE"
 fi

@@ -287,10 +287,11 @@ pub fn optimize_and_slice_page(
 
     if !policy.image_optimize_enabled && need_descramble {
         let raw_img = open_image_by_content(input_path)?;
-        let descrambled = descramble_dynamic_image(raw_img, descramble_segments);
+        let flat = flatten_alpha_if_needed(raw_img);
+        let descrambled = descramble_dynamic_image(flat, descramble_segments);
         let grayscale = matches!(descrambled, DynamicImage::ImageLuma8(_));
         let out_path = parent.join(format!("{stem}_opt.jpg"));
-        encode_jpeg(&descrambled, grayscale, 90, &out_path)
+        encode_bounded(&descrambled, grayscale, "JPEG", 90, &out_path)
             .map_err(|e| AgentError::job("BAD_IMAGE", format!("编码还原图片失败: {e}"), false))?;
         let _ = fs::remove_file(input_path);
         return Ok(vec![out_path]);
@@ -299,7 +300,7 @@ pub fn optimize_and_slice_page(
     let original_size = fs::metadata(input_path).map(|m| m.len()).unwrap_or(0);
     let want_fmt = if is_first_image && policy.telegraph_cover_jpeg {
         "JPEG"
-    } else if policy.image_format.eq_ignore_ascii_case("WEBP") {
+    } else if cfg!(feature = "webp-lossy") && policy.image_format.eq_ignore_ascii_case("WEBP") {
         "WEBP"
     } else {
         "JPEG"
@@ -328,13 +329,13 @@ pub fn optimize_and_slice_page(
         }
     };
 
-    let descrambled = if need_descramble {
-        descramble_dynamic_image(raw_img, descramble_segments)
+    // Flatten transparency onto white BEFORE descrambling (descramble drops alpha onto black).
+    let flat_raw = flatten_alpha_if_needed(raw_img);
+    let flat = if need_descramble {
+        descramble_dynamic_image(flat_raw, descramble_segments)
     } else {
-        raw_img
+        flat_raw
     };
-
-    let flat = flatten_alpha_if_needed(descrambled);
     let grayscale = is_grayscale(&flat, policy.grayscale_threshold);
     let max_w = if grayscale {
         policy.max_width_bw

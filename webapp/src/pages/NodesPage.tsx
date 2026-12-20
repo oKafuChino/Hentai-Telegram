@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api/client";
 import { ConfirmModal, StatusBadge, formatDuration, sourceLabel, sourceShort } from "../components/common";
 import { hapticLight, hapticNotify } from "../telegram";
@@ -41,21 +41,36 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
 
   const [confirmRotateNode, setConfirmRotateNode] = useState<NodeItem | null>(null);
   const [confirmDeleteNode, setConfirmDeleteNode] = useState<NodeItem | null>(null);
+  const [uninstallConfirmed, setUninstallConfirmed] = useState(false);
 
   const [logs, setLogs] = useState<string[]>([]);
   const [logLevel, setLogLevel] = useState("ALL");
   const [logQuery, setLogQuery] = useState("");
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const mountedRef = useRef(true);
+  const nodesReqIdRef = useRef(0);
+  const logsReqIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadNodes = async (silent = false) => {
+    const reqId = ++nodesReqIdRef.current;
     if (!silent) setLoading(true);
     try {
       const res = await api.getNodes();
+      if (!mountedRef.current || reqId !== nodesReqIdRef.current) return;
       setNodesData(res);
     } catch (err) {
-      if (!silent) onToast(err instanceof Error ? err.message : "加载节点状态失败");
+      if (mountedRef.current && reqId === nodesReqIdRef.current && !silent) {
+        onToast(err instanceof Error ? err.message : "加载节点状态失败");
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === nodesReqIdRef.current) setLoading(false);
     }
   };
 
@@ -64,27 +79,34 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
     setProbing(true);
     try {
       const res = await api.runNodeProbes(force);
+      if (!mountedRef.current) return;
       setProbes(res);
       if (force) {
         hapticNotify("success");
         onToast("依赖探测已完成");
       }
     } catch (err) {
-      if (force) onToast(err instanceof Error ? err.message : "依赖探测失败");
+      if (mountedRef.current && force) {
+        onToast(err instanceof Error ? err.message : "依赖探测失败");
+      }
     } finally {
-      setProbing(false);
+      if (mountedRef.current) setProbing(false);
     }
   };
 
   const loadLogs = async () => {
+    const reqId = ++logsReqIdRef.current;
     setLoadingLogs(true);
     try {
       const res = await api.getLogs(logLevel, logQuery);
+      if (!mountedRef.current || reqId !== logsReqIdRef.current) return;
       setLogs(res.lines);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "读取日志失败");
+      if (mountedRef.current && reqId === logsReqIdRef.current) {
+        onToast(err instanceof Error ? err.message : "读取日志失败");
+      }
     } finally {
-      setLoadingLogs(false);
+      if (mountedRef.current && reqId === logsReqIdRef.current) setLoadingLogs(false);
     }
   };
 
@@ -131,7 +153,7 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
 
   const parsePriorityInput = (raw: string): number | null => {
     const trimmed = raw.trim();
-    if (!/^-?\d+$/.test(trimmed)) return null;
+    if (!/^[+-]?\d+$/.test(trimmed)) return null;
     const val = Number.parseInt(trimmed, 10);
     if (!Number.isInteger(val) || val < -100 || val > 100) return null;
     return val;
@@ -261,7 +283,7 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
   };
 
   const handleDeleteNode = async () => {
-    if (!confirmDeleteNode) return;
+    if (!confirmDeleteNode || !uninstallConfirmed) return;
     const target = confirmDeleteNode;
     setBusyNodeId(target.id);
     try {
@@ -269,6 +291,7 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
       hapticNotify("success");
       onToast(`已删除节点「${target.name}」`);
       setConfirmDeleteNode(null);
+      setUninstallConfirmed(false);
       loadNodes(true);
     } catch (err) {
       hapticNotify("error");
@@ -277,6 +300,21 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
       setBusyNodeId(null);
     }
   };
+
+  const buildWorkerUninstallCommand = () =>
+    `sh -c 'S=hentai-telegram-agent; ` +
+    `if command -v systemctl >/dev/null 2>&1; then ` +
+    `systemctl disable --now "$S" 2>/dev/null || true; ` +
+    `rm -f "/etc/systemd/system/$S.service"; ` +
+    `systemctl daemon-reload 2>/dev/null || true; fi; ` +
+    `if command -v rc-service >/dev/null 2>&1; then ` +
+    `rc-service "$S" stop 2>/dev/null || true; ` +
+    `rc-update del "$S" default 2>/dev/null || true; ` +
+    `rm -f "/etc/init.d/$S" "/run/$S.pid"; fi; ` +
+    `pkill -x hentai-telegram 2>/dev/null || true; ` +
+    `rm -rf "/usr/local/bin/$S" "/etc/$S" "/var/lib/$S" "/var/log/$S.log" ` +
+    `"\${HOME}/.local/bin/$S" "\${XDG_CONFIG_HOME:-$HOME/.config}/$S" ` +
+    `"\${XDG_DATA_HOME:-$HOME/.local/share}/$S" && echo "✅ 已卸载 $S"'`;
 
   const buildWorkerInstallCommand = (info: { node: NodeItem; token: string }) => {
     const shQuote = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
@@ -545,8 +583,12 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                     <button
                       class="btn btn-sm btn-danger"
                       disabled={isBusy || node.active_tasks > 0}
-                      title={node.active_tasks > 0 ? "节点仍有任务执行中" : "删除该节点"}
-                      onClick={() => setConfirmDeleteNode(node)}
+                      title={node.active_tasks > 0 ? "节点仍有任务执行中" : "生成卸载指令并删除该节点"}
+                      onClick={() => {
+                        hapticLight();
+                        setUninstallConfirmed(false);
+                        setConfirmDeleteNode(node);
+                      }}
                     >
                       删除
                     </button>
@@ -750,7 +792,16 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
               </div>
             </div>
             <div class="row" style={{ justifyContent: "flex-end" }}>
-              <button class="btn" disabled={creating} onClick={() => setShowCreateModal(false)}>
+              <button
+                class="btn"
+                disabled={creating}
+                onClick={() => {
+                  setShowCreateModal(false);
+                  setNewNodeName("");
+                  setNewNodeCaps(["jmcomic", "ehentai", "exhentai", "nhentai"]);
+                  setNewNodePriority("0");
+                }}
+              >
                 取消
               </button>
               <button class="btn btn-primary" disabled={creating} onClick={handleCreateNode}>
@@ -909,15 +960,78 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
       )}
 
       {confirmDeleteNode && (
-        <ConfirmModal
-          title="删除工作节点"
-          message={`确认删除节点「${confirmDeleteNode.name}」？删除后其接入令牌将立即失效。`}
-          confirmText="确认删除"
-          danger
-          busy={busyNodeId === confirmDeleteNode.id}
-          onConfirm={handleDeleteNode}
-          onCancel={() => setConfirmDeleteNode(null)}
-        />
+        <div
+          class="modal-backdrop"
+          onClick={() => {
+            if (busyNodeId !== confirmDeleteNode.id) {
+              setConfirmDeleteNode(null);
+              setUninstallConfirmed(false);
+            }
+          }}
+        >
+          <div class="sheet" style={{ maxWidth: "560px" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 6px", fontSize: "16px" }}>
+              卸载并删除节点 · {confirmDeleteNode.name}
+            </h3>
+            <p style={{ margin: "0 0 10px", color: "var(--warn)", fontSize: "12px" }}>
+              请先在附属节点上执行下方卸载指令，完成后再手动勾选确认删除。删除后该节点接入令牌将立即失效。
+            </p>
+            <div style={{ marginBottom: "12px" }}>
+              <div class="top-sub" style={{ marginBottom: "4px" }}>
+                第 1 步：在附属节点运行卸载指令（适配 Ubuntu / Debian / Alpine）
+              </div>
+              <div class="log-box" style={{ maxHeight: "150px", marginBottom: "6px" }}>
+                {buildWorkerUninstallCommand()}
+              </div>
+              <div class="top-sub" style={{ marginBottom: "6px" }}>
+                将自动停止并移除 systemd / OpenRC 服务、二进制文件、配置、默认缓存目录及日志；若安装时自定义了 <code>--cache-dir</code>，请按需手动删除。
+              </div>
+              <button
+                class="btn btn-sm"
+                onClick={() => copyText(buildWorkerUninstallCommand(), "已复制卸载指令")}
+              >
+                复制卸载指令
+              </button>
+            </div>
+            <label
+              class="row"
+              style={{
+                gap: "8px",
+                marginBottom: "14px",
+                fontSize: "13px",
+                cursor: "pointer",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={uninstallConfirmed}
+                disabled={busyNodeId === confirmDeleteNode.id}
+                onChange={(e) => setUninstallConfirmed((e.target as HTMLInputElement).checked)}
+              />
+              <span>第 2 步：我已在附属节点执行卸载指令（或确认节点已下线），确认删除该节点</span>
+            </label>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button
+                class="btn"
+                disabled={busyNodeId === confirmDeleteNode.id}
+                onClick={() => {
+                  setConfirmDeleteNode(null);
+                  setUninstallConfirmed(false);
+                }}
+              >
+                取消
+              </button>
+              <button
+                class="btn btn-danger"
+                disabled={!uninstallConfirmed || busyNodeId === confirmDeleteNode.id}
+                onClick={handleDeleteNode}
+              >
+                {busyNodeId === confirmDeleteNode.id ? "删除中..." : "确认删除节点"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

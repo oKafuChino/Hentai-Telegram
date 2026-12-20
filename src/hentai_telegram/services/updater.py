@@ -48,7 +48,7 @@ async def _run_cmd(args: list[str], cwd: Path, timeout: float = 120.0) -> tuple[
         if proc.returncode is None:
             proc.kill()
             await proc.communicate()
-        raise RuntimeError(f"命令执行超时: {' '.join(args)}") from exc
+        raise RuntimeError(f"命令执行超时: {redact_secrets(' '.join(args))}") from exc
     return (
         proc.returncode or 0,
         stdout.decode("utf-8", errors="replace").strip(),
@@ -127,6 +127,9 @@ class SelfUpdater:
             except OSError:
                 old_commit = ""
 
+        if run_file.is_file():
+            raise RuntimeError("已有宿主机更新任务正在执行，请稍后再试")
+
         status_file.unlink(missing_ok=True)
         await sync_library_to_r2(self.store, self.s3_client)
 
@@ -143,69 +146,72 @@ class SelfUpdater:
             ),
         )
 
-        fd, tmp_name = tempfile.mkstemp(prefix=".update_req.", dir=self.data_dir)
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"force": force, "requested_at": time.time()}, fh)
-            tmp_path.chmod(0o644)
-            tmp_path.replace(req_file)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
-        await notify("⏳ 已通知宿主机执行更新（检查代码并重建容器），请稍候...")
-
-        start = time.monotonic()
         picked_up = False
-        while time.monotonic() - start < self.host_update_timeout:
-            if status_file.is_file():
-                try:
-                    raw_status = json.loads(status_file.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as exc:
-                    self.store.set_setting("pending_update_notify", "")
-                    raise RuntimeError(f"读取宿主机更新结果失败：{exc}") from exc
-                finally:
-                    status_file.unlink(missing_ok=True)
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".update_req.", dir=self.data_dir)
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"force": force, "requested_at": time.time()}, fh)
+                tmp_path.chmod(0o644)
+                tmp_path.replace(req_file)
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
-                if not raw_status.get("ok"):
-                    self.store.set_setting("pending_update_notify", "")
-                    err_msg = redact_secrets(str(raw_status.get("message") or "未知错误")[-1200:])
-                    raise RuntimeError(f"宿主机更新失败：{err_msg}")
+            await notify("⏳ 已通知宿主机执行更新（检查代码并重建容器），请稍候...")
 
-                commit = str(raw_status.get("commit") or "").strip()
-                if not raw_status.get("updated"):
-                    self.store.set_setting("pending_update_notify", "")
+            start = time.monotonic()
+            while time.monotonic() - start < self.host_update_timeout:
+                if status_file.is_file():
+                    try:
+                        raw_status = json.loads(status_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError) as exc:
+                        raise RuntimeError(f"读取宿主机更新结果失败：{exc}") from exc
+                    finally:
+                        status_file.unlink(missing_ok=True)
+
+                    if not isinstance(raw_status, dict):
+                        raise RuntimeError("宿主机更新结果格式无效")
+                    if not raw_status.get("ok"):
+                        err_msg = redact_secrets(str(raw_status.get("message") or "未知错误"))[-1200:]
+                        raise RuntimeError(f"宿主机更新失败：{err_msg}")
+
+                    commit = str(raw_status.get("commit") or "").strip()
+                    if not raw_status.get("updated"):
+                        self.store.set_setting("pending_update_notify", "")
+                        return {
+                            "mode": "git",
+                            "updated": False,
+                            "restarting": False,
+                            "old_commit": commit or old_commit,
+                            "new_commit": commit or old_commit,
+                            "commits": [],
+                        }
                     return {
-                        "mode": "git",
-                        "updated": False,
+                        "mode": "host_trigger",
+                        "updated": True,
                         "restarting": False,
-                        "old_commit": commit or old_commit,
-                        "new_commit": commit or old_commit,
+                        "old_commit": old_commit,
+                        "new_commit": commit,
                         "commits": [],
                     }
-                return {
-                    "mode": "host_trigger",
-                    "updated": True,
-                    "restarting": False,
-                    "old_commit": old_commit,
-                    "new_commit": commit,
-                    "commits": [],
-                }
 
-            if not picked_up and (run_file.is_file() or not req_file.is_file()):
-                picked_up = True
-            if not picked_up and time.monotonic() - start >= self.host_pickup_timeout:
+                if not picked_up and (run_file.is_file() or not req_file.is_file()):
+                    picked_up = True
+                if not picked_up and time.monotonic() - start >= self.host_pickup_timeout:
+                    raise RuntimeError(
+                        "宿主机自动更新监听器未响应，请检查 `systemctl status hentai-telegram-updater.path` "
+                        "或直接在宿主机运行 `bash /opt/Hentai-Telegram/update.sh`"
+                    )
+
+                await asyncio.sleep(0.5)
+
+            raise RuntimeError("等待宿主机更新超时，请检查宿主机 docker compose 日志或手动执行 bash update.sh")
+        except BaseException:
+            if not picked_up:
                 req_file.unlink(missing_ok=True)
-                self.store.set_setting("pending_update_notify", "")
-                raise RuntimeError(
-                    "宿主机自动更新监听器未响应，请检查 `systemctl status hentai-telegram-updater.path` "
-                    "或直接在宿主机运行 `bash /opt/Hentai-Telegram/update.sh`"
-                )
-
-            await asyncio.sleep(0.5)
-
-        self.store.set_setting("pending_update_notify", "")
-        raise RuntimeError("等待宿主机更新超时，请检查宿主机 docker compose 日志或手动执行 bash update.sh")
+            self.store.set_setting("pending_update_notify", "")
+            raise
 
     def trigger_restart(self) -> bool:
         if self.request_restart is None:
@@ -261,9 +267,9 @@ class SelfUpdater:
                 cwd = self.repo_root if self.repo_root is not None else (find_repo_root() or Path.cwd())
                 rc, out, err = await _run_cmd(cmd_args, cwd, timeout=300.0)
                 if rc != 0:
-                    detail = redact_secrets((err or out or f"退出码 {rc}")[-1200:])
+                    detail = redact_secrets(err or out or f"退出码 {rc}")[-1200:]
                     raise RuntimeError(f"自定义更新命令执行失败：{detail}")
-                output = redact_secrets((out or err)[-1200:])
+                output = redact_secrets(out or err)[-1200:]
                 return {
                     "mode": "command",
                     "updated": True,
@@ -295,12 +301,43 @@ class SelfUpdater:
                 root,
             )
             if rc != 0:
-                raise RuntimeError(f"检查仓库状态失败：{status_err or status_out}")
-            if status_out:
-                if not force:
-                    raise ValueError(
-                        "项目存在本地未提交改动或未跟踪文件，已中止自动更新（可发送 /update force 自动暂存并更新）"
-                    )
+                raise RuntimeError(f"检查仓库状态失败：{redact_secrets(status_err or status_out)[-1200:]}")
+            has_local_changes = bool(status_out)
+            if has_local_changes and not force:
+                raise ValueError(
+                    "项目存在本地未提交改动或未跟踪文件，已中止自动更新（可发送 /update force 自动暂存并更新）"
+                )
+
+            rc, _, up_err = await _run_cmd(
+                ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+                root,
+            )
+            if rc != 0:
+                raise ValueError(f"当前分支未配置远程跟踪分支（upstream），无法自动更新：{redact_secrets(up_err)}".rstrip("："))
+
+            rc, old_commit, err = await _run_cmd(["git", "rev-parse", "HEAD"], root)
+            if rc != 0:
+                raise RuntimeError(f"读取当前提交失败：{redact_secrets(err)}")
+
+            rc, fetch_out, fetch_err = await _run_cmd(["git", "fetch"], root, timeout=60.0)
+            if rc != 0:
+                raise RuntimeError(f"git fetch 失败：{redact_secrets(fetch_err or fetch_out)[-1200:]}")
+
+            rc, upstream_commit, err = await _run_cmd(["git", "rev-parse", "@{upstream}"], root)
+            if rc != 0:
+                raise RuntimeError(f"读取远程分支提交失败：{redact_secrets(err)}")
+
+            if old_commit == upstream_commit:
+                return {
+                    "mode": "git",
+                    "updated": False,
+                    "restarting": False,
+                    "old_commit": old_commit,
+                    "new_commit": old_commit,
+                    "commits": [],
+                }
+
+            if has_local_changes and force:
                 await _notify("⏳ 检测到本地改动，正在自动暂存 (git stash)...")
                 rc, stash_out, stash_err = await _run_cmd(
                     [
@@ -316,36 +353,7 @@ class SelfUpdater:
                     root,
                 )
                 if rc != 0:
-                    raise RuntimeError(f"自动暂存本地改动失败：{stash_err or stash_out}")
-
-            rc, _, up_err = await _run_cmd(
-                ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-                root,
-            )
-            if rc != 0:
-                raise ValueError(f"当前分支未配置远程跟踪分支（upstream），无法自动更新：{up_err}".rstrip("："))
-
-            rc, old_commit, err = await _run_cmd(["git", "rev-parse", "HEAD"], root)
-            if rc != 0:
-                raise RuntimeError(f"读取当前提交失败：{err}")
-
-            rc, fetch_out, fetch_err = await _run_cmd(["git", "fetch"], root, timeout=60.0)
-            if rc != 0:
-                raise RuntimeError(f"git fetch 失败：{fetch_err or fetch_out}")
-
-            rc, upstream_commit, err = await _run_cmd(["git", "rev-parse", "@{upstream}"], root)
-            if rc != 0:
-                raise RuntimeError(f"读取远程分支提交失败：{err}")
-
-            if old_commit == upstream_commit:
-                return {
-                    "mode": "git",
-                    "updated": False,
-                    "restarting": False,
-                    "old_commit": old_commit,
-                    "new_commit": old_commit,
-                    "commits": [],
-                }
+                    raise RuntimeError(f"自动暂存本地改动失败：{redact_secrets(stash_err or stash_out)[-1200:]}")
 
             _, log_out, _ = await _run_cmd(["git", "log", "--oneline", "-n", "10", f"HEAD..{upstream_commit}"], root)
             commits = [line for line in log_out.splitlines() if line.strip()]

@@ -17,6 +17,9 @@ chmod +x "$REPO_DIR/scripts/host_update_runner.sh"
 SERVICE_FILE="/etc/systemd/system/hentai-telegram-updater.service"
 PATH_FILE="/etc/systemd/system/hentai-telegram-updater.path"
 
+ESCAPED_REPO_DIR="${REPO_DIR//%/%%}"
+QUOTED_RUNNER="/usr/bin/env bash \"${ESCAPED_REPO_DIR//\"/\\\"}/scripts/host_update_runner.sh\""
+
 "${SUDO[@]}" tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
 Description=Hentai-Telegram Host Updater
@@ -24,8 +27,9 @@ After=docker.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=$REPO_DIR
-ExecStart=/usr/bin/env bash $REPO_DIR/scripts/host_update_runner.sh
+TimeoutStartSec=600
+WorkingDirectory=$ESCAPED_REPO_DIR
+ExecStart=$QUOTED_RUNNER
 EOF
 
 "${SUDO[@]}" tee "$PATH_FILE" >/dev/null <<EOF
@@ -33,20 +37,36 @@ EOF
 Description=Watch Hentai-Telegram update request from container
 
 [Path]
-PathExists=$REPO_DIR/data/app/update.request
+PathExists=$ESCAPED_REPO_DIR/data/app/update.request
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-"${SUDO[@]}" touch "$REPO_DIR/data/app/.host_updater_ready"
-"${SUDO[@]}" chmod 644 "$REPO_DIR/data/app/.host_updater_ready"
-"${SUDO[@]}" chown "$APP_UID:$APP_GID" "$REPO_DIR/data/app/.host_updater_ready"
+"${SUDO[@]}" python3 - "$REPO_DIR/data/app/.host_updater_ready" "$APP_UID" "$APP_GID" <<'PY'
+import os, sys, tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+uid, gid = int(sys.argv[2]), int(sys.argv[3])
+fd, tmp = tempfile.mkstemp(prefix=".ready.", dir=target.parent)
+try:
+    os.fchmod(fd, 0o644)
+    os.fchown(fd, uid, gid)
+    os.close(fd)
+    os.replace(tmp, target)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
 
 "${SUDO[@]}" systemctl daemon-reload
 "${SUDO[@]}" systemctl enable --now hentai-telegram-updater.path
 
-if grep -qE '^[[:space:]]*UPDATE_COMMAND=' "$REPO_DIR/.env"; then
+if grep -qE '^[[:space:]]*UPDATE_COMMAND=[^[:space:]]' "$REPO_DIR/.env"; then
   echo '⚠️ 检测到 .env 中仍配置了 UPDATE_COMMAND，在 Docker 容器模式下建议删除该行以启用宿主机监听更新。'
 fi
 

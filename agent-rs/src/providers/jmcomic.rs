@@ -80,32 +80,50 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Normalize a domain string (strip scheme, path, trailing slash) and validate hostname syntax.
+/// Normalize a domain string (strip scheme, path, trailing slash) and validate public hostname syntax.
 pub fn normalize_domain(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let without_scheme = trimmed
+    let lower = trimmed.to_ascii_lowercase();
+    let without_scheme = lower
         .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let host = without_scheme
-        .split(['/', '?', '#'])
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority
+        .split(':')
         .next()
         .unwrap_or("")
         .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        .trim_end_matches('.');
     if host.is_empty()
+        || host.len() > 253
         || !host.contains('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "localhost"
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
         return None;
     }
-    Some(host)
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-')) {
+        return None;
+    }
+    if let Some(tld) = labels.last() {
+        if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+    }
+    Some(host.to_string())
 }
 
 /// Parse a JMComic photo/chapter ID from numeric string, `JM<id>`, or album/photo URL.
@@ -160,11 +178,36 @@ pub fn parse_page_ref(reference: &str) -> Result<(u64, usize), AgentError> {
 
 fn is_safe_filename(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
         && name.len() <= 128
-        && !name.contains('/')
-        && !name.contains('\\')
         && !name.contains("..")
-        && !name.bytes().any(|b| b == 0 || b.is_ascii_control())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+async fn read_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, AgentError> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(AgentError::job("SIZE_LIMIT", format!("{label}超出大小限制"), false));
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AgentError::job("NETWORK", format!("读取{label}失败: {e}"), true))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AgentError::job("SIZE_LIMIT", format!("{label}超出大小限制"), false));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Generate `(token, tokenparam)` headers for the JMComic mobile API.
@@ -268,7 +311,10 @@ fn descramble_raw_bytes(width: u32, height: u32, channels: usize, src_raw: &[u8]
 pub fn descramble_rgb_image(src: &RgbImage, segments: usize) -> RgbImage {
     let width = src.width();
     let height = src.height();
-    if segments <= 1 || width == 0 || height == 0 || (segments as u32) > height {
+    let Ok(segs) = u32::try_from(segments) else {
+        return src.clone();
+    };
+    if segs <= 1 || width == 0 || height == 0 || segs > height {
         return src.clone();
     }
     let dst_raw = descramble_raw_bytes(width, height, 3, src.as_raw(), segments);
@@ -279,20 +325,33 @@ pub fn descramble_rgb_image(src: &RgbImage, segments: usize) -> RgbImage {
 pub fn descramble_dynamic_image(img: DynamicImage, segments: usize) -> DynamicImage {
     let width = img.width();
     let height = img.height();
-    if segments <= 1 || width == 0 || height == 0 || (segments as u32) > height {
+    let Ok(segs) = u32::try_from(segments) else {
+        return img;
+    };
+    if segs <= 1 || width == 0 || height == 0 || segs > height {
         return img;
     }
-    if let DynamicImage::ImageLuma8(gray) = img {
-        let dst_raw = descramble_raw_bytes(width, height, 1, gray.as_raw(), segments);
-        let out: GrayImage =
-            ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
-        return DynamicImage::ImageLuma8(out);
+    match img {
+        DynamicImage::ImageLuma8(gray) => {
+            let dst_raw = descramble_raw_bytes(width, height, 1, gray.as_raw(), segments);
+            let out: GrayImage =
+                ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+            DynamicImage::ImageLuma8(out)
+        }
+        DynamicImage::ImageRgb8(rgb) => {
+            let dst_raw = descramble_raw_bytes(width, height, 3, rgb.as_raw(), segments);
+            let out: RgbImage =
+                ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+            DynamicImage::ImageRgb8(out)
+        }
+        other => {
+            let rgb = other.into_rgb8();
+            let dst_raw = descramble_raw_bytes(width, height, 3, rgb.as_raw(), segments);
+            let out: RgbImage =
+                ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
+            DynamicImage::ImageRgb8(out)
+        }
     }
-    let rgb = img.to_rgb8();
-    let dst_raw = descramble_raw_bytes(width, height, 3, rgb.as_raw(), segments);
-    let out: RgbImage =
-        ImageBuffer::from_raw(width, height, dst_raw).expect("dimensions match buffer length");
-    DynamicImage::ImageRgb8(out)
 }
 
 fn parse_u64_field(value: Option<&Value>) -> Option<u64> {
@@ -459,10 +518,10 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
                 true,
             )),
         },
-        Some(other) => ApiJsonOutcome::Ok(other.clone()),
-        None => ApiJsonOutcome::Retry(AgentError::job(
+        Some(other @ (Value::Object(_) | Value::Array(_))) => ApiJsonOutcome::Ok(other.clone()),
+        Some(_) | None => ApiJsonOutcome::Retry(AgentError::job(
             "JM_API",
-            format!("JMComic API 响应缺少 data 字段 ({domain})"),
+            format!("JMComic API 响应缺少有效 data 字段 ({domain})"),
             true,
         )),
     }
@@ -539,13 +598,12 @@ impl JmProvider {
 
     async fn refresh_api_domains_from_server(&self) -> bool {
         {
-            let mut st = self.state.lock().await;
+            let st = self.state.lock().await;
             if let Some(last) = st.last_domain_refresh {
                 if last.elapsed() < DOMAIN_REFRESH_COOLDOWN {
                     return false;
                 }
             }
-            st.last_domain_refresh = Some(Instant::now());
         }
 
         for endpoint in API_DOMAIN_SERVER_LIST {
@@ -562,31 +620,25 @@ impl JmProvider {
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(bytes) = resp.bytes().await else {
+            let Ok(bytes) = read_response_bounded(resp, 256 * 1024, "JMComic 域名响应").await else {
                 continue;
             };
-            if bytes.len() > 256 * 1024 {
-                continue;
-            }
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
             let discovered = parse_domain_server_payload(text);
             if !discovered.is_empty() {
                 let mut st = self.state.lock().await;
+                st.last_domain_refresh = Some(Instant::now());
                 let count = discovered.len();
                 let mut added = false;
                 for d in discovered.into_iter().rev() {
-                    if let Some(pos) = st.api_domains.iter().position(|existing| existing == &d) {
-                        if pos > 0 {
-                            let item = st.api_domains.remove(pos);
-                            st.api_domains.insert(0, item);
-                        }
-                    } else {
-                        st.api_domains.insert(0, d);
+                    if !st.api_domains.iter().any(|existing| existing == &d) {
+                        st.api_domains.push(d);
                         added = true;
                     }
                 }
+                st.api_domains.truncate(16);
                 eprintln!(
                     "{{\"level\":\"INFO\",\"event\":\"jm_domains_refreshed\",\"count\":{count},\"added\":{added}}}"
                 );
@@ -623,13 +675,8 @@ impl JmProvider {
             })?;
 
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| {
-            AgentError::job("NETWORK", format!("读取 JMComic API 响应失败 ({domain}): {e}"), true)
-        })?;
-        if bytes.len() > JSON_LIMIT {
-            return Err(AgentError::job("SIZE_LIMIT", "JMComic API 响应超出大小限制", false));
-        }
-        Ok((ts, status, bytes.to_vec()))
+        let bytes = read_response_bounded(resp, JSON_LIMIT, &format!("JMComic API 响应 ({domain})")).await?;
+        Ok((ts, status, bytes))
     }
 
     async fn api_get_text(
@@ -696,6 +743,7 @@ impl JmProvider {
 
         let mut last_err = AgentError::job("NETWORK", "JMComic 无可用 API 域名", true);
         let mut json_not_found: Option<(String, u16, String)> = None;
+        let mut saw_retryable_err = false;
         let domains = self.state.lock().await.api_domains.clone();
 
         for domain in domains {
@@ -710,6 +758,9 @@ impl JmProvider {
                             "error": e.to_string(),
                         });
                         eprintln!("{log}");
+                        if e.code() != "SIZE_LIMIT" {
+                            saw_retryable_err = true;
+                        }
                         last_err = e;
                         continue;
                     }
@@ -744,18 +795,23 @@ impl JmProvider {
                         "error": err.to_string(),
                     });
                     eprintln!("{log}");
+                    if err.code() != "SIZE_LIMIT" {
+                        saw_retryable_err = true;
+                    }
                     last_err = err;
                 }
             }
         }
 
         if let Some((domain, status, msg)) = json_not_found {
-            let detail = if msg.is_empty() {
-                format!("JMComic 章节不存在 ({domain}, HTTP {status})")
-            } else {
-                format!("JMComic 章节不存在 ({domain}, HTTP {status}: {msg})")
-            };
-            return Err(AgentError::job("JM_NOT_FOUND", detail, false));
+            if !saw_retryable_err {
+                let detail = if msg.is_empty() {
+                    format!("JMComic 章节不存在 ({domain}, HTTP {status})")
+                } else {
+                    format!("JMComic 章节不存在 ({domain}, HTTP {status}: {msg})")
+                };
+                return Err(AgentError::job("JM_NOT_FOUND", detail, false));
+            }
         }
 
         Err(last_err)
@@ -763,20 +819,21 @@ impl JmProvider {
 
     async fn ensure_image_host(&self) {
         {
-            let mut st = self.state.lock().await;
+            let st = self.state.lock().await;
             if let Some(last) = st.last_setting_check {
                 if last.elapsed() < SETTING_REFRESH_COOLDOWN {
                     return;
                 }
             }
-            st.last_setting_check = Some(Instant::now());
         }
         if let Ok(setting) = self.api_get_json("/setting").await {
             if let Some(host) = setting.get("img_host").and_then(|v| v.as_str()) {
                 if let Some(norm) = normalize_domain(host) {
                     let mut st = self.state.lock().await;
+                    st.last_setting_check = Some(Instant::now());
                     st.image_domains.retain(|d| d != &norm);
                     st.image_domains.insert(0, norm);
+                    st.image_domains.truncate(16);
                 }
             }
         }
@@ -887,11 +944,21 @@ impl JmProvider {
                 let next = current
                     .join(loc)
                     .map_err(|_| AgentError::job("NETWORK", "JMComic 图片重定向地址无效", true))?;
+                let port_ok = match (next.scheme(), next.port()) {
+                    ("https", None | Some(443)) => true,
+                    ("http", None | Some(80)) => true,
+                    _ => false,
+                };
+                let host_ok = next
+                    .host_str()
+                    .and_then(normalize_domain)
+                    .is_some();
                 if !matches!(next.scheme(), "http" | "https")
                     || (current.scheme() == "https" && next.scheme() != "https")
                     || !next.username().is_empty()
                     || next.password().is_some()
-                    || next.host_str().is_none()
+                    || !port_ok
+                    || !host_ok
                 {
                     return Err(AgentError::job("NETWORK", "JMComic 图片重定向不安全", true));
                 }
@@ -994,7 +1061,7 @@ impl JmProvider {
                 Err(e) => {
                     let _ = tokio::fs::remove_file(destination).await;
                     last_err = e;
-                    if matches!(last_err.code(), "SIZE_LIMIT") {
+                    if matches!(last_err.code(), "SIZE_LIMIT" | "FILESYSTEM") {
                         return Err(last_err);
                     }
                 }

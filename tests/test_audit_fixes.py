@@ -882,6 +882,96 @@ class TestAuditFixes(unittest.IsolatedAsyncioTestCase):
         ):
             WorkerNodeSettings.from_env()
 
+    def test_node_priority_no_deadlock_ignores_disabled_and_allows_burst(self):
+        import time
+
+        from hentai_telegram.domain.errors import LeaseConflictError
+
+        now = time.time()
+        # Disabled zero-concurrency local node with higher priority must NOT block remote worker
+        self.store.upsert_node(
+            "local",
+            name="Master",
+            role="master",
+            status="DISABLED",
+            capabilities=("jmcomic", "exhentai", "ehentai", "nhentai"),
+            concurrency_limit=0,
+            active_tasks=0,
+            last_heartbeat_at=now,
+        )
+        self.store.update_node_config("local", priority=50)
+        low_node, _ = self.store.create_worker_node("low", capabilities=("jmcomic", "exhentai", "ehentai", "nhentai"))
+        self.store.update_node_config(low_node["id"], priority=-10)
+        self.store.record_node_heartbeat(low_node["id"], status="ONLINE")
+
+        t1 = self.store.submit(Manga("jmcomic", "9001", "T1", chapters=(Chapter("c1", 1, "一"),)), 1001, 1001)
+        claimed = self.store.claim_task(low_node["id"], dispatch_policy="affinity", affinity_grace_seconds=60.0)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], t1["id"])
+
+        # Non-ASCII lease_token raises LeaseConflictError instead of TypeError
+        with self.assertRaises(LeaseConflictError):
+            self.store.verify_task_lease(t1["id"], low_node["id"], "非ASCII令牌")
+        self.store.finish(t1["id"], "CANCELLED")
+
+        # Specialized (prio=0) vs Full (prio=10): no mutual deadlock under affinity or strict
+        spec, _ = self.store.create_worker_node("spec-ex", capabilities=("exhentai",))
+        self.store.update_node_config(spec["id"], priority=0)
+        self.store.record_node_heartbeat(spec["id"], status="ONLINE")
+        full, _ = self.store.create_worker_node("full-hi", capabilities=("jmcomic", "exhentai", "ehentai", "nhentai"))
+        self.store.update_node_config(full["id"], priority=10)
+        self.store.record_node_heartbeat(full["id"], status="ONLINE")
+
+        ex_t = self.store.submit(
+            Manga("exhentai", "9002", "EX", chapters=(Chapter("https://exhentai.org/g/9002/abc/", 1, "全本"),)),
+            1001,
+            1001,
+        )
+        # Under strict, specialized node claims immediately even though full node has higher priority
+        c_spec = self.store.claim_task(spec["id"], dispatch_policy="strict", affinity_grace_seconds=60.0)
+        self.assertIsNotNone(c_spec)
+        self.assertEqual(c_spec["id"], ex_t["id"])
+        self.store.finish(ex_t["id"], "CANCELLED")
+
+        # Under affinity, full (prio=10) claims immediately instead of yielding to spec (prio=0)
+        ex_t2 = self.store.submit(
+            Manga("exhentai", "9003", "EX2", chapters=(Chapter("https://exhentai.org/g/9003/abc/", 1, "全本"),)),
+            1001,
+            1001,
+        )
+        c_full = self.store.claim_task(full["id"], dispatch_policy="affinity", affinity_grace_seconds=60.0)
+        self.assertIsNotNone(c_full)
+        self.assertEqual(c_full["id"], ex_t2["id"])
+        self.store.finish(ex_t2["id"], "CANCELLED")
+
+    async def test_updater_host_trigger_clears_pending_notify_on_cancel_and_rejects_bad_status(self):
+        from hentai_telegram.services.updater import SelfUpdater
+
+        updater = SelfUpdater(self.store, data_dir=self.root, host_pickup_timeout=2.0, host_update_timeout=5.0)
+        (self.root / ".host_updater_ready").write_text("", encoding="utf-8")
+
+        async def cancel_sleep(_secs):
+            raise asyncio.CancelledError
+
+        with (
+            patch("hentai_telegram.services.updater.asyncio.sleep", side_effect=cancel_sleep),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await updater._run_host_trigger_update(chat_id=1001, message_id=1, force=False, notify=AsyncMock())
+        self.assertEqual(self.store.get_setting("pending_update_notify"), "")
+        self.assertFalse((self.root / "update.request").exists())
+
+        # Non-dict update.status written by host runner raises RuntimeError cleanly and clears pending notify
+        async def write_bad_status(_secs):
+            (self.root / "update.status").write_text("[]", encoding="utf-8")
+
+        with (
+            patch("hentai_telegram.services.updater.asyncio.sleep", side_effect=write_bad_status),
+            self.assertRaisesRegex(RuntimeError, "格式无效"),
+        ):
+            await updater._run_host_trigger_update(chat_id=1001, message_id=1, force=False, notify=AsyncMock())
+        self.assertEqual(self.store.get_setting("pending_update_notify"), "")
+
 
 if __name__ == "__main__":
     unittest.main()
