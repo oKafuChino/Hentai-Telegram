@@ -328,10 +328,11 @@ pub fn optimize_and_slice_page(
     }
 
     let orig_size = fs::metadata(input_path).map(|m| m.len()).unwrap_or(0);
-    if !policy.image_optimize_enabled && descramble_segments == 0 {
-        if !(is_cover && policy.telegraph_cover_jpeg && orig_ext == ".webp") {
-            return Ok(vec![input_path.to_path_buf()]);
-        }
+    if !policy.image_optimize_enabled
+        && descramble_segments == 0
+        && !(is_cover && policy.telegraph_cover_jpeg && orig_ext == ".webp")
+    {
+        return Ok(vec![input_path.to_path_buf()]);
     }
 
     if policy.image_optimize_enabled
