@@ -780,12 +780,14 @@ class MiniAppHandlers:
         raw_caps = body.get("capabilities")
         if raw_caps is not None and not isinstance(raw_caps, list):
             return _json_error("capabilities 必须是数组", status=400)
+        priority_val = body.get("priority", 0)
         try:
             row, raw_token = self.store.create_worker_node(
                 name,
                 capabilities=raw_caps if raw_caps else ("jmcomic", "exhentai", "ehentai", "nhentai"),
+                priority=priority_val,
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             return _json_error(str(exc), status=400)
         return _json_ok(
             {
@@ -813,8 +815,9 @@ class MiniAppHandlers:
                 drain_requested=drain_req,
                 enabled=enabled_val,
                 affinity_mode=body.get("affinity_mode") if "affinity_mode" in body else None,
+                priority=body.get("priority") if "priority" in body else None,
             )
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             status = 404 if "不存在" in str(exc) else 400
             return _json_error(str(exc), status=status)
 

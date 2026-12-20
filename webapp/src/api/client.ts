@@ -91,7 +91,7 @@ export const api = {
     request<TaskSummary>(`/api/v1/tasks/${encodeURIComponent(taskId)}/retry`, { method: "POST" }),
 
   getNodes: () => request<NodesPayload>("/api/v1/nodes"),
-  createNode: (params: { name: string; capabilities: string[] }) =>
+  createNode: (params: { name: string; capabilities: string[]; priority?: number }) =>
     request<{ node: NodeItem; token: string }>("/api/v1/nodes", {
       method: "POST",
       body: JSON.stringify(params),
@@ -103,6 +103,7 @@ export const api = {
       capabilities?: string[];
       drain_requested?: boolean;
       enabled?: boolean;
+      priority?: number;
     },
   ) =>
     request<{ node: NodeItem }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, {

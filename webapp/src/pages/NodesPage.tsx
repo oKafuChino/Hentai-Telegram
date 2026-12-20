@@ -22,6 +22,7 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newNodeName, setNewNodeName] = useState("");
   const [newNodeCaps, setNewNodeCaps] = useState<string[]>([...ALL_SOURCES]);
+  const [newNodePriority, setNewNodePriority] = useState("0");
   const [creating, setCreating] = useState(false);
 
   const [issuedTokenInfo, setIssuedTokenInfo] = useState<{
@@ -33,6 +34,10 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
   const [editingCapsNode, setEditingCapsNode] = useState<NodeItem | null>(null);
   const [editingCaps, setEditingCaps] = useState<string[]>([]);
   const [savingCaps, setSavingCaps] = useState(false);
+
+  const [editingPriorityNode, setEditingPriorityNode] = useState<NodeItem | null>(null);
+  const [editingPriority, setEditingPriority] = useState("0");
+  const [savingPriority, setSavingPriority] = useState(false);
 
   const [confirmRotateNode, setConfirmRotateNode] = useState<NodeItem | null>(null);
   const [confirmDeleteNode, setConfirmDeleteNode] = useState<NodeItem | null>(null);
@@ -124,20 +129,34 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
     return [...list, src];
   };
 
+  const parsePriorityInput = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    const val = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(val) || val < -100 || val > 100) return null;
+    return val;
+  };
+
   const handleCreateNode = async () => {
     const cleanName = newNodeName.trim();
     if (!cleanName) {
       onToast("请输入节点名称");
       return;
     }
+    const prio = parsePriorityInput(newNodePriority);
+    if (prio === null) {
+      onToast("优先级必须是 -100 到 100 之间的整数");
+      return;
+    }
     hapticLight();
     setCreating(true);
     try {
-      const res = await api.createNode({ name: cleanName, capabilities: newNodeCaps });
+      const res = await api.createNode({ name: cleanName, capabilities: newNodeCaps, priority: prio });
       hapticNotify("success");
       setShowCreateModal(false);
       setNewNodeName("");
       setNewNodeCaps([...ALL_SOURCES]);
+      setNewNodePriority("0");
       setIssuedTokenInfo({ node: res.node, token: res.token, rotated: false });
       loadNodes(true);
     } catch (err) {
@@ -197,6 +216,29 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
       onToast(err instanceof Error ? err.message : "更新图源配置失败");
     } finally {
       setSavingCaps(false);
+    }
+  };
+
+  const handleSavePriority = async () => {
+    if (!editingPriorityNode) return;
+    const prio = parsePriorityInput(editingPriority);
+    if (prio === null) {
+      onToast("优先级必须是 -100 到 100 之间的整数");
+      return;
+    }
+    hapticLight();
+    setSavingPriority(true);
+    try {
+      await api.updateNode(editingPriorityNode.id, { priority: prio });
+      hapticNotify("success");
+      onToast(`已将「${editingPriorityNode.name}」优先级设为 ${prio}`);
+      setEditingPriorityNode(null);
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "更新节点优先级失败");
+    } finally {
+      setSavingPriority(false);
     }
   };
 
@@ -339,6 +381,18 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                   <span class="badge badge-muted">
                     {node.concurrency_limit > 0 ? `${node.active_tasks}/1 本` : "仅调度发布"}
                   </span>
+                  <span
+                    class={`badge ${
+                      (node.priority ?? 0) > 0
+                        ? "badge-ok"
+                        : (node.priority ?? 0) < 0
+                          ? "badge-warn"
+                          : "badge-muted"
+                    }`}
+                    title="数值越高，空闲时越优先领取任务"
+                  >
+                    优先级 {node.priority ?? 0}
+                  </span>
                 </div>
                 <span class="top-sub">
                   {node.heartbeat_age_seconds != null ? `心跳 ${node.heartbeat_age_seconds}s 前` : "尚未连接"}
@@ -449,6 +503,17 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                   onClick={() => handleToggleDrain(node)}
                 >
                   {node.drain_requested ? "恢复接单" : "排空节点"}
+                </button>
+                <button
+                  class="btn btn-sm"
+                  disabled={isBusy}
+                  onClick={() => {
+                    hapticLight();
+                    setEditingPriorityNode(node);
+                    setEditingPriority(String(node.priority ?? 0));
+                  }}
+                >
+                  优先级
                 </button>
                 {!isLocal && (
                   <>
@@ -651,6 +716,39 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
                 })}
               </div>
             </div>
+            <div style={{ marginBottom: "14px" }}>
+              <div class="top-sub" style={{ marginBottom: "6px" }}>
+                节点优先级（-100 ~ 100，数值越高越优先抢单）：
+              </div>
+              <div class="row wrap" style={{ gap: "8px" }}>
+                <input
+                  class="input mono"
+                  type="number"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  style={{ width: "110px" }}
+                  value={newNodePriority}
+                  onInput={(e) => setNewNodePriority((e.target as HTMLInputElement).value)}
+                />
+                <div class="chips">
+                  {[
+                    { label: "高 (+10)", val: "10" },
+                    { label: "默认 (0)", val: "0" },
+                    { label: "低 (-10)", val: "-10" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.val}
+                      type="button"
+                      class={`chip ${newNodePriority.trim() === preset.val ? "active" : ""}`}
+                      onClick={() => setNewNodePriority(preset.val)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
             <div class="row" style={{ justifyContent: "flex-end" }}>
               <button class="btn" disabled={creating} onClick={() => setShowCreateModal(false)}>
                 取消
@@ -740,6 +838,58 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
               </button>
               <button class="btn btn-primary" disabled={savingCaps} onClick={handleSaveCaps}>
                 {savingCaps ? "保存中..." : "保存配置"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editingPriorityNode && (
+        <div class="modal-backdrop" onClick={() => !savingPriority && setEditingPriorityNode(null)}>
+          <div class="sheet" style={{ maxWidth: "460px" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 8px", fontSize: "16px" }}>设置节点优先级 · {editingPriorityNode.name}</h3>
+            <p style={{ margin: "0 0 10px", color: "var(--hint)", fontSize: "12px" }}>
+              空闲且在线时，数值越高的节点优先领取任务（范围 -100 ~ 100）。高优先级节点忙碌或离线时，其他节点会自动并行接单。
+            </p>
+            <div class="row wrap" style={{ gap: "8px", marginBottom: "14px" }}>
+              <input
+                class="input mono"
+                type="number"
+                min={-100}
+                max={100}
+                step={1}
+                style={{ width: "120px" }}
+                value={editingPriority}
+                onInput={(e) => setEditingPriority((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !savingPriority) handleSavePriority();
+                }}
+                autoFocus
+              />
+              <div class="chips">
+                {[
+                  { label: "最高 (+50)", val: "50" },
+                  { label: "高 (+10)", val: "10" },
+                  { label: "默认 (0)", val: "0" },
+                  { label: "低 (-10)", val: "-10" },
+                ].map((preset) => (
+                  <button
+                    key={preset.val}
+                    type="button"
+                    class={`chip ${editingPriority.trim() === preset.val ? "active" : ""}`}
+                    onClick={() => setEditingPriority(preset.val)}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button class="btn" disabled={savingPriority} onClick={() => setEditingPriorityNode(null)}>
+                取消
+              </button>
+              <button class="btn btn-primary" disabled={savingPriority} onClick={handleSavePriority}>
+                {savingPriority ? "保存中..." : "保存优先级"}
               </button>
             </div>
           </div>

@@ -183,6 +183,7 @@ class NodeInspector:
         concurrency_limit = 1 if local_download_enabled else 0
         last_hb_epoch = max(0.0, now - hb_age)
         local_name = (existing_local.get("name") if existing_local else None) or "主节点 (Local)"
+        local_priority = int(existing_local.get("priority") or 0) if existing_local else 0
         self.store.upsert_node(
             "local",
             name=local_name,
@@ -206,6 +207,7 @@ class NodeInspector:
             "active_tasks": active_tasks,
             "drain_requested": drain_requested,
             "enabled": effective_enabled,
+            "priority": local_priority,
             "token_prefix": None,
             "last_error": existing_local.get("last_error") if existing_local else None,
             "last_heartbeat_at": last_hb_epoch,
@@ -256,6 +258,7 @@ class NodeInspector:
             "active_tasks": int(row.get("active_tasks") or 0),
             "drain_requested": drain_requested,
             "enabled": enabled,
+            "priority": int(row.get("priority") or 0),
             "token_prefix": row.get("token_prefix"),
             "last_error": row.get("last_error"),
             "last_heartbeat_at": hb_at,

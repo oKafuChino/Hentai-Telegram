@@ -200,7 +200,7 @@ class TestStoreV22AndQueries(unittest.TestCase):
 
             store = Store(db_path)
             try:
-                self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], 23)
+                self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], 24)
                 t1 = store.submit(_sample_manga("jmcomic", "101", "100% 恋爱测试_标题"), 1001, 1001)
                 store.update_chapter(store.chapters(t1["manga_id"])[0]["id"], telegraph_url="https://telegra.ph/test-1")
                 store.update(t1["id"], channel_message_id=501)

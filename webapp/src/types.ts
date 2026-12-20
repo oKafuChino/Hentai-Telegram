@@ -61,6 +61,7 @@ export interface NodeItem {
   active_tasks: number;
   drain_requested?: boolean;
   enabled?: boolean;
+  priority?: number;
   token_prefix?: string | null;
   last_error?: string | null;
   last_heartbeat_at: number;

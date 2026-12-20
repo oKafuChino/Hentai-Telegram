@@ -36,7 +36,7 @@ _BATCH_COLUMNS = frozenset({"message_id", "items", "completed", "submit_state", 
 _NODE_COLUMNS = frozenset({
     "name", "role", "endpoint_url", "token_hash", "token_prefix", "status",
     "capabilities", "concurrency_limit", "active_tasks", "last_heartbeat_at",
-    "drain_requested", "enabled", "last_error", "affinity_mode", "meta", "updated_at",
+    "drain_requested", "enabled", "last_error", "affinity_mode", "priority", "meta", "updated_at",
 })
 
 _SOURCE_ALIASES = {
@@ -268,6 +268,12 @@ class Store:
                 if "affinity_mode" not in cols_nodes:
                     db.execute("ALTER TABLE nodes ADD COLUMN affinity_mode TEXT NOT NULL DEFAULT 'any'")
                 db.execute("PRAGMA user_version=23")
+        if version < 24:
+            with self.transaction() as db:
+                cols_nodes = {r[1] for r in db.execute("PRAGMA table_info(nodes)").fetchall()}
+                if "priority" not in cols_nodes:
+                    db.execute("ALTER TABLE nodes ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+                db.execute("PRAGMA user_version=24")
         cols_chapters = {r[1] for r in self.connection.execute("PRAGMA table_info(chapters)").fetchall()}
         if "telegraph_urls" not in cols_chapters:
             with self.transaction() as db:
@@ -1162,7 +1168,7 @@ class Store:
 
     def list_nodes(self) -> list[dict]:
         rows = self.connection.execute(
-            "SELECT * FROM nodes ORDER BY CASE WHEN role='master' THEN 0 ELSE 1 END, created_at ASC"
+            "SELECT * FROM nodes ORDER BY priority DESC, CASE WHEN role='master' THEN 0 ELSE 1 END, created_at ASC"
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1221,6 +1227,14 @@ class Store:
         with self.transaction() as db:
             return self._reclaim_expired_leases_tx(db, now)
 
+    @staticmethod
+    def _normalize_priority(value: int | object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError("priority 必须是整数")
+        if not (-100 <= value <= 100):
+            raise ValueError("priority 必须在 -100 到 100 之间")
+        return value
+
     def create_worker_node(
         self,
         name: str,
@@ -1230,7 +1244,9 @@ class Store:
         enabled: bool = True,
         endpoint_url: str | None = None,
         affinity_mode: str = "any",
+        priority: int = 0,
     ) -> tuple[dict, str]:
+        clean_priority = self._normalize_priority(priority)
         clean_name = " ".join(str(name or "").split())[:64]
         if not clean_name:
             raise ValueError("节点名称不能为空")
@@ -1257,9 +1273,9 @@ class Store:
                 INSERT INTO nodes(
                     id, name, role, endpoint_url, token_hash, token_prefix, status,
                     capabilities, concurrency_limit, active_tasks, last_heartbeat_at,
-                    drain_requested, enabled, affinity_mode, meta, created_at, updated_at
+                    drain_requested, enabled, affinity_mode, priority, meta, created_at, updated_at
                 )
-                VALUES (?, ?, 'worker', ?, ?, ?, 'OFFLINE', ?, 1, 0, 0, 0, ?, ?, '{}', ?, ?)
+                VALUES (?, ?, 'worker', ?, ?, ?, 'OFFLINE', ?, 1, 0, 0, 0, ?, ?, ?, '{}', ?, ?)
                 """,
                 (
                     nid,
@@ -1270,6 +1286,7 @@ class Store:
                     json.dumps(caps, ensure_ascii=False),
                     int(bool(enabled)),
                     affinity_mode,
+                    clean_priority,
                     now,
                     now,
                 ),
@@ -1303,6 +1320,7 @@ class Store:
         drain_requested: bool | None = None,
         enabled: bool | None = None,
         affinity_mode: str | None = None,
+        priority: int | None = None,
     ) -> dict:
         updates: dict[str, object] = {}
         if name is not None:
@@ -1329,6 +1347,8 @@ class Store:
             if clean_mode not in {"any", "affinity", "strict", "preferred"}:
                 raise ValueError(f"不支持的 affinity_mode: {clean_mode}")
             updates["affinity_mode"] = clean_mode
+        if priority is not None:
+            updates["priority"] = self._normalize_priority(priority)
 
         if not updates:
             row = self.get_node(node_id)
@@ -1526,32 +1546,40 @@ class Store:
                 return None
 
             policy = (dispatch_policy or "affinity").strip().lower()
+            my_priority = int(node_row["priority"] or 0)
             specialized_online_sources: set[str] = set()
             specialized_idle_sources: set[str] = set()
-            if policy in {"affinity", "strict"} and len(my_caps) >= len(ALL_SOURCES):
-                peer_active_map = {
-                    r[0]: int(r[1])
-                    for r in db.execute(
-                        "SELECT assigned_node_id, COUNT(*) FROM tasks "
-                        "WHERE assigned_node_id IS NOT NULL "
-                        "AND status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED') "
-                        "GROUP BY assigned_node_id"
-                    ).fetchall()
-                }
-                all_nodes = db.execute(
-                    "SELECT * FROM nodes WHERE enabled=1 AND drain_requested=0"
+            higher_priority_idle_sources: set[str] = set()
+            check_affinity = policy in {"affinity", "strict"} and len(my_caps) >= len(ALL_SOURCES)
+            peer_active_map = {
+                r[0]: int(r[1])
+                for r in db.execute(
+                    "SELECT assigned_node_id, COUNT(*) FROM tasks "
+                    "WHERE assigned_node_id IS NOT NULL "
+                    "AND status IN ('DOWNLOADING', 'UPLOADING', 'CANCEL_REQUESTED') "
+                    "GROUP BY assigned_node_id"
                 ).fetchall()
-                for peer in all_nodes:
-                    if peer["id"] == node_id:
-                        continue
-                    hb_at = float(peer["last_heartbeat_at"] or 0.0)
-                    if hb_at <= 0 or (now - hb_at) > stale_seconds:
-                        continue
-                    peer_caps = self._effective_node_capabilities(peer)
-                    if 0 < len(peer_caps) < len(ALL_SOURCES):
-                        specialized_online_sources.update(peer_caps)
-                        if peer_active_map.get(peer["id"], 0) == 0:
-                            specialized_idle_sources.update(peer_caps)
+            }
+            all_nodes = db.execute(
+                "SELECT * FROM nodes WHERE enabled=1 AND drain_requested=0"
+            ).fetchall()
+            for peer in all_nodes:
+                if peer["id"] == node_id:
+                    continue
+                hb_at = float(peer["last_heartbeat_at"] or 0.0)
+                if hb_at <= 0 or (now - hb_at) > stale_seconds:
+                    continue
+                peer_caps = self._effective_node_capabilities(peer)
+                if not peer_caps:
+                    continue
+                peer_idle = peer_active_map.get(peer["id"], 0) == 0
+                peer_priority = int(peer["priority"] or 0)
+                if peer_idle and peer_priority > my_priority:
+                    higher_priority_idle_sources.update(peer_caps)
+                if check_affinity and len(peer_caps) < len(ALL_SOURCES):
+                    specialized_online_sources.update(peer_caps)
+                    if peer_idle:
+                        specialized_idle_sources.update(peer_caps)
 
             chosen = None
             fallback = None
@@ -1561,8 +1589,14 @@ class Store:
                     continue
                 if policy == "strict" and len(my_caps) >= len(ALL_SOURCES) and src in specialized_online_sources:
                     continue
+                task_age = max(0.0, now - float(cand["created_at"] or now))
+                if src in higher_priority_idle_sources:
+                    if task_age < affinity_grace_seconds:
+                        continue
+                    if fallback is None:
+                        fallback = cand
+                    continue
                 if policy == "affinity" and len(my_caps) >= len(ALL_SOURCES) and src in specialized_idle_sources:
-                    task_age = max(0.0, now - float(cand["created_at"] or now))
                     if task_age < affinity_grace_seconds:
                         continue
                     if fallback is None:

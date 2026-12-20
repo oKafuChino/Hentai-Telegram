@@ -237,6 +237,67 @@ class TestMultiNodeStoreAndScheduler(unittest.TestCase):
         self.assertEqual(self.store.get(ex_task_2["id"])["status"], "QUEUED")
         self.assertEqual(self.store.get(jm_task_2["id"])["status"], "QUEUED")
 
+    def test_node_priority_dispatch_and_validation(self):
+        self.store.upsert_node(
+            "local", name="主节点", role="master", status="ONLINE",
+            capabilities=["jmcomic", "exhentai", "ehentai", "nhentai"], concurrency_limit=1,
+        )
+        high_node, _ = self.store.create_worker_node(
+            "High-Node", capabilities=["jmcomic", "exhentai", "ehentai", "nhentai"], priority=20,
+        )
+        low_node, _ = self.store.create_worker_node(
+            "Low-Node", capabilities=["jmcomic", "exhentai", "ehentai", "nhentai"], priority=-10,
+        )
+        self.store.record_node_heartbeat(high_node["id"], worker_capabilities=["jmcomic", "exhentai", "ehentai", "nhentai"])
+        self.store.record_node_heartbeat(low_node["id"], worker_capabilities=["jmcomic", "exhentai", "ehentai", "nhentai"])
+
+        # Ordering: High-Node (20), local (0), Low-Node (-10)
+        ordered_ids = [n["id"] for n in self.store.list_nodes()]
+        self.assertEqual(ordered_ids, [high_node["id"], "local", low_node["id"]])
+
+        # Validation rejects bool, string, and out-of-range values
+        for bad in (True, "10", 101, -101, 1.5):
+            with self.assertRaises((ValueError, TypeError)):
+                self.store.update_node_config("local", priority=bad)
+
+        # Updating local priority persists across upsert_node
+        self.store.update_node_config("local", priority=5)
+        self.store.upsert_node(
+            "local", name="主节点", role="master", status="ONLINE",
+            capabilities=["jmcomic", "exhentai", "ehentai", "nhentai"], concurrency_limit=1,
+        )
+        self.assertEqual(self.store.get_node("local")["priority"], 5)
+
+        t1 = self.store.submit(_manga("jmcomic", "5001"), 1001, 1001)
+        t2 = self.store.submit(_manga("jmcomic", "5002"), 1001, 1001)
+
+        # Lower-priority idle nodes yield fresh tasks to idle High-Node
+        self.assertIsNone(
+            self.store.claim_task("local", ["jmcomic", "exhentai", "ehentai", "nhentai"], dispatch_policy="fifo")
+        )
+        self.assertIsNone(
+            self.store.claim_task(low_node["id"], ["jmcomic", "exhentai", "ehentai", "nhentai"], dispatch_policy="fifo")
+        )
+
+        # High-Node claims t1; once High-Node is busy, local (5) beats Low-Node (-10) for t2
+        c1 = self.store.claim_task(high_node["id"], ["jmcomic", "exhentai", "ehentai", "nhentai"], dispatch_policy="fifo")
+        self.assertEqual(c1["id"], t1["id"])
+        self.assertIsNone(
+            self.store.claim_task(low_node["id"], ["jmcomic", "exhentai", "ehentai", "nhentai"], dispatch_policy="fifo")
+        )
+        c2 = self.store.claim_task("local", ["jmcomic", "exhentai", "ehentai", "nhentai"], dispatch_policy="fifo")
+        self.assertEqual(c2["id"], t2["id"])
+
+        # Anti-starvation: after grace window expires, low_node can claim t3 even if High-Node is idle
+        with self.store.transaction() as db:
+            db.execute("UPDATE tasks SET status='COMPLETED', assigned_node_id=NULL WHERE id IN (?, ?)", (t1["id"], t2["id"]))
+        self.store._refresh_node_active_count_tx(self.store.connection, high_node["id"], time.time())
+        t3 = self.store.submit(_manga("jmcomic", "5003"), 1001, 1001)
+        with self.store.transaction() as db:
+            db.execute("UPDATE tasks SET created_at=? WHERE id=?", (time.time() - 30, t3["id"]))
+        c3 = self.store.claim_task(low_node["id"], ["jmcomic", "exhentai", "ehentai", "nhentai"], dispatch_policy="fifo")
+        self.assertEqual(c3["id"], t3["id"])
+
 
 class TestMultiNodeEndToEnd(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -456,13 +517,41 @@ class TestMultiNodeEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get(t_ex["id"])["channel_message_id"], 701)
         self.assertEqual(self.store.get(t_jm["id"])["channel_message_id"], 702)
 
-        # 6. Check /api/v1/nodes reflects Tokyo-EX online with prefix
+        # 6. Check /api/v1/nodes reflects Tokyo-EX online with prefix and supports priority updates
         nodes_resp = await self.client.get("/api/v1/nodes", headers=self.admin_headers)
         nodes_payload = (await nodes_resp.json())["data"]
         self.assertTrue(nodes_payload["summary"]["multi_node_enabled"])
         tokyo = next(n for n in nodes_payload["nodes"] if n["id"] == node_id)
         self.assertEqual(tokyo["status"], "ONLINE")
         self.assertEqual(tokyo["token_prefix"], worker_token[:8])
+        self.assertEqual(tokyo["priority"], 0)
+
+        prio_resp = await self.client.patch(
+            f"/api/v1/nodes/{node_id}",
+            headers=self.admin_headers,
+            json={"priority": 25},
+        )
+        self.assertEqual(prio_resp.status, 200)
+        self.assertEqual((await prio_resp.json())["data"]["node"]["priority"], 25)
+
+        local_prio_resp = await self.client.patch(
+            "/api/v1/nodes/local",
+            headers=self.admin_headers,
+            json={"priority": -5},
+        )
+        self.assertEqual(local_prio_resp.status, 200)
+        self.assertEqual((await local_prio_resp.json())["data"]["node"]["priority"], -5)
+
+        bad_prio_resp = await self.client.patch(
+            f"/api/v1/nodes/{node_id}",
+            headers=self.admin_headers,
+            json={"priority": "high"},
+        )
+        self.assertEqual(bad_prio_resp.status, 400)
+
+        ordered_resp = await self.client.get("/api/v1/nodes", headers=self.admin_headers)
+        ordered_ids = [n["id"] for n in (await ordered_resp.json())["data"]["nodes"]]
+        self.assertEqual(ordered_ids[0], node_id)
 
         # 7. Disable, rotate token, and delete node
         patch_resp = await self.client.patch(
