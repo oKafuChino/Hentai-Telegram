@@ -673,13 +673,13 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
             </div>
             <div style={{ marginBottom: "12px" }}>
               <div class="top-sub" style={{ marginBottom: "4px" }}>
-                附属节点一键安装命令（自动部署轻量 Rust Agent，有 Docker 优先容器，否则走二进制/systemd）
+                附属节点一键安装命令（适配 Ubuntu / Debian / Alpine，原生运行轻量 Rust Agent，无需 Docker）
               </div>
               <div class="log-box" style={{ maxHeight: "150px", marginBottom: "6px" }}>
                 {buildWorkerInstallCommand(issuedTokenInfo)}
               </div>
               <div class="top-sub" style={{ marginBottom: "6px" }}>
-                如需启用 ExHentai，可在命令末尾追加 <code>--ex-cookie &apos;...&apos;</code>；令牌会写入 <code>chmod 600</code> 的独立环境文件。
+                自动配置 systemd / OpenRC 服务并将令牌写入 <code>chmod 600</code> 的独立环境文件；如需启用 ExHentai，可在末尾追加 <code>--ex-cookie &apos;...&apos;</code>。
               </div>
               <button
                 class="btn btn-primary btn-sm"

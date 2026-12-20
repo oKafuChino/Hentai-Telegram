@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-# Hentai-Telegram Rust Agent one-click installer (1 book/node, low-memory).
-# Secrets are written to a chmod-600 env file instead of process arguments.
+# Hentai-Telegram Rust Agent one-click native installer (Ubuntu / Debian / Alpine).
+# No Docker required. Secrets are written to a chmod-600 env file.
 
 MASTER_URL="${MASTER_URL:-}"
 WORKER_TOKEN="${WORKER_TOKEN:-}"
@@ -12,46 +12,48 @@ NHENTAI_API_KEY="${NHENTAI_API_KEY:-}"
 CACHE_DIR="${CACHE_DIR:-/var/lib/hentai-telegram-agent}"
 REPO_URL="${REPO_URL:-https://github.com/oKafuChino/Hentai-Telegram.git}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
-IMAGE_NAME="${IMAGE_NAME:-hentai-telegram-agent:rs}"
+REPO_SLUG="${REPO_SLUG:-oKafuChino/Hentai-Telegram}"
 BIN_URL="${BIN_URL:-}"
-INSTALL_MODE="${INSTALL_MODE:-auto}"
 DOWNLOAD_CONCURRENCY="${DOWNLOAD_CONCURRENCY:-2}"
-CONTAINER_NAME="hentai-telegram-agent"
 SERVICE_NAME="hentai-telegram-agent"
 
 usage() {
   cat <<'EOF'
-用法:
+用法（支持 Ubuntu / Debian / Alpine，无需 Docker）:
   curl -fsSL "https://<MASTER>/worker/install.sh" | sh -s -- \
     --master "https://<MASTER>" \
     --token "<WORKER_TOKEN>" \
     [--sources "ehentai,exhentai,nhentai"] \
-    [--mode auto|docker|binary] \
     [--ex-cookie "..."] \
     [--nh-key "..."] \
     [--concurrency 2] \
     [--cache-dir /var/lib/hentai-telegram-agent] \
-    [--image hentai-telegram-agent:rs] \
     [--bin-url https://.../hentai-telegram-agent] \
     [--repo https://github.com/oKafuChino/Hentai-Telegram.git] \
     [--branch main]
 EOF
 }
 
+require_value() {
+  if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+    echo "错误: 参数 $1 缺少取值" >&2
+    usage
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --master) MASTER_URL="${2:-}"; shift 2 ;;
-    --token) WORKER_TOKEN="${2:-}"; shift 2 ;;
-    --sources) WORKER_SOURCES="${2:-}"; shift 2 ;;
-    --ex-cookie) EXHENTAI_COOKIE="${2:-}"; shift 2 ;;
-    --nh-key) NHENTAI_API_KEY="${2:-}"; shift 2 ;;
-    --cache-dir) CACHE_DIR="${2:-}"; shift 2 ;;
-    --repo) REPO_URL="${2:-}"; shift 2 ;;
-    --branch) REPO_BRANCH="${2:-}"; shift 2 ;;
-    --image) IMAGE_NAME="${2:-}"; shift 2 ;;
-    --bin-url) BIN_URL="${2:-}"; shift 2 ;;
-    --mode) INSTALL_MODE="${2:-}"; shift 2 ;;
-    --concurrency) DOWNLOAD_CONCURRENCY="${2:-}"; shift 2 ;;
+    --master) require_value "$1" "${2:-}"; MASTER_URL="$2"; shift 2 ;;
+    --token) require_value "$1" "${2:-}"; WORKER_TOKEN="$2"; shift 2 ;;
+    --sources) require_value "$1" "${2:-}"; WORKER_SOURCES="$2"; shift 2 ;;
+    --ex-cookie) require_value "$1" "${2:-}"; EXHENTAI_COOKIE="$2"; shift 2 ;;
+    --nh-key) require_value "$1" "${2:-}"; NHENTAI_API_KEY="$2"; shift 2 ;;
+    --cache-dir) require_value "$1" "${2:-}"; CACHE_DIR="$2"; shift 2 ;;
+    --repo) require_value "$1" "${2:-}"; REPO_URL="$2"; shift 2 ;;
+    --branch) require_value "$1" "${2:-}"; REPO_BRANCH="$2"; shift 2 ;;
+    --bin-url) require_value "$1" "${2:-}"; BIN_URL="$2"; shift 2 ;;
+    --concurrency) require_value "$1" "${2:-}"; DOWNLOAD_CONCURRENCY="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage; exit 2 ;;
   esac
@@ -74,28 +76,54 @@ case "$WORKER_TOKEN" in
 "*) echo "错误: --token 不能包含空白字符" >&2; exit 2 ;;
 esac
 
-case "$INSTALL_MODE" in
-  auto|docker|binary) ;;
-  *) echo "错误: --mode 必须是 auto、docker 或 binary" >&2; exit 2 ;;
-esac
-
 case "$DOWNLOAD_CONCURRENCY" in
   ''|*[!0-9]*) echo "错误: --concurrency 必须是正整数" >&2; exit 2 ;;
+esac
+
+# Detect OS family (alpine / debian / ubuntu)
+OS_FAMILY="unknown"
+if [ -r /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  case "${ID:-}" in
+    alpine) OS_FAMILY="alpine" ;;
+    ubuntu|debian) OS_FAMILY="debian" ;;
+    *)
+      case "${ID_LIKE:-}" in
+        *debian*|*ubuntu*) OS_FAMILY="debian" ;;
+        *alpine*) OS_FAMILY="alpine" ;;
+      esac
+      ;;
+  esac
+elif [ -f /etc/alpine-release ]; then
+  OS_FAMILY="alpine"
+elif [ -f /etc/debian_version ]; then
+  OS_FAMILY="debian"
+fi
+
+# Detect CPU architecture
+RAW_ARCH="$(uname -m)"
+case "$RAW_ARCH" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *) ARCH="$RAW_ARCH" ;;
 esac
 
 if [ "$(id -u)" -eq 0 ]; then
   CONFIG_DIR="/etc/hentai-telegram-agent"
   BIN_PATH="/usr/local/bin/hentai-telegram-agent"
+  LOG_FILE="/var/log/hentai-telegram-agent.log"
 else
   CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hentai-telegram-agent"
   BIN_PATH="$HOME/.local/bin/hentai-telegram-agent"
+  LOG_FILE="$CONFIG_DIR/agent.log"
   if [ "$CACHE_DIR" = "/var/lib/hentai-telegram-agent" ]; then
     CACHE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/hentai-telegram-agent"
   fi
 fi
 
 ENV_FILE="$CONFIG_DIR/agent.env"
-mkdir -p "$CONFIG_DIR" "$CACHE_DIR"
+mkdir -p "$CONFIG_DIR" "$CACHE_DIR" "$(dirname "$BIN_PATH")"
 chmod 700 "$CONFIG_DIR"
 
 OLD_UMASK="$(umask)"
@@ -104,7 +132,7 @@ cat > "$ENV_FILE" <<EOF
 MASTER_URL=$MASTER_URL
 WORKER_TOKEN=$WORKER_TOKEN
 WORKER_SOURCES=$WORKER_SOURCES
-STORAGE_ROOT=/storage
+STORAGE_ROOT=$CACHE_DIR
 DOWNLOAD_CONCURRENCY=$DOWNLOAD_CONCURRENCY
 WORKER_POLL_INTERVAL=3
 NODE_HEARTBEAT_INTERVAL=20
@@ -114,70 +142,84 @@ EOF
 umask "$OLD_UMASK"
 chmod 600 "$ENV_FILE"
 
-MODE="$INSTALL_MODE"
-if [ "$MODE" = "auto" ]; then
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    MODE="docker"
-  else
-    MODE="binary"
-  fi
-fi
+echo "[1/3] 检测到系统: ${OS_FAMILY} (${ARCH})，正在准备原生 Rust Agent..."
 
-if [ "$MODE" = "docker" ]; then
-  echo "[1/3] 检测到 Docker，使用容器模式部署 Rust Agent..."
-  if [ "$IMAGE_NAME" = "hentai-telegram-agent:rs" ] && ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-    if ! command -v git >/dev/null 2>&1; then
-      echo "错误: 需要安装 git 以构建 $IMAGE_NAME，或通过 --image 指定已有镜像" >&2
-      exit 1
+install_deps_for_build() {
+  if [ "$(id -u)" -ne 0 ]; then
+    return 0
+  fi
+  if [ "$OS_FAMILY" = "alpine" ] && command -v apk >/dev/null 2>&1; then
+    apk add --no-cache ca-certificates curl git rust cargo gcc musl-dev pkgconfig
+  elif [ "$OS_FAMILY" = "debian" ] && command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config
+    if ! command -v cargo >/dev/null 2>&1; then
+      curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+      if [ -f "$HOME/.cargo/env" ]; then
+        # shellcheck disable=SC1091
+        . "$HOME/.cargo/env"
+      fi
     fi
-    TMP_BUILD="$(mktemp -d)"
-    trap 'rm -rf "$TMP_BUILD"' EXIT
-    echo "[2/3] 正在拉取 agent-rs 源码并构建轻量镜像..."
-    git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$TMP_BUILD/repo"
-    docker build -t "$IMAGE_NAME" "$TMP_BUILD/repo/agent-rs"
-  else
-    echo "[2/3] 使用镜像: $IMAGE_NAME"
   fi
+}
 
-  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  echo "[3/3] 启动容器 $CONTAINER_NAME (内存上限 128MB)..."
-  docker run -d \
-    --name "$CONTAINER_NAME" \
-    --restart unless-stopped \
-    --memory=128m --memory-swap=128m \
-    --env-file "$ENV_FILE" \
-    -v "$CACHE_DIR:/storage" \
-    "$IMAGE_NAME" >/dev/null
+download_binary() {
+  url="$1"
+  tmp_bin="$(mktemp)"
+  if curl -fsSL "$url" -o "$tmp_bin" && [ -s "$tmp_bin" ]; then
+    mv "$tmp_bin" "$BIN_PATH"
+    chmod +x "$BIN_PATH"
+    return 0
+  fi
+  rm -f "$tmp_bin"
+  return 1
+}
 
-  echo "✅ 安装完成！查看日志: docker logs -f $CONTAINER_NAME"
-  exit 0
-fi
-
-echo "[1/3] 使用二进制模式部署 Rust Agent..."
-# Rewrite STORAGE_ROOT to actual host path for binary mode
-sed "s|^STORAGE_ROOT=.*|STORAGE_ROOT=$CACHE_DIR|" "$ENV_FILE" > "$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"
-chmod 600 "$ENV_FILE"
-mkdir -p "$(dirname "$BIN_PATH")"
+BINARY_READY=0
 
 if [ -n "$BIN_URL" ]; then
-  echo "[2/3] 正在下载预编译二进制..."
-  curl -fsSL "$BIN_URL" -o "$BIN_PATH"
-  chmod +x "$BIN_PATH"
-elif command -v cargo >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
-  TMP_BUILD="$(mktemp -d)"
-  trap 'rm -rf "$TMP_BUILD"' EXIT
-  echo "[2/3] 正在拉取源码并通过 cargo 编译 release 版本..."
-  git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$TMP_BUILD/repo"
-  (cd "$TMP_BUILD/repo/agent-rs" && cargo build --release)
-  cp "$TMP_BUILD/repo/agent-rs/target/release/hentai-telegram-agent" "$BIN_PATH"
-  chmod +x "$BIN_PATH"
-else
-  echo "错误: 未检测到可用 Docker，且缺少 --bin-url 或 (git + cargo)。请安装 Docker 后重试，或传入 --bin-url。" >&2
-  exit 1
+  echo "[2/3] 正在从指定地址下载预编译二进制: $BIN_URL"
+  if download_binary "$BIN_URL"; then
+    BINARY_READY=1
+  else
+    echo "错误: 无法从 --bin-url 下载二进制: $BIN_URL" >&2
+    exit 1
+  fi
 fi
 
-if [ "$(id -u)" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
-  echo "[3/3] 配置并启动 systemd 服务 $SERVICE_NAME..."
+if [ "$BINARY_READY" -eq 0 ] && { [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "aarch64" ]; }; then
+  DEFAULT_BIN_URL="https://github.com/${REPO_SLUG}/releases/latest/download/hentai-telegram-agent-linux-${ARCH}-musl"
+  echo "[2/3] 尝试下载预编译静态二进制 (${ARCH}-musl)..."
+  if download_binary "$DEFAULT_BIN_URL"; then
+    BINARY_READY=1
+  else
+    echo "未找到预编译 Release 二进制，回退为本地源码编译..."
+  fi
+fi
+
+if [ "$BINARY_READY" -eq 0 ]; then
+  if ! command -v cargo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+    echo "[2/3] 正在安装编译依赖 (适配 ${OS_FAMILY})..."
+    install_deps_for_build
+  fi
+  if ! command -v cargo >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+    echo "错误: 缺少 git 或 cargo，且无法自动安装。请手动安装后重试，或传入 --bin-url。" >&2
+    exit 1
+  fi
+  TMP_BUILD="$(mktemp -d)"
+  trap 'rm -rf "$TMP_BUILD"' EXIT
+  echo "[2/3] 正在拉取 agent-rs 源码并编译（单线程低内存模式）..."
+  git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$TMP_BUILD/repo"
+  (cd "$TMP_BUILD/repo/agent-rs" && CARGO_BUILD_JOBS=1 cargo build --release)
+  cp "$TMP_BUILD/repo/agent-rs/target/release/hentai-telegram-agent" "$BIN_PATH"
+  chmod +x "$BIN_PATH"
+  BINARY_READY=1
+fi
+
+# Configure init service: systemd (Ubuntu/Debian) or OpenRC (Alpine)
+if [ "$(id -u)" -eq 0 ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  echo "[3/3] 配置并启动 systemd 服务 ($SERVICE_NAME)..."
   cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
 [Unit]
 Description=Hentai-Telegram Rust Worker Agent
@@ -198,7 +240,29 @@ EOF
   systemctl daemon-reload
   systemctl enable --now "$SERVICE_NAME"
   echo "✅ 安装完成！查看日志: journalctl -u $SERVICE_NAME -f"
+elif [ "$(id -u)" -eq 0 ] && command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+  echo "[3/3] 配置并启动 Alpine OpenRC 服务 ($SERVICE_NAME)..."
+  cat > "/etc/init.d/$SERVICE_NAME" <<EOF
+#!/sbin/openrc-run
+
+name="hentai-telegram-agent"
+description="Hentai-Telegram Rust Worker Agent"
+command="/bin/sh"
+command_args="-c 'set -a && . \"$ENV_FILE\" && set +a && exec \"$BIN_PATH\" >> \"$LOG_FILE\" 2>&1'"
+command_background=true
+pidfile="/run/${SERVICE_NAME}.pid"
+
+depend() {
+    need net
+    after firewall
+}
+EOF
+  chmod +x "/etc/init.d/$SERVICE_NAME"
+  rc-update add "$SERVICE_NAME" default >/dev/null 2>&1 || true
+  rc-service "$SERVICE_NAME" restart
+  echo "✅ 安装完成！查看日志: tail -f $LOG_FILE"
 else
-  echo "[3/3] 二进制已安装至 $BIN_PATH，配置文件位于 $ENV_FILE"
-  echo "启动命令: set -a && . \"$ENV_FILE\" && set +a && \"$BIN_PATH\""
+  echo "[3/3] 未检测到 systemd/OpenRC，以后台进程启动..."
+  nohup sh -c "set -a && . \"$ENV_FILE\" && set +a && exec \"$BIN_PATH\"" >> "$LOG_FILE" 2>&1 &
+  echo "✅ 安装完成！PID: $! | 查看日志: tail -f $LOG_FILE"
 fi

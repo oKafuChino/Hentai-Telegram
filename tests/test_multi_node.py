@@ -369,6 +369,9 @@ class TestMultiNodeEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertIn("shellscript", install_resp.headers.get("Content-Type", ""))
         script_body = await install_resp.text()
         self.assertIn("hentai-telegram-agent", script_body)
+        self.assertIn("openrc-run", script_body)
+        self.assertIn("systemctl", script_body)
+        self.assertNotIn("docker run", script_body)
         self.assertNotIn(self.bot_token, script_body)
 
         # 1. Create remote node via Mini App admin API

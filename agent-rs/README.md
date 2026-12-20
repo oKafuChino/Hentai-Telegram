@@ -1,11 +1,12 @@
 # Hentai-Telegram Rust 附属节点 Agent (`agent-rs`)
 
-专为低配 VPS / 小内存容器（64–128 MB RAM）设计的超轻量 Rust 下载节点，完全兼容 Master 的 `/api/worker/v1/*` Pull 协议，**严格约束每个节点同时仅下载 1 本漫画**。
+专为低配 VPS / 小内存环境（Ubuntu / Debian / Alpine，无需 Docker）设计的超轻量原生 Rust 下载节点，完全兼容 Master 的 `/api/worker/v1/*` Pull 协议，**严格约束每个节点同时仅下载 1 本漫画**。
 
 ## 为何占用极低
 
-- **单线程 Tokio 运行时**（`current_thread`）：避免多线程栈内存开销，空闲常驻内存显著低于 Python + Pillow + aiohttp + boto3。
-- **纯 Rust + Rustls**：无 OpenSSL/Python 解释器依赖，支持 `opt-level = "z"` + full LTO + `strip` 编译为单一静态二进制。
+- **原生静态二进制，无需 Docker / Python**：基于 `musl` 静态编译，可直接运行在 **Ubuntu / Debian / Alpine**（`x86_64` / `aarch64`）。
+- **单线程 Tokio 运行时**（`current_thread`）：避免多线程栈内存开销。
+- **纯 Rust + Rustls**：无 OpenSSL 依赖，并启用 `opt-level = "z"` + full LTO + `strip`。
 - **逐页流式落盘 + 即时清理**：图片流式写入临时目录，逐张解码/缩放/切片/上传后立即 `unlink`，避免整本图片驻留内存。
 - **零永久存储凭据**：通过 Master 签发的 R2/S3 预签名 `PUT` URL 直传图片（未配置 S3 时回退 Catbox）。
 
@@ -18,50 +19,47 @@
 | `exhentai` | 原生 Rust（复用 EH + Cookie 校验） | 需配置 `EXHENTAI_COOKIE` |
 | `jmcomic` | 可选外部命令桥接（`PROVIDER_COMMAND`） | 仅在显式配置 `PROVIDER_COMMAND` 时按 `docs/PROVIDER_PROTOCOL.md` 调用子进程 |
 
-## 构建与运行
+## 一键安装（推荐，无需 Docker）
 
-### Docker 构建（推荐）
+在 Master Mini App「节点状态」页创建节点后，直接复制生成的一键安装命令到附属节点运行即可：
 
 ```bash
-cd agent-rs
-docker build -t hentai-telegram-agent:rs .
-
-docker run -d --name manga-worker-1 --restart unless-stopped \
-  --memory=128m --memory-swap=128m \
-  -v /path/to/worker-cache:/storage \
-  -e MASTER_URL="https://你的Master公网域名" \
-  -e WORKER_TOKEN="从管理面板节点状态生成的令牌" \
-  -e WORKER_SOURCES="exhentai,ehentai,nhentai" \
-  -e EXHENTAI_COOKIE="ipb_member_id=...; ipb_pass_hash=...; igneous=..." \
-  hentai-telegram-agent:rs
+curl -fsSL 'https://<Master域名>/worker/install.sh' | sh -s -- \
+  --master 'https://<Master域名>' \
+  --token '<WORKER_TOKEN>' \
+  --sources 'ehentai,exhentai,nhentai'
 ```
 
-### 本地 Cargo 构建
+安装脚本会自动完成：
+1. 识别系统（**Ubuntu / Debian / Alpine**）与架构（`x86_64` / `aarch64`）。
+2. 将配置与令牌写入权限为 `600` 的独立文件（默认 `/etc/hentai-telegram-agent/agent.env`）。
+3. 优先从 `--bin-url` 或 GitHub Releases 下载预编译静态 `musl` 二进制（零编译、零内存峰值）；若暂无 Release 二进制，则自动通过 `apt-get` / `apk` 安装依赖并以单线程低内存模式编译（`CARGO_BUILD_JOBS=1`）。
+4. 自动注册并启动系统服务：
+   - **Ubuntu / Debian (`systemd`)**：`journalctl -u hentai-telegram-agent -f`
+   - **Alpine (`OpenRC`)**：`tail -f /var/log/hentai-telegram-agent.log` / `rc-service hentai-telegram-agent status`
+
+> 如需启用 `exhentai`，可在命令末尾追加 `--ex-cookie 'ipb_member_id=...; ipb_pass_hash=...; igneous=...'`。  
+> 如需使用自定义预编译二进制，可在命令末尾追加 `--bin-url 'https://.../hentai-telegram-agent'`。
+
+## 手动构建与测试
 
 ```bash
 cd agent-rs
-# 默认纯 Rust（图片编码输出 JPEG，兼容性与体积最佳，无 C 依赖）
+cargo test
 cargo build --release
 
 # 如需启用 libwebp 有损 WebP 编码（需系统安装 libwebp-dev 与 C 工具链）
 cargo build --release --features webp-lossy
 ```
 
-### 单元测试
-
-```bash
-cd agent-rs
-cargo test
-```
-
 ## 环境变量
 
 | 变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
-| `MASTER_URL` | 是 | - | Master 节点的 HTTP/HTTPS 地址（如 `https://panel.example.com`） |
-| `WORKER_TOKEN` | 是 | - | Master 管理面板生成的节点令牌（仅需 Bearer Token） |
-| `WORKER_SOURCES` | 否 | `ehentai,exhentai,nhentai` | 本节点允许领取的图源（逗号分隔，支持 `eh`/`ex`/`nh`/`jm` 简写） |
-| `EXHENTAI_COOKIE` | 按需 | - | 启用 `exhentai` 时必填（含 `ipb_member_id`、`ipb_pass_hash`、`igneous`） |
+| `MASTER_URL` | 是 | - | Master 节点的 HTTP/HTTPS 地址 |
+| `WORKER_TOKEN` | 是 | - | Master 管理面板生成的节点令牌 |
+| `WORKER_SOURCES` | 否 | `ehentai,exhentai,nhentai` | 本节点允许领取的图源（支持 `eh`/`ex`/`nh`/`jm` 简写） |
+| `EXHENTAI_COOKIE` | 按需 | - | 启用 `exhentai` 时必填 |
 | `NHENTAI_API_KEY` | 否 | - | 可选 nHentai API Key |
 | `PROVIDER_COMMAND` | 否 | - | 可选外部图源命令（启用 `jmcomic` 时使用） |
 | `STORAGE_ROOT` | 否 | `./data/worker-storage` | 本地临时缓存目录 |
