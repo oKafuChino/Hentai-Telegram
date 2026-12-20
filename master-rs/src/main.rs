@@ -181,7 +181,7 @@ fn build_providers(
     let jm_provider = if !settings.provider_command.trim().is_empty() {
         Arc::new(SourceProvider::Command(CommandProvider::from_command_str(
             &settings.provider_command,
-            settings.operation_timeout_secs,
+            settings.operation_timeout,
         )?))
     } else {
         Arc::new(SourceProvider::JmComic(JmProvider::new(
@@ -191,37 +191,28 @@ fn build_providers(
         )))
     };
 
-    let exhentai_provider =
-        if settings.exhentai_enabled && !settings.exhentai_cookie.trim().is_empty() {
-            Some(Arc::new(SourceProvider::EHentai(
-                EHentaiProvider::exhentai(
-                    http.clone(),
-                    settings.max_chapter_pages,
-                    &settings.exhentai_cookie,
-                ),
-            )))
-        } else {
-            None
-        };
-
-    let ehentai_provider = if settings.ehentai_enabled {
-        Some(Arc::new(SourceProvider::EHentai(EHentaiProvider::ehentai(
-            http.clone(),
-            settings.max_chapter_pages,
-        ))))
+    let exhentai_provider = if !settings.exhentai_cookie.trim().is_empty() {
+        Some(Arc::new(SourceProvider::EHentai(
+            EHentaiProvider::exhentai(
+                http.clone(),
+                settings.max_chapter_pages,
+                &settings.exhentai_cookie,
+            ),
+        )))
     } else {
         None
     };
 
-    let nhentai_provider = if settings.nhentai_enabled {
-        Some(Arc::new(SourceProvider::NHentai(NHentaiProvider::new(
-            http.clone(),
-            settings.max_chapter_pages,
-            settings.nhentai_api_key.clone(),
-        ))))
-    } else {
-        None
-    };
+    let ehentai_provider = Some(Arc::new(SourceProvider::EHentai(EHentaiProvider::ehentai(
+        http.clone(),
+        settings.max_chapter_pages,
+    ))));
+
+    let nhentai_provider = Some(Arc::new(SourceProvider::NHentai(NHentaiProvider::new(
+        http.clone(),
+        settings.max_chapter_pages,
+        settings.nhentai_api_key.clone(),
+    ))));
 
     Ok((
         jm_provider,
@@ -244,7 +235,8 @@ fn resolve_data_dir(settings: &Settings) -> PathBuf {
 
 fn build_s3_and_telegraph(settings: &Settings) -> (Option<S3Client>, TelegraphClient) {
     let s3 = S3Client::from_settings(settings);
-    let token_file = Some(settings.storage_root.join(".telegraph_token"));
+    let storage_root = PathBuf::from(&settings.storage_root);
+    let token_file = Some(storage_root.join(".telegraph_token"));
     let telegraph = TelegraphClient::new(
         &settings.telegraph_api_url,
         &settings.telegraph_upload_url,
@@ -263,10 +255,11 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     let secrets = collect_env_secrets();
     let db_path = resolve_db_path(&settings)?;
     let data_dir = resolve_data_dir(&settings);
+    let storage_root = PathBuf::from(&settings.storage_root);
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| format!("无法创建数据目录 {}: {e}", data_dir.display()))?;
-    std::fs::create_dir_all(&settings.storage_root)
-        .map_err(|e| format!("无法创建存储目录 {}: {e}", settings.storage_root.display()))?;
+    std::fs::create_dir_all(&storage_root)
+        .map_err(|e| format!("无法创建存储目录 {}: {e}", storage_root.display()))?;
 
     let lock_path = data_dir.join("master.lock");
     let _instance_lock = InstanceLock::acquire(&lock_path)?;
@@ -289,14 +282,14 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         tg.clone(),
         &settings.telegram_channel_id,
         &settings.telegram_cache_chat_id,
-        settings.telegraph_prewarm_delay,
+        settings.instant_view_prewarm_delay,
     );
 
-    let http = build_http_client(settings.operation_timeout_secs)?;
+    let http = build_http_client(settings.operation_timeout)?;
     let (jm_provider, exhentai_provider, ehentai_provider, nhentai_provider) =
         build_providers(&settings, &http)?;
 
-    let users = UserService::new(settings.admin_user_ids.clone());
+    let users = UserService::new(settings.allowed_user_ids.clone());
     let started = Instant::now();
     let heartbeat_ms = Arc::new(AtomicI64::new((unix_now() * 1000.0) as i64));
     let current_task_id = Arc::new(Mutex::new(None));
@@ -313,7 +306,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         Some(telegraph.clone()),
         s3.clone(),
         syncer.clone(),
-        settings.storage_root.clone(),
+        storage_root.clone(),
     );
 
     let diagnostics = Diagnostics {
@@ -321,7 +314,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         db: db.clone(),
         logs: logs.clone(),
         publisher: Some(publisher.clone()),
-        storage_root: settings.storage_root.clone(),
+        storage_root: storage_root.clone(),
         multi_node_enabled: settings.multi_node_enabled,
         started,
         secrets: secrets.clone(),
@@ -337,12 +330,16 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     );
 
     // Notify pending restart/update completion if recorded before exit.
-    if let Ok(Some(raw)) = db.get_kv("pending_update_notify") {
-        let _ = db.delete_kv("pending_update_notify");
-        if let Ok(info_val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(chat_id) = info_val.get("chat_id").and_then(|v| v.as_i64()) {
-                let msg = "✅ 主控已重启并恢复运行（master-rs）。";
-                let _ = tg.send_message(chat_id, msg, None, None).await;
+    if let Ok(Some(raw)) = db.get_setting("pending_update_notify") {
+        if !raw.trim().is_empty() {
+            let _ = db.set_setting("pending_update_notify", "");
+            if let Ok(info_val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(chat_id) = info_val.get("chat_id").and_then(|v| v.as_i64()) {
+                    let msg = "✅ 主控已重启并恢复运行（master-rs）。";
+                    let _ = tg
+                        .send_message(&json!(chat_id), msg, None, None, None, false)
+                        .await;
+                }
             }
         }
     }
@@ -357,7 +354,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         publisher: publisher.clone(),
         syncer: syncer.clone(),
         settings: settings.clone(),
-        storage_root: settings.storage_root.clone(),
+        storage_root: storage_root.clone(),
         heartbeat_ms: heartbeat_ms.clone(),
         current_task_id: current_task_id.clone(),
     };
@@ -372,8 +369,8 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         updater.clone(),
         users,
         settings.telegram_channel_id.clone(),
-        settings.miniapp_url.clone(),
-        settings.publish_delay_secs,
+        settings.miniapp_public_url.clone(),
+        settings.telegraph_publish_delay,
         Arc::new(move || {
             let last = hb_ref.load(Ordering::Relaxed) as f64 / 1000.0;
             (unix_now() - last).max(0.0)
@@ -383,7 +380,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     let inspector = NodeInspector::new(
         settings.clone(),
         db.clone(),
-        settings.storage_root.clone(),
+        storage_root,
         Some(publisher.clone()),
         s3.clone(),
         Some(telegraph.clone()),
@@ -561,7 +558,8 @@ async fn main() {
     };
 
     let logs = RecentLogs::new(100);
-    init_logging(&settings.log_level, logs.clone());
+    let log_level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
+    init_logging(&log_level, logs.clone());
 
     let result: Result<(), String> = match cmd {
         Commands::Run => {
@@ -570,11 +568,12 @@ async fn main() {
         }
         Commands::WorkerNode => unreachable!(),
         Commands::CheckConfig => {
+            let has_s3 = S3Client::from_settings(&settings).is_some();
             println!(
                 "{}",
                 json!({
                     "ok": true,
-                    "storage_backend": if settings.has_s3_storage() { "s3" } else { "http" },
+                    "storage_backend": if has_s3 { "s3" } else { "http" },
                     "multi_node_enabled": settings.multi_node_enabled,
                     "miniapp_enabled": settings.miniapp_enabled,
                     "image_format": settings.image_format,
@@ -588,13 +587,13 @@ async fn main() {
                 tg,
                 &settings.telegram_channel_id,
                 &settings.telegram_cache_chat_id,
-                settings.telegraph_prewarm_delay,
+                settings.instant_view_prewarm_delay,
             );
             match publisher.verify_channel().await {
                 Ok(info) => {
                     println!(
                         "{}",
-                        json!({ "ok": true, "title": info.title, "chat_id": info.chat_id })
+                        json!({ "ok": true, "title": info.title, "chat_id": info.id })
                     );
                     Ok(())
                 }
@@ -615,7 +614,7 @@ async fn main() {
             None => Err("未配置 S3/R2/B2 对象存储".to_string()),
         },
         Commands::CheckSource { manga_id } => {
-            let http = match build_http_client(settings.operation_timeout_secs) {
+            let http = match build_http_client(settings.operation_timeout) {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("{e}");
@@ -624,21 +623,26 @@ async fn main() {
             };
             match build_providers(&settings, &http) {
                 Ok((jm, ex, eh, nh)) => {
-                    let parsed = ht_core::reference::parse_reference(&manga_id);
+                    let parsed = ht_core::reference::resolve_submission_reference(
+                        &manga_id,
+                        None,
+                        &settings.jm_api_domains,
+                    );
                     let res = match parsed {
-                        Ok((src, id)) => {
+                        Ok((src, id, canonical)) => {
                             let prov = match src.as_str() {
                                 "exhentai" => ex.as_ref(),
                                 "ehentai" => eh.as_ref(),
                                 "nhentai" => nh.as_ref(),
                                 _ => Some(&jm),
                             };
+                            let target = if src == "jmcomic" { id } else { canonical };
                             match prov {
-                                Some(p) => p.get_manga(&id).await.map_err(|e| e.to_string()),
+                                Some(p) => p.get_manga(&target).await.map_err(|e| e.to_string()),
                                 None => Err(format!("图源 {src} 未启用或未配置")),
                             }
                         }
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(e),
                     };
                     match res {
                         Ok(m) => {
@@ -690,8 +694,10 @@ async fn main() {
             Some(s3) => match s3.download_json(&s3.library_backup_key()).await {
                 Ok(Some(payload)) => match resolve_db_path(&settings)
                     .and_then(|p| Db::open(&p))
-                    .and_then(|db| db.import_library(&payload, overwrite))
-                {
+                    .and_then(|db| {
+                        db.import_library(&payload, overwrite)
+                            .map_err(|e| e.to_string())
+                    }) {
                     Ok(stats) => {
                         println!("{}", json!({ "ok": true, "stats": format!("{stats:?}") }));
                         Ok(())
