@@ -236,15 +236,16 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
     }
   };
 
-  const buildWorkerStartCommand = (info: { node: NodeItem; token: string }) => {
+  const buildWorkerInstallCommand = (info: { node: NodeItem; token: string }) => {
     const shQuote = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
-    const masterUrl = nodesData?.summary.public_url || window.location.origin;
+    const masterUrl = (nodesData?.summary.public_url || window.location.origin).replace(/\/+$/, "");
     const sources = info.node.capabilities.join(",");
+    const scriptUrl = `${masterUrl}/worker/install.sh`;
     return (
-      `MASTER_URL=${shQuote(masterUrl)} \\\n` +
-      `WORKER_TOKEN=${shQuote(info.token)} \\\n` +
-      `WORKER_SOURCES=${shQuote(sources)} \\\n` +
-      `python -m hentai_telegram.main worker-node`
+      `curl -fsSL ${shQuote(scriptUrl)} | sh -s -- ` +
+      `--master ${shQuote(masterUrl)} ` +
+      `--token ${shQuote(info.token)} ` +
+      `--sources ${shQuote(sources)}`
     );
   };
 
@@ -672,16 +673,19 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
             </div>
             <div style={{ marginBottom: "12px" }}>
               <div class="top-sub" style={{ marginBottom: "4px" }}>
-                节点启动命令示例（无状态运行，不接触数据库与 Bot Token）
+                附属节点一键安装命令（自动部署轻量 Rust Agent，有 Docker 优先容器，否则走二进制/systemd）
               </div>
               <div class="log-box" style={{ maxHeight: "150px", marginBottom: "6px" }}>
-                {buildWorkerStartCommand(issuedTokenInfo)}
+                {buildWorkerInstallCommand(issuedTokenInfo)}
+              </div>
+              <div class="top-sub" style={{ marginBottom: "6px" }}>
+                如需启用 ExHentai，可在命令末尾追加 <code>--ex-cookie &apos;...&apos;</code>；令牌会写入 <code>chmod 600</code> 的独立环境文件。
               </div>
               <button
-                class="btn btn-sm"
-                onClick={() => copyText(buildWorkerStartCommand(issuedTokenInfo), "已复制启动命令")}
+                class="btn btn-primary btn-sm"
+                onClick={() => copyText(buildWorkerInstallCommand(issuedTokenInfo), "已复制一键安装命令")}
               >
-                复制启动命令
+                复制一键安装命令
               </button>
             </div>
             <div class="row" style={{ justifyContent: "flex-end" }}>

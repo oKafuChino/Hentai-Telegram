@@ -30,7 +30,7 @@
 | `/logs` | 获取最近 100 条系统运行日志（敏感信息自动脱敏） | `/logs` |
 | `/backup` | 将当前所有漫画信息（元数据、章节链接与频道推文 ID）备份至 R2 存储 | `/backup` |
 | `/restore` | 从 R2 存储恢复漫画库记录（迁移后新环境可用 `/restore overwrite` 覆盖） | `/restore` |
-| `/update` | 通过 Git 拉取最新代码并自动重启机器人（支持 `/update force` 或 `UPDATE_COMMAND`） | `/update` |
+| `/update` | 自动更新并重启机器人（Docker 部署需先在宿主机运行一次 `bash scripts/setup_host_updater.sh`） | `/update` |
 | `/list` | 调试指令：导出所有在库漫画信息为 Excel 表格（`.xlsx`） | `/list` |
 | `/delall` | 调试指令：移除在库的所有内容（数据库、缓存、R2存储、Telegraph页面与频道消息） | `/delall` |
 

@@ -90,6 +90,7 @@ def create_miniapp_app(
     app[WORKER_HANDLERS_KEY] = worker_handlers
     app[INSPECTOR_KEY] = inspector
 
+    app.router.add_get("/worker/install.sh", worker_handlers.install_script)
     app.router.add_post("/api/worker/v1/heartbeat", worker_handlers.heartbeat)
     app.router.add_post("/api/worker/v1/tasks/claim", worker_handlers.claim_task)
     app.router.add_post("/api/worker/v1/tasks/{task_id}/progress", worker_handlers.task_progress)

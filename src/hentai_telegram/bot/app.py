@@ -377,6 +377,13 @@ def create_dispatcher(
                 extra = f"\n<pre>{_tail_logs_html(output)}</pre>" if output else ""
                 await status_msg.edit_text(f"✅ <b>更新命令执行完成</b>{extra}", parse_mode="HTML")
                 return
+            if res.get("mode") == "host_trigger":
+                new_short = escape(str(res.get("new_commit", ""))[:7] or "最新")
+                await status_msg.edit_text(
+                    f"✅ <b>宿主机更新完成</b>\n• 目标版本：<code>{new_short}</code>",
+                    parse_mode="HTML",
+                )
+                return
             if not res.get("updated"):
                 short_rev = escape(str(res.get("new_commit", ""))[:7] or "unknown")
                 await status_msg.edit_text(

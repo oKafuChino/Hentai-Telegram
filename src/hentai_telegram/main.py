@@ -105,6 +105,7 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
     restart_event = asyncio.Event()
     updater = SelfUpdater(
         store,
+        data_dir=db_path.parent,
         update_command=settings.update_command,
         request_restart=restart_event.set,
         s3_client=s3_client,
@@ -124,17 +125,23 @@ async def run(settings: Settings, db_path, recent_logs) -> bool:
         miniapp_url=settings.miniapp_public_url if settings.miniapp_enabled else "",
     )
 
+    for stale_name in ("update.request", "update.running", "update.status"):
+        (db_path.parent / stale_name).unlink(missing_ok=True)
+
     pending_update_raw = store.get_setting("pending_update_notify")
     if pending_update_raw:
         store.set_setting("pending_update_notify", "")
         try:
             pending_info = json.loads(pending_update_raw)
             notify_chat = pending_info.get("chat_id")
-            new_rev = str(pending_info.get("new_commit") or "")
+            new_rev = str(pending_info.get("new_commit") or "").strip()
+            if not new_rev and (db_path.parent / ".app_commit").is_file():
+                new_rev = (db_path.parent / ".app_commit").read_text(encoding="utf-8").strip()[:12]
             if notify_chat:
+                ver_line = f"\n• 当前版本：<code>{escape(new_rev)}</code>" if new_rev else ""
                 await bot.send_message(
                     chat_id=notify_chat,
-                    text=f"✅ <b>机器人更新并重启完成</b>\n• 当前版本：<code>{escape(new_rev)}</code>",
+                    text=f"✅ <b>机器人更新并重启完成</b>{ver_line}",
                     parse_mode="HTML",
                 )
         except Exception as exc:  # noqa: BLE001

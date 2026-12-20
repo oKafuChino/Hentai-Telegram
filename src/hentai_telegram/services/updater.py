@@ -1,9 +1,12 @@
 import asyncio
 import json
 import logging
+import os
 import shlex
 import shutil
 import sys
+import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -72,16 +75,137 @@ class SelfUpdater:
         store: Store,
         *,
         repo_root: Path | None = None,
+        data_dir: Path | None = None,
         update_command: str = "",
         request_restart: Callable[[], None] | None = None,
         s3_client: Any = None,
+        host_pickup_timeout: float = 10.0,
+        host_update_timeout: float = 300.0,
     ):
         self.store = store
         self.repo_root = repo_root
+        self.data_dir = data_dir
         self.update_command = update_command.strip()
         self.request_restart = request_restart
         self.s3_client = s3_client
+        self.host_pickup_timeout = max(0.5, float(host_pickup_timeout))
+        self.host_update_timeout = max(5.0, float(host_update_timeout))
         self._lock = asyncio.Lock()
+
+    def _has_host_updater(self) -> bool:
+        return bool(self.data_dir and (self.data_dir / ".host_updater_ready").is_file())
+
+    @staticmethod
+    def _is_missing_host_script_command(cmd_args: list[str]) -> bool:
+        for token in cmd_args:
+            if token.endswith("update.sh") and not Path(token).exists():
+                return True
+        if len(cmd_args) >= 2 and os.path.basename(cmd_args[0]) in {"bash", "sh", "zsh"}:
+            target = cmd_args[1]
+            if not target.startswith("-") and ("/" in target or "\\" in target) and not Path(target).exists():
+                return True
+        return False
+
+    async def _run_host_trigger_update(
+        self,
+        *,
+        chat_id: int,
+        message_id: int | None,
+        force: bool,
+        notify: Callable[[str], Awaitable[None]],
+    ) -> dict[str, Any]:
+        assert self.data_dir is not None
+        req_file = self.data_dir / "update.request"
+        run_file = self.data_dir / "update.running"
+        status_file = self.data_dir / "update.status"
+        commit_file = self.data_dir / ".app_commit"
+
+        old_commit = ""
+        if commit_file.is_file():
+            try:
+                old_commit = commit_file.read_text(encoding="utf-8").strip()[:12]
+            except OSError:
+                old_commit = ""
+
+        status_file.unlink(missing_ok=True)
+        await sync_library_to_r2(self.store, self.s3_client)
+
+        self.store.set_setting(
+            "pending_update_notify",
+            json.dumps(
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "old_commit": old_commit[:7],
+                    "new_commit": "",
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".update_req.", dir=self.data_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"force": force, "requested_at": time.time()}, fh)
+            tmp_path.chmod(0o644)
+            tmp_path.replace(req_file)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        await notify("⏳ 已通知宿主机执行更新（检查代码并重建容器），请稍候...")
+
+        start = time.monotonic()
+        picked_up = False
+        while time.monotonic() - start < self.host_update_timeout:
+            if status_file.is_file():
+                try:
+                    raw_status = json.loads(status_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    self.store.set_setting("pending_update_notify", "")
+                    raise RuntimeError(f"读取宿主机更新结果失败：{exc}") from exc
+                finally:
+                    status_file.unlink(missing_ok=True)
+
+                if not raw_status.get("ok"):
+                    self.store.set_setting("pending_update_notify", "")
+                    err_msg = redact_secrets(str(raw_status.get("message") or "未知错误")[-1200:])
+                    raise RuntimeError(f"宿主机更新失败：{err_msg}")
+
+                commit = str(raw_status.get("commit") or "").strip()
+                if not raw_status.get("updated"):
+                    self.store.set_setting("pending_update_notify", "")
+                    return {
+                        "mode": "git",
+                        "updated": False,
+                        "restarting": False,
+                        "old_commit": commit or old_commit,
+                        "new_commit": commit or old_commit,
+                        "commits": [],
+                    }
+                return {
+                    "mode": "host_trigger",
+                    "updated": True,
+                    "restarting": False,
+                    "old_commit": old_commit,
+                    "new_commit": commit,
+                    "commits": [],
+                }
+
+            if not picked_up and (run_file.is_file() or not req_file.is_file()):
+                picked_up = True
+            if not picked_up and time.monotonic() - start >= self.host_pickup_timeout:
+                req_file.unlink(missing_ok=True)
+                self.store.set_setting("pending_update_notify", "")
+                raise RuntimeError(
+                    "宿主机自动更新监听器未响应，请检查 `systemctl status hentai-telegram-updater.path` "
+                    "或直接在宿主机运行 `bash /opt/Hentai-Telegram/update.sh`"
+                )
+
+            await asyncio.sleep(0.5)
+
+        self.store.set_setting("pending_update_notify", "")
+        raise RuntimeError("等待宿主机更新超时，请检查宿主机 docker compose 日志或手动执行 bash update.sh")
 
     def trigger_restart(self) -> bool:
         if self.request_restart is None:
@@ -118,6 +242,20 @@ class SelfUpdater:
                     raise ValueError(f"UPDATE_COMMAND 格式无效: {exc}") from exc
                 if not cmd_args:
                     raise ValueError("UPDATE_COMMAND 为空")
+                if self._is_missing_host_script_command(cmd_args):
+                    if self._has_host_updater():
+                        return await self._run_host_trigger_update(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            force=force,
+                            notify=_notify,
+                        )
+                    raise ValueError(
+                        "UPDATE_COMMAND 指向的宿主机脚本在当前容器内不存在（"
+                        f"{cmd_args[1] if len(cmd_args) > 1 else cmd_args[0]}）。\n"
+                        "请删除 .env 中的 UPDATE_COMMAND，并在宿主机运行一次："
+                        "bash /opt/Hentai-Telegram/scripts/setup_host_updater.sh"
+                    )
                 await sync_library_to_r2(self.store, self.s3_client)
                 await _notify("⏳ 正在执行自定义更新命令...")
                 cwd = self.repo_root if self.repo_root is not None else (find_repo_root() or Path.cwd())
@@ -135,9 +273,17 @@ class SelfUpdater:
 
             root = self.repo_root if self.repo_root is not None else find_repo_root()
             if root is None or not (root / ".git").exists():
+                if self._has_host_updater():
+                    return await self._run_host_trigger_update(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        force=force,
+                        notify=_notify,
+                    )
                 raise ValueError(
-                    "当前运行环境不包含 Git 仓库（例如 Docker 容器内），无法通过 Bot 直接拉取代码；"
-                    "请在宿主机执行 bash update.sh，或配置 UPDATE_COMMAND"
+                    "当前运行在容器环境中且未启用宿主机自动更新服务。\n"
+                    "请在宿主机执行一次：bash /opt/Hentai-Telegram/scripts/setup_host_updater.sh，"
+                    "或直接在宿主机运行 bash /opt/Hentai-Telegram/update.sh"
                 )
 
             if not shutil.which("git"):

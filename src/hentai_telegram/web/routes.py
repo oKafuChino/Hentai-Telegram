@@ -1274,6 +1274,9 @@ def _validate_pages(raw_pages: Any) -> list[dict[str, Any]]:
     return cleaned
 
 
+INSTALL_SCRIPT_PATH = Path(__file__).resolve().parent / "install_agent.sh"
+
+
 class WorkerApiHandlers:
     """Pull-based multi-node worker protocol handlers authenticated via Bearer token."""
 
@@ -1281,6 +1284,18 @@ class WorkerApiHandlers:
         self.settings = settings
         self.store = store
         self.s3_client = s3_client
+
+    async def install_script(self, request: web.Request) -> web.Response:
+        if not INSTALL_SCRIPT_PATH.is_file():
+            return web.Response(text="#!/bin/sh\necho 'install script missing' >&2\nexit 1\n", status=404)
+        content = INSTALL_SCRIPT_PATH.read_text(encoding="utf-8")
+        return web.Response(
+            text=content,
+            status=200,
+            content_type="text/x-shellscript",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     async def heartbeat(self, request: web.Request) -> web.Response:
         node = request[WORKER_NODE_KEY]

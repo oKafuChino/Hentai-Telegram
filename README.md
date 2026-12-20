@@ -243,7 +243,7 @@ python main.py --dir ./downloads/1001/01 --id 1001 --ch 1 --title "示例漫画 
 | `/logs` | 查看最近 100 条脱敏系统运行日志 |
 | `/backup` | 立即将当前所有漫画信息（元数据、章节与频道消息 ID）保存至 R2 存储（入库/删除/重发后也会自动同步；新环境空库启动时自动恢复） |
 | `/restore` | 从 R2 存储恢复漫画库信息（支持 `/restore overwrite` 覆盖本地记录） |
-| `/update` | 自动拉取最新 Git 代码并重启机器人（支持 `/update force` 强制更新或配置 `UPDATE_COMMAND`） |
+| `/update` | 自动更新并重启机器人（支持 `/update force`；Docker 部署在宿主机运行一次 `bash scripts/setup_host_updater.sh` 即可通过 Bot 触发宿主机 `update.sh`） |
 
 ---
 

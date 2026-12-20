@@ -21,7 +21,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-hentai_telegram = ["web/static/**/*", "web/static/*"]
+hentai_telegram = ["web/static/**/*", "web/static/*", "web/install_agent.sh"]
 
 [project.scripts]
 hentai-telegram = "hentai_telegram.main:main"

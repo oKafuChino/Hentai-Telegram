@@ -54,8 +54,18 @@ done
 echo '已备份配置和服务数据库。'
 
 read -r APP_UID APP_GID < <(python3 scripts/configure.py ids)
-"${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" data
+"${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" data data/app data/storage
 "${SUDO[@]}" chown "$APP_UID:$APP_GID" data
+new_commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+if [[ -n "$new_commit" ]]; then
+  printf '%s\n' "$new_commit" | "${SUDO[@]}" tee data/app/.app_commit >/dev/null
+  "${SUDO[@]}" chmod 644 data/app/.app_commit
+fi
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet hentai-telegram-updater.path 2>/dev/null; then
+  chmod +x scripts/host_update_runner.sh 2>/dev/null || true
+  "${SUDO[@]}" touch data/app/.host_updater_ready
+  "${SUDO[@]}" chmod 644 data/app/.host_updater_ready
+fi
 for directory in data/app data/storage; do
   "${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" "$directory"
   "${SUDO[@]}" chown -R "$APP_UID:$APP_GID" "$directory"

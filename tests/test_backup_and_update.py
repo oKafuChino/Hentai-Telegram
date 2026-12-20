@@ -314,8 +314,18 @@ class TestR2LibraryBackupAndUpdate(unittest.IsolatedAsyncioTestCase):
         no_git_dir = self.root / "docker_app"
         no_git_dir.mkdir()
         no_git_updater = SelfUpdater(self.store, repo_root=no_git_dir)
-        with self.assertRaisesRegex(ValueError, "bash update.sh"):
+        with self.assertRaisesRegex(ValueError, "setup_host_updater.sh"):
             await no_git_updater.run_update(chat_id=1001, force=True)
+
+        # 5b. Missing host script in UPDATE_COMMAND gives helpful Docker guidance
+        bad_cmd_updater = SelfUpdater(
+            self.store,
+            repo_root=no_git_dir,
+            data_dir=self.root,
+            update_command="bash /opt/Hentai-Telegram/update.sh",
+        )
+        with self.assertRaisesRegex(ValueError, "setup_host_updater.sh"):
+            await bad_cmd_updater.run_update(chat_id=1001, force=True)
 
         # 6. Custom UPDATE_COMMAND
         cmd_updater = SelfUpdater(self.store, repo_root=no_git_dir, update_command="echo updated ok", s3_client=self.s3)
@@ -324,6 +334,64 @@ class TestR2LibraryBackupAndUpdate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cmd_res["mode"], "command")
         self.assertEqual(cmd_res["output"], "updated ok")
         mock_cmd.assert_awaited_once()
+
+    async def test_updater_docker_host_trigger_flow(self):
+        import asyncio
+
+        no_git_dir = self.root / "docker_only"
+        no_git_dir.mkdir()
+        data_dir = self.root / "app_data"
+        data_dir.mkdir()
+        (data_dir / ".host_updater_ready").write_text("", encoding="utf-8")
+        (data_dir / ".app_commit").write_text("1111111", encoding="utf-8")
+
+        updater = SelfUpdater(
+            self.store,
+            repo_root=no_git_dir,
+            data_dir=data_dir,
+            # Even if stale UPDATE_COMMAND pointing to host update.sh remains in .env, host trigger still works
+            update_command="bash /opt/Hentai-Telegram/update.sh",
+            s3_client=self.s3,
+            host_pickup_timeout=0.6,
+            host_update_timeout=5.0,
+        )
+
+        # 1. Host watcher unresponsive -> cleans up request and pending_update_notify
+        with self.assertRaisesRegex(RuntimeError, "未响应"):
+            await updater.run_update(chat_id=1001, message_id=5, force=True)
+        self.assertFalse((data_dir / "update.request").exists())
+        self.assertEqual(self.store.get_setting("pending_update_notify"), "")
+
+        # 2. Host reports already up-to-date
+        async def simulate_host(payload: dict):
+            for _ in range(50):
+                if (data_dir / "update.request").is_file():
+                    (data_dir / "update.request").unlink(missing_ok=True)
+                    (data_dir / "update.status").write_text(json.dumps(payload), encoding="utf-8")
+                    return
+                await asyncio.sleep(0.05)
+
+        sim = asyncio.create_task(simulate_host({"ok": True, "updated": False, "message": "ok", "commit": "1111111"}))
+        res_same = await updater.run_update(chat_id=1001, message_id=6, force=True)
+        await sim
+        self.assertFalse(res_same["updated"])
+        self.assertEqual(res_same["new_commit"], "1111111")
+        self.assertEqual(self.store.get_setting("pending_update_notify"), "")
+
+        # 3. Host reports failure
+        sim_err = asyncio.create_task(simulate_host({"ok": False, "updated": False, "message": "git pull failed"}))
+        with self.assertRaisesRegex(RuntimeError, "git pull failed"):
+            await updater.run_update(chat_id=1001, message_id=7, force=True)
+        await sim_err
+        self.assertEqual(self.store.get_setting("pending_update_notify"), "")
+
+        # 4. Host reports success
+        sim_ok = asyncio.create_task(simulate_host({"ok": True, "updated": True, "message": "更新完成", "commit": "2222222"}))
+        res_ok = await updater.run_update(chat_id=1001, message_id=8, force=True)
+        await sim_ok
+        self.assertEqual(res_ok["mode"], "host_trigger")
+        self.assertEqual(res_ok["new_commit"], "2222222")
+        self.assertTrue(res_ok["updated"])
 
     async def test_bot_commands_backup_restore_update_and_menu(self):
         bot_menu = AsyncMock()

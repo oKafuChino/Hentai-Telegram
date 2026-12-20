@@ -363,6 +363,14 @@ class TestMultiNodeEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def test_admin_node_api_and_distributed_download_publish(self):
+        # 0. One-click install script is publicly served with no secrets
+        install_resp = await self.client.get("/worker/install.sh")
+        self.assertEqual(install_resp.status, 200)
+        self.assertIn("shellscript", install_resp.headers.get("Content-Type", ""))
+        script_body = await install_resp.text()
+        self.assertIn("hentai-telegram-agent", script_body)
+        self.assertNotIn(self.bot_token, script_body)
+
         # 1. Create remote node via Mini App admin API
         create_resp = await self.client.post(
             "/api/v1/nodes",
