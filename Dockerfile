@@ -13,7 +13,6 @@ COPY crates ./crates
 COPY agent-rs ./agent-rs
 COPY master-rs ./master-rs
 COPY src/hentai_telegram/web/install_agent.sh ./src/hentai_telegram/web/install_agent.sh
-COPY tests/fixtures/golden ./tests/fixtures/golden
 RUN cargo build --release --bin master-rs
 
 FROM alpine:3.20
