@@ -425,7 +425,7 @@ impl EHentaiProvider {
                     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
                     if parsed.scheme() == "https" && host == self.host {
                         if let Some(caps) = page_path_re().captures(parsed.path()) {
-                            if &caps[1] == gid {
+                            if caps[1] == gid {
                                 if let Ok(num) = caps[2].parse::<u32>() {
                                     if num >= 1 && (num as usize) <= count {
                                         pages.entry(num).or_insert_with(|| Page {

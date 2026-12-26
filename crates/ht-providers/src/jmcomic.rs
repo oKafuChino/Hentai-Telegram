@@ -239,7 +239,7 @@ pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Ve
     }
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let mut buf = ciphertext.to_vec();
-    for chunk in buf.chunks_exact_mut(16) {
+    for chunk in buf.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
     }
     let pad = *buf
@@ -1012,11 +1012,10 @@ impl JmProvider {
                 let next = current
                     .join(loc)
                     .map_err(|_| JobError::job("NETWORK", "JMComic 图片重定向地址无效", true))?;
-                let port_ok = match (next.scheme(), next.port()) {
-                    ("https", None | Some(443)) => true,
-                    ("http", None | Some(80)) => true,
-                    _ => false,
-                };
+                let port_ok = matches!(
+                    (next.scheme(), next.port()),
+                    ("https", None | Some(443)) | ("http", None | Some(80))
+                );
                 let host_ok = next.host_str().and_then(normalize_domain).is_some();
                 if !matches!(next.scheme(), "http" | "https")
                     || (current.scheme() == "https" && next.scheme() != "https")
@@ -1290,7 +1289,7 @@ mod tests {
         let mut buf = plaintext.to_vec();
         buf.resize(plaintext.len() + pad, pad as u8);
         let cipher = Aes256::new(GenericArray::from_slice(key));
-        for chunk in buf.chunks_exact_mut(16) {
+        for chunk in buf.as_chunks_mut::<16>().0 {
             cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
         }
         let encoded = BASE64_STANDARD.encode(&buf);
@@ -1348,7 +1347,7 @@ mod tests {
         let mut buf = plaintext.to_vec();
         buf.resize(plaintext.len() + pad, pad as u8);
         let cipher = Aes256::new(GenericArray::from_slice(key));
-        for chunk in buf.chunks_exact_mut(16) {
+        for chunk in buf.as_chunks_mut::<16>().0 {
             cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
         }
         let encoded = format!("\u{feff} {}\n", BASE64_STANDARD.encode(&buf));
