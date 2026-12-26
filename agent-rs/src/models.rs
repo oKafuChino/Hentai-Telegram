@@ -66,6 +66,8 @@ pub struct ClaimResponse {
     pub policy: ImagePolicy,
     #[serde(default = "default_storage")]
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub compress_on_master: bool,
     #[serde(default = "default_hb_interval")]
     pub heartbeat_interval: u64,
 }
@@ -121,6 +123,12 @@ pub struct PresignResponse {
     pub public_url: String,
     #[serde(default)]
     pub headers: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawUploadResponse {
+    #[serde(default)]
+    pub image_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

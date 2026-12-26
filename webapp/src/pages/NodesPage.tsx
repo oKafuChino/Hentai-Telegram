@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api/client";
-import { ConfirmModal, StatusBadge, formatDuration, sourceLabel, sourceShort } from "../components/common";
+import { ConfirmModal, StatusBadge, formatDuration, formatTimestamp, sourceLabel, sourceShort } from "../components/common";
 import { hapticLight, hapticNotify } from "../telegram";
-import type { NodeItem, NodesPayload, ProbesPayload } from "../types";
+import type { MultiStorageStatus, NodeItem, NodesPayload, ProbesPayload, StorageTarget } from "../types";
 
 const ALL_SOURCES = ["jmcomic", "exhentai", "ehentai", "nhentai"] as const;
 
@@ -18,6 +18,21 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
   const [probing, setProbing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
+
+  const [storageStatus, setStorageStatus] = useState<MultiStorageStatus | null>(null);
+  const [storageDraft, setStorageDraft] = useState<{
+    local_enabled: boolean;
+    cloud_enabled: boolean;
+    primary: StorageTarget;
+    backup_enabled: boolean;
+    backup_media: boolean;
+  } | null>(null);
+  const [savingStorage, setSavingStorage] = useState(false);
+  const [backingUpStorage, setBackingUpStorage] = useState(false);
+  const [showRestoreModal, setShowRestoreModal] = useState(false);
+  const [restoreTarget, setRestoreTarget] = useState<"auto" | "local" | "cloud">("auto");
+  const [restoreOverwrite, setRestoreOverwrite] = useState(false);
+  const [restoringStorage, setRestoringStorage] = useState(false);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newNodeName, setNewNodeName] = useState("");
@@ -110,9 +125,25 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
     }
   };
 
+  const loadStorage = async (silent = false, syncDraft = true) => {
+    try {
+      const res = await api.getStorage();
+      if (!mountedRef.current) return;
+      setStorageStatus(res);
+      if (syncDraft) {
+        setStorageDraft({ ...res.config });
+      }
+    } catch (err) {
+      if (mountedRef.current && !silent) {
+        onToast(err instanceof Error ? err.message : "加载存储配置失败");
+      }
+    }
+  };
+
   useEffect(() => {
     loadNodes();
     loadProbes(false);
+    loadStorage(true);
   }, []);
 
   useEffect(() => {
@@ -127,6 +158,70 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
     }, 5000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const handleSaveStorage = async () => {
+    if (!storageDraft) return;
+    hapticLight();
+    setSavingStorage(true);
+    try {
+      const res = await api.updateStorage(storageDraft);
+      setStorageStatus(res);
+      setStorageDraft({ ...res.config });
+      hapticNotify("success");
+      onToast(
+        res.effective_backup
+          ? `已保存：主用${res.effective_primary === "local" ? "本地存储" : "云端对象存储"}，备用${
+              res.effective_backup === "local" ? "本地存储" : "云端对象存储"
+            }`
+          : `已保存：仅使用${res.effective_primary === "local" ? "本地存储" : "云端对象存储"}`,
+      );
+      loadProbes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "保存存储配置失败");
+    } finally {
+      setSavingStorage(false);
+    }
+  };
+
+  const handleBackupStorage = async () => {
+    hapticLight();
+    setBackingUpStorage(true);
+    try {
+      const res = await api.backupR2();
+      hapticNotify("success");
+      const summary = Array.isArray(res.results) && res.results.length > 0
+        ? res.results
+            .map((r) => `${r.target === "cloud" ? "云端" : "本地"}${r.ok ? "✓" : "✗"}`)
+            .join(" / ")
+        : res.key;
+      onToast(`备份完成：${res.manga_count} 本（${summary}）`);
+      loadStorage(true, false);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "备份失败");
+    } finally {
+      setBackingUpStorage(false);
+    }
+  };
+
+  const handleRestoreStorage = async () => {
+    hapticLight();
+    setRestoringStorage(true);
+    try {
+      const res = await api.restoreLibrary({ target: restoreTarget, overwrite: restoreOverwrite });
+      hapticNotify("success");
+      setShowRestoreModal(false);
+      const srcLabel = res.source_target === "local" ? "本地存储" : "云端对象存储";
+      const fb = res.fallback_used ? "（已自动回退备用库）" : "";
+      onToast(`从${srcLabel}恢复 ${res.imported_manga} 本（跳过 ${res.skipped_manga} 本）${fb}`);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "恢复失败");
+    } finally {
+      setRestoringStorage(false);
+    }
+  };
 
   const copyText = async (text: string, successMsg: string) => {
     try {
@@ -600,6 +695,204 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
         })
       )}
 
+      {storageStatus && storageDraft && (
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">多库共用与存储策略</h2>
+            <span
+              class={`badge ${
+                storageStatus.mode === "dual"
+                  ? "badge-ok"
+                  : storageStatus.mode === "cloud"
+                    ? "badge-info"
+                    : "badge-muted"
+              }`}
+            >
+              {storageStatus.mode === "dual"
+                ? "双库共用"
+                : storageStatus.mode === "cloud"
+                  ? "单库·云端"
+                  : "单库·本地"}
+            </span>
+          </div>
+
+          <div class="list-item">
+            <div class="row-between wrap" style={{ marginBottom: "8px" }}>
+              <div>
+                <strong>启用本地存储</strong>
+                <div class="top-sub">
+                  {storageStatus.local?.backup_exists
+                    ? `备份已生成（${Math.round((storageStatus.local.backup_size_bytes || 0) / 1024)} KB · ${formatTimestamp(
+                        storageStatus.local.backup_updated_at || 0,
+                      )}）`
+                    : "本地备份文件尚未生成"}
+                </div>
+              </div>
+              <label class="row" style={{ gap: "6px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={storageDraft.local_enabled}
+                  disabled={!storageStatus.local_available || (!storageDraft.cloud_enabled && storageDraft.local_enabled)}
+                  onChange={(e) => {
+                    const checked = (e.target as HTMLInputElement).checked;
+                    setStorageDraft((prev) => {
+                      if (!prev) return prev;
+                      const nextPrimary = !checked && prev.primary === "local" ? "cloud" : prev.primary;
+                      return { ...prev, local_enabled: checked, primary: nextPrimary };
+                    });
+                  }}
+                />
+                <span class="top-sub">
+                  {storageDraft.local_enabled
+                    ? storageDraft.primary === "local"
+                      ? "主用"
+                      : storageDraft.backup_enabled && storageDraft.cloud_enabled
+                        ? "备用备份"
+                        : "已启用"
+                    : "已禁用"}
+                </span>
+              </label>
+            </div>
+            {storageStatus.local?.public_url ? (
+              <div class="top-sub mono truncate">公网图片地址：{storageStatus.local.public_url}</div>
+            ) : (
+              <div class="top-sub">未配置公网图片地址（主用本地时，Telegraph 图片会自动回退云端或 Catbox）</div>
+            )}
+          </div>
+
+          <div class="list-item">
+            <div class="row-between wrap">
+              <div>
+                <strong>启用云端对象存储 (S3 / R2 / B2)</strong>
+                <div class="top-sub">
+                  {storageStatus.cloud_available && storageStatus.cloud
+                    ? `Bucket: ${storageStatus.cloud.bucket} (${storageStatus.cloud.region})`
+                    : "未配置 S3/R2 环境变量"}
+                </div>
+              </div>
+              <label class="row" style={{ gap: "6px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={storageDraft.cloud_enabled}
+                  disabled={!storageStatus.cloud_available || (!storageDraft.local_enabled && storageDraft.cloud_enabled)}
+                  onChange={(e) => {
+                    const checked = (e.target as HTMLInputElement).checked;
+                    setStorageDraft((prev) => {
+                      if (!prev) return prev;
+                      const nextPrimary = !checked && prev.primary === "cloud" ? "local" : prev.primary;
+                      return { ...prev, cloud_enabled: checked, primary: nextPrimary };
+                    });
+                  }}
+                />
+                <span class="top-sub">
+                  {!storageStatus.cloud_available
+                    ? "未配置"
+                    : storageDraft.cloud_enabled
+                      ? storageDraft.primary === "cloud"
+                        ? "主用"
+                        : storageDraft.backup_enabled && storageDraft.local_enabled
+                          ? "备用备份"
+                          : "已启用"
+                      : "已禁用"}
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div class="list-item">
+            <div class="row-between wrap" style={{ gap: "8px" }}>
+              <div>
+                <strong>主要使用对象</strong>
+                <div class="top-sub">另一个已启用的存储库将自动作为备用备份方式</div>
+              </div>
+              <div class="segmented">
+                <button
+                  type="button"
+                  class={storageDraft.primary === "local" ? "active" : ""}
+                  disabled={!storageDraft.local_enabled}
+                  onClick={() =>
+                    setStorageDraft((prev) => (prev ? { ...prev, primary: "local" } : prev))
+                  }
+                >
+                  本地存储
+                </button>
+                <button
+                  type="button"
+                  class={storageDraft.primary === "cloud" ? "active" : ""}
+                  disabled={!storageDraft.cloud_enabled || !storageStatus.cloud_available}
+                  onClick={() =>
+                    setStorageDraft((prev) => (prev ? { ...prev, primary: "cloud" } : prev))
+                  }
+                >
+                  云端对象存储
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="list-item">
+            <label class="row-between wrap" style={{ gap: "8px", cursor: "pointer", marginBottom: "8px" }}>
+              <div>
+                <strong>元数据自动备份至备用库</strong>
+                <div class="top-sub">入库、编辑或删除后自动同步 library.json 至主库和备用库</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={storageDraft.backup_enabled}
+                onChange={(e) =>
+                  setStorageDraft((prev) =>
+                    prev ? { ...prev, backup_enabled: (e.target as HTMLInputElement).checked } : prev,
+                  )
+                }
+              />
+            </label>
+            <label class="row-between wrap" style={{ gap: "8px", cursor: "pointer" }}>
+              <div>
+                <strong>图片文件同步备份至备用库</strong>
+                <div class="top-sub">开启后下载的新图片同时保存至主库和备用库（占用额外磁盘或流量）</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={storageDraft.backup_media}
+                onChange={(e) =>
+                  setStorageDraft((prev) =>
+                    prev ? { ...prev, backup_media: (e.target as HTMLInputElement).checked } : prev,
+                  )
+                }
+              />
+            </label>
+          </div>
+
+          <div class="row wrap" style={{ marginTop: "10px", gap: "8px" }}>
+            <button
+              class="btn btn-primary btn-sm"
+              disabled={savingStorage}
+              onClick={handleSaveStorage}
+            >
+              {savingStorage ? "保存中..." : "保存存储策略"}
+            </button>
+            <button
+              class="btn btn-sm"
+              disabled={backingUpStorage}
+              onClick={handleBackupStorage}
+            >
+              {backingUpStorage ? "备份中..." : "立即备份漫画库"}
+            </button>
+            <button
+              class="btn btn-sm"
+              onClick={() => {
+                hapticLight();
+                setRestoreTarget("auto");
+                setRestoreOverwrite(false);
+                setShowRestoreModal(true);
+              }}
+            >
+              从备份恢复
+            </button>
+          </div>
+        </div>
+      )}
+
       <div class="card">
         <div class="card-header">
           <h2 class="card-title">外部依赖与图源状态</h2>
@@ -634,17 +927,38 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
             <div class="list-item">
               <div class="row-between wrap">
                 <div>
-                  <strong>图片存储 ({probes.storage.mode === "s3" ? "R2 / S3 预签名直传" : "Catbox 回退"})</strong>
+                  <strong>
+                    存储库 (
+                    {probes.storage.mode === "dual"
+                      ? `双库共用 · 主${probes.storage.primary === "local" ? "本地" : "云端"}`
+                      : probes.storage.mode === "s3"
+                        ? "R2 / S3 云端"
+                        : probes.storage.mode === "local"
+                          ? "本地存储"
+                          : "Catbox 回退"}
+                    )
+                  </strong>
                   <div class="top-sub">
-                    {probes.storage.mode === "s3"
-                      ? probes.storage.ok
-                        ? `Bucket: ${probes.storage.bucket} (${probes.storage.region})`
-                        : probes.storage.error
-                      : "未配置 S3/R2，当前使用 Catbox"}
+                    {probes.storage.local && (
+                      <div>
+                        本地：{probes.storage.local.ok ? "可写正常" : probes.storage.local.error || "异常"}
+                        {probes.storage.local.latency_ms != null ? ` (${probes.storage.local.latency_ms}ms)` : ""}
+                      </div>
+                    )}
+                    {probes.storage.cloud ? (
+                      <div>
+                        云端：
+                        {probes.storage.cloud.ok
+                          ? `Bucket ${probes.storage.cloud.bucket} (${probes.storage.cloud.region})`
+                          : probes.storage.cloud.error || "异常"}
+                        {probes.storage.cloud.latency_ms != null ? ` (${probes.storage.cloud.latency_ms}ms)` : ""}
+                      </div>
+                    ) : probes.storage.mode === "catbox" ? (
+                      "未配置 S3/R2，当前使用 Catbox"
+                    ) : null}
                   </div>
                 </div>
                 <div class="row">
-                  {probes.storage.latency_ms != null && <span class="top-sub mono">{probes.storage.latency_ms}ms</span>}
                   <span class={`badge ${probes.storage.ok ? "badge-ok" : "badge-danger"}`}>
                     {probes.storage.ok ? "正常" : "异常"}
                   </span>
@@ -957,6 +1271,55 @@ export function NodesPage({ onToast }: { onToast: (msg: string) => void }) {
           onConfirm={handleRotateToken}
           onCancel={() => setConfirmRotateNode(null)}
         />
+      )}
+
+      {showRestoreModal && (
+        <div class="modal-backdrop" onClick={() => !restoringStorage && setShowRestoreModal(false)}>
+          <div class="sheet" style={{ maxWidth: "460px" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 8px", fontSize: "16px" }}>从备份恢复漫画库</h3>
+            <p style={{ margin: "0 0 10px", color: "var(--hint)", fontSize: "12px" }}>
+              选择「自动」时优先从当前主要使用对象读取备份；若主库不可用或无备份，将自动回退到备用库恢复。
+            </p>
+            <div style={{ marginBottom: "12px" }}>
+              <div class="top-sub" style={{ marginBottom: "6px" }}>恢复来源：</div>
+              <div class="segmented">
+                {(
+                  [
+                    { id: "auto", label: "自动(主用优先)" },
+                    { id: "local", label: "本地存储" },
+                    { id: "cloud", label: "云端对象存储" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    class={restoreTarget === opt.id ? "active" : ""}
+                    onClick={() => setRestoreTarget(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <label class="row" style={{ gap: "8px", marginBottom: "14px", fontSize: "13px", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={restoreOverwrite}
+                disabled={restoringStorage}
+                onChange={(e) => setRestoreOverwrite((e.target as HTMLInputElement).checked)}
+              />
+              <span>覆盖本地已存在的漫画记录（进行中的任务会自动跳过）</span>
+            </label>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button class="btn" disabled={restoringStorage} onClick={() => setShowRestoreModal(false)}>
+                取消
+              </button>
+              <button class="btn btn-primary" disabled={restoringStorage} onClick={handleRestoreStorage}>
+                {restoringStorage ? "恢复中..." : "开始恢复"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {confirmDeleteNode && (

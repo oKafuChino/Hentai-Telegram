@@ -14,13 +14,22 @@ fn control_chars_re() -> &'static Regex {
 
 fn sanitize_excel(val: &str) -> String {
     let cleaned = control_chars_re().replace_all(val, "");
-    let chars: Vec<char> = cleaned.chars().collect();
+    let neutralized = if cleaned
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    {
+        format!("'{cleaned}")
+    } else {
+        cleaned.into_owned()
+    };
+    let chars: Vec<char> = neutralized.chars().collect();
     if chars.len() > 32000 {
         let mut s: String = chars[..31999].iter().collect();
         s.push('…');
         s
     } else {
-        cleaned.into_owned()
+        neutralized
     }
 }
 

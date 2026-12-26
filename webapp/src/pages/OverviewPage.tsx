@@ -74,7 +74,12 @@ export function OverviewPage({
     try {
       const res = await api.backupR2();
       hapticNotify("success");
-      onToast(`R2 备份完成：${res.manga_count} 本漫画`);
+      const summary = Array.isArray(res.results) && res.results.length > 0
+        ? res.results
+            .map((r) => `${r.target === "cloud" ? "云端" : "本地"}${r.ok ? "✓" : "✗"}`)
+            .join(" / ")
+        : res.key;
+      onToast(`漫画库备份完成：${res.manga_count} 本（${summary}）`);
     } catch (err) {
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "备份失败");
@@ -253,9 +258,15 @@ export function OverviewPage({
           </div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">图床与频道</div>
-          <div class="kpi-value" style={{ fontSize: "16px", paddingTop: "3px" }}>
-            {me.r2_configured ? "R2 / S3" : "Catbox"}
+          <div class="kpi-label">存储与频道</div>
+          <div class="kpi-value" style={{ fontSize: "15px", paddingTop: "3px" }}>
+            {me.storage_mode === "dual"
+              ? `双库·主${me.storage_primary === "local" ? "本地" : "云端"}`
+              : me.storage_primary === "local"
+                ? "本地存储"
+                : me.r2_configured
+                  ? "R2 / S3"
+                  : "Catbox"}
           </div>
           <div class="kpi-sub truncate">{me.channel_id || "未配置发布频道"}</div>
         </div>
@@ -311,8 +322,12 @@ export function OverviewPage({
           <h2 class="card-title">快捷运维</h2>
         </div>
         <div class="row wrap">
-          <button class="btn btn-sm" disabled={!me.r2_configured || busyAction !== null} onClick={handleBackup}>
-            {busyAction === "backup" ? "备份中..." : "立即 R2 备份"}
+          <button
+            class="btn btn-sm"
+            disabled={(!me.r2_configured && !me.local_storage_enabled) || busyAction !== null}
+            onClick={handleBackup}
+          >
+            {busyAction === "backup" ? "备份中..." : "立即备份漫画库"}
           </button>
           <button class="btn btn-sm" disabled={busyAction !== null} onClick={handleProbeChannel}>
             {busyAction === "channel" ? "探测中..." : "校验频道权限"}

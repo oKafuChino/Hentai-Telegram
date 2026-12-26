@@ -8,7 +8,7 @@ use ht_db::{
     ChapterPatch, Db, MangaPatch, MangaWithDetails, TaskPatch, TaskRow, TERMINAL_STATUSES,
 };
 use ht_providers::SourceProvider;
-use ht_storage::{LibrarySyncer, S3Client};
+use ht_storage::{LibrarySyncer, S3Client, StorageTarget};
 use ht_telegraph::{is_valid_telegraph_url, IndexChapterLink, TelegraphClient};
 use ht_tg_api::publisher::normalize_chat_target;
 use ht_tg_api::{ChannelPublisher, PublishChapterRef, TgClient};
@@ -31,6 +31,20 @@ fn task_id_hex_re() -> &'static Regex {
 fn prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)^(eh|ex|nh)([1-9][0-9]{0,15})$").unwrap())
+}
+
+struct BusyGuard<'a> {
+    set: &'a Mutex<HashSet<(String, String)>>,
+    key: (String, String),
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,15 +153,52 @@ impl TaskService {
             return Err(JobError::validation("正在清空漫画库，请稍后重试"));
         }
         let key = (source.to_string(), source_id.to_string());
-        if self.deleting.lock().unwrap().contains(&key) {
+        let del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
+        let rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        if del_guard.contains(&key) {
             return Err(JobError::validation("该漫画正在删除，请稍后重试"));
         }
-        if self.republishing.lock().unwrap().contains(&key) {
+        if rep_guard.contains(&key) {
             return Err(JobError::validation(
                 "该漫画正在重新生成 Telegraph 页面，请稍后重试",
             ));
         }
         Ok(())
+    }
+
+    fn acquire_busy_guard(
+        &self,
+        source: &str,
+        source_id: &str,
+        for_republish: bool,
+    ) -> Result<BusyGuard<'_>, JobError> {
+        if self.deleting_all.load(Ordering::SeqCst) {
+            return Err(JobError::validation("正在清空漫画库，请稍后重试"));
+        }
+        let key = (source.to_string(), source_id.to_string());
+        let mut del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        if del_guard.contains(&key) {
+            return Err(JobError::validation("该漫画正在删除，请稍后重试"));
+        }
+        if rep_guard.contains(&key) {
+            return Err(JobError::validation(
+                "该漫画正在重新生成 Telegraph 页面，请稍后重试",
+            ));
+        }
+        if for_republish {
+            rep_guard.insert(key.clone());
+            Ok(BusyGuard {
+                set: &self.republishing,
+                key,
+            })
+        } else {
+            del_guard.insert(key.clone());
+            Ok(BusyGuard {
+                set: &self.deleting,
+                key,
+            })
+        }
     }
 
     fn parse_target(&self, reference: &str) -> Result<(String, String), JobError> {
@@ -311,39 +362,53 @@ impl TaskService {
         self.db.list_manga_with_details()
     }
 
-    pub async fn backup_library_to_r2(&self, user_id: i64) -> Result<Value, JobError> {
+    pub async fn backup_library(&self, user_id: i64) -> Result<Value, JobError> {
         self.users
             .require_admin(user_id)
             .map_err(JobError::validation)?;
-        let s3 = self
-            .s3
-            .as_ref()
-            .filter(|c| c.is_configured())
-            .ok_or_else(|| JobError::validation("未配置 S3 / R2 对象存储，无法保存漫画库信息"))?;
-        let payload = self.db.export_library()?;
-        let key = s3.library_backup_key();
-        let url = s3.upload_json(&key, &payload).await?;
-        Ok(serde_json::json!({
-            "key": key,
-            "url": url,
-            "manga_count": payload["manga_count"],
-            "exported_at": payload["exported_at"],
-        }))
+        if !self.syncer.storage().is_any_enabled() {
+            return Err(JobError::validation(
+                "未启用任何可用存储库（本地或 S3/R2），无法备份漫画库信息",
+            ));
+        }
+        let result = self
+            .syncer
+            .sync_library(&self.db)
+            .await
+            .ok_or_else(|| JobError::job("BACKUP_FAILED", "导出或备份漫画库失败", true))?;
+        if !result.ok {
+            let errs: Vec<String> = result
+                .results
+                .iter()
+                .filter_map(|r| {
+                    r.error
+                        .as_ref()
+                        .map(|e| format!("{}: {e}", r.target.display_name()))
+                })
+                .collect();
+            return Err(JobError::job(
+                "BACKUP_FAILED",
+                format!("所有存储库备份均失败: {}", errs.join("；")),
+                true,
+            ));
+        }
+        serde_json::to_value(&result)
+            .map_err(|e| JobError::job("BACKUP_FAILED", format!("序列化备份结果失败: {e}"), false))
     }
 
-    pub async fn restore_library_from_r2(
+    pub async fn backup_library_to_r2(&self, user_id: i64) -> Result<Value, JobError> {
+        self.backup_library(user_id).await
+    }
+
+    pub async fn restore_library(
         &self,
         user_id: i64,
         overwrite: bool,
+        preferred: Option<StorageTarget>,
     ) -> Result<Value, JobError> {
         self.users
             .require_admin(user_id)
             .map_err(JobError::validation)?;
-        let s3 = self
-            .s3
-            .as_ref()
-            .filter(|c| c.is_configured())
-            .ok_or_else(|| JobError::validation("未配置 S3 / R2 对象存储，无法从 R2 恢复"))?;
         if self.deleting_all.load(Ordering::SeqCst)
             || !self.deleting.lock().unwrap().is_empty()
             || !self.republishing.lock().unwrap().is_empty()
@@ -352,25 +417,20 @@ impl TaskService {
                 "当前有删除或重新生成操作正在进行，请稍后重试",
             ));
         }
-        let key = s3.library_backup_key();
-        let payload = s3
-            .download_json(&key)
-            .await?
-            .ok_or_else(|| JobError::validation(format!("R2 存储中未找到漫画库备份：{key}")))?;
-        let manga_count = payload
-            .get("mangas")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let stats = self.db.import_library(&payload, overwrite)?;
-        Ok(serde_json::json!({
-            "key": key,
-            "manga_count": manga_count,
-            "imported_manga": stats.imported_manga,
-            "skipped_manga": stats.skipped_manga,
-            "imported_chapters": stats.imported_chapters,
-            "imported_tasks": stats.imported_tasks,
-        }))
+        let result = self
+            .syncer
+            .restore_library(&self.db, overwrite, preferred)
+            .await?;
+        serde_json::to_value(&result)
+            .map_err(|e| JobError::job("RESTORE_FAILED", format!("序列化恢复结果失败: {e}"), false))
+    }
+
+    pub async fn restore_library_from_r2(
+        &self,
+        user_id: i64,
+        overwrite: bool,
+    ) -> Result<Value, JobError> {
+        self.restore_library(user_id, overwrite, None).await
     }
 
     pub async fn delete(
@@ -410,14 +470,11 @@ impl TaskService {
         }
 
         let (source, source_id) = self.parse_target(reference)?;
-        self.ensure_not_busy(&source, &source_id)?;
-        let key = (source.clone(), source_id.clone());
-        self.deleting.lock().unwrap().insert(key.clone());
+        let _busy = self.acquire_busy_guard(&source, &source_id, false)?;
         let res = self
             .delete_manga_inner(&source, &source_id, tg, channel_id)
-            .await;
-        self.deleting.lock().unwrap().remove(&key);
-        let res = res?;
+            .await?;
+        drop(_busy);
         if res.found_in_db {
             self.syncer.sync_to_r2(&self.db).await;
         }
@@ -504,7 +561,14 @@ impl TaskService {
         let task_ids: Vec<String> = info
             .map(|m| m.tasks.iter().map(|t| t.id.clone()).collect())
             .unwrap_or_default();
-        let deleted_local = delete_local_cache(&self.storage_root, source, source_id, &task_ids);
+        let mut deleted_local =
+            delete_local_cache(&self.storage_root, source, source_id, &task_ids);
+        if let Some(local) = self.syncer.storage().local() {
+            deleted_local += local
+                .delete_manga_objects(&manga_storage_id(source, source_id))
+                .await
+                .unwrap_or(0);
+        }
         let (del_chs, del_tasks) = info
             .map(|m| (m.chapters.len(), m.tasks.len()))
             .unwrap_or((0, 0));
@@ -630,23 +694,18 @@ impl TaskService {
             ));
         }
         let (source, source_id) = self.parse_target(reference)?;
-        self.ensure_not_busy(&source, &source_id)?;
-        let key = (source.clone(), source_id.clone());
-        self.republishing.lock().unwrap().insert(key.clone());
+        let _busy = self.acquire_busy_guard(&source, &source_id, true)?;
 
-        let result = self
-            .republish_inner(
-                &source,
-                &source_id,
-                tgc,
-                publisher,
-                publish_delay,
-                chat_id,
-                on_progress,
-            )
-            .await;
-        self.republishing.lock().unwrap().remove(&key);
-        result
+        self.republish_inner(
+            &source,
+            &source_id,
+            tgc,
+            publisher,
+            publish_delay,
+            chat_id,
+            on_progress,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -711,7 +770,7 @@ impl TaskService {
 
         let disp = manga_display_id(source, source_id);
         on_progress(&format!(
-            "⏳ 正在从现有 Telegraph 页面读取 <code>{disp}</code> 图片..."
+            "⏳ 正在从现有 Telegraph 页面读取 {disp} 图片..."
         ));
         let mut ch_images = Vec::with_capacity(ch_old_urls.len());
         for (ch, urls) in ch_old_urls {
@@ -733,7 +792,7 @@ impl TaskService {
         }
 
         on_progress(&format!(
-            "⏳ 正在重新生成 <code>{disp}</code> 的 Telegraph 页面（共 {} 话）...",
+            "⏳ 正在重新生成 {disp} 的 Telegraph 页面（共 {} 话）...",
             ch_images.len()
         ));
 

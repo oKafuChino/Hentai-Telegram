@@ -13,6 +13,7 @@ use ht_core::security::{html_escape, redact_secrets, UserService};
 use ht_core::{manga_display_id, JobError, GALLERY_SOURCES};
 use ht_db::Db;
 use ht_service::{Diagnostics, SelfUpdater, TaskService};
+use ht_storage::{StorageConfigPatch, StorageTarget};
 use ht_tg_api::client::{TgCallbackQuery, TgMessage};
 use ht_tg_api::{
     channel_post_link, ChannelPublisher, InlineKeyboardButton, InlineKeyboardMarkup, TgClient,
@@ -320,6 +321,7 @@ impl BotRunner {
                 )
                 .await;
             }
+            "/storage" => self.cmd_storage(chat_id, user_id, &arg).await,
             "/backup" => self.cmd_backup(chat_id, user_id).await,
             "/restore" => self.cmd_restore(chat_id, user_id, &arg).await,
             "/update" => self.cmd_update(chat_id, &arg).await,
@@ -364,7 +366,7 @@ impl BotRunner {
             • <code>/del &lt;ID或链接&gt;</code>：删除指定漫画\n\
             • <code>/tasks</code> / <code>/cancel</code> / <code>/retry</code>\n\
             • <code>/channel</code> / <code>/status</code> / <code>/nodes</code> / <code>/logs</code>\n\
-            • <code>/backup</code> / <code>/restore</code> / <code>/update</code>\n\
+            • <code>/storage</code> / <code>/backup</code> / <code>/restore</code> / <code>/update</code>\n\
             • <code>/list</code> / <code>/delall</code>\n\n\
             💡 <b>提示</b>：私聊直接发送漫画 ID 或链接（支持多行批量粘贴）即可自动入队！";
         let m = miniapp_button(&self.miniapp_url, "🖥 打开管理面板");
@@ -435,7 +437,11 @@ impl BotRunner {
                     "✅ <b>频道检查正常</b>\n\n• 频道名称：{}\n• 频道 ID：<code>{}</code>\n• 用户名：@{}\n• 发布权限：已具备管理员发帖权限\n• 删帖权限：{del_perm}",
                     html_escape(&info.title),
                     info.id,
-                    if info.username.is_empty() { "私有频道" } else { &info.username }
+                    if info.username.is_empty() {
+                        "私有频道".to_string()
+                    } else {
+                        html_escape(&info.username)
+                    }
                 )
             }
             Err(e) => format!(
@@ -449,19 +455,220 @@ impl BotRunner {
             .await;
     }
 
+    async fn cmd_storage(&self, chat_id: i64, user_id: i64, arg: &str) {
+        if let Err(e) = self.users.require_admin(user_id) {
+            self.send_html(chat_id, &format!("❌ {}", html_escape(&e)), None)
+                .await;
+            return;
+        }
+        let tokens: Vec<String> = arg
+            .split_whitespace()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if tokens.len() >= 2 {
+            let mut patch = StorageConfigPatch::default();
+            let parse_toggle = |v: &str| -> Option<bool> {
+                match v {
+                    "on" | "true" | "1" | "enable" | "yes" | "开" | "开启" => Some(true),
+                    "off" | "false" | "0" | "disable" | "no" | "关" | "关闭" => Some(false),
+                    _ => None,
+                }
+            };
+            match tokens[0].as_str() {
+                "primary" | "main" | "主" => {
+                    patch.primary = Some(tokens[1].clone());
+                }
+                "local" | "本地" => match parse_toggle(&tokens[1]) {
+                    Some(v) => patch.local_enabled = Some(v),
+                    None => {
+                        self.send_html(chat_id, "用法：<code>/storage local on|off</code>", None)
+                            .await;
+                        return;
+                    }
+                },
+                "cloud" | "s3" | "r2" | "云端" => match parse_toggle(&tokens[1]) {
+                    Some(v) => patch.cloud_enabled = Some(v),
+                    None => {
+                        self.send_html(chat_id, "用法：<code>/storage cloud on|off</code>", None)
+                            .await;
+                        return;
+                    }
+                },
+                "backup" | "备份" => match parse_toggle(&tokens[1]) {
+                    Some(v) => patch.backup_enabled = Some(v),
+                    None => {
+                        self.send_html(chat_id, "用法：<code>/storage backup on|off</code>", None)
+                            .await;
+                        return;
+                    }
+                },
+                "media" | "图片备份" => match parse_toggle(&tokens[1]) {
+                    Some(v) => patch.backup_media = Some(v),
+                    None => {
+                        self.send_html(chat_id, "用法：<code>/storage media on|off</code>", None)
+                            .await;
+                        return;
+                    }
+                },
+                _ => {
+                    self.send_html(
+                        chat_id,
+                        "用法：\n• <code>/storage</code> 查看当前多库配置\n• <code>/storage primary local|cloud</code> 设置主要使用对象\n• <code>/storage local on|off</code> 启停本地存储\n• <code>/storage cloud on|off</code> 启停云端对象存储\n• <code>/storage backup on|off</code> 启停备用库元数据备份\n• <code>/storage media on|off</code> 启停备用库图片备份",
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            if let Err(e) = self
+                .service
+                .syncer
+                .storage()
+                .update_config(patch, Some(&self.db))
+            {
+                self.send_html(
+                    chat_id,
+                    &format!(
+                        "❌ <b>修改存储配置失败</b>\n原因：{}",
+                        html_escape(&e.to_string())
+                    ),
+                    None,
+                )
+                .await;
+                return;
+            }
+        }
+
+        let st = self.service.syncer.storage().status();
+        let mode_label = match st.mode.as_str() {
+            "dual" => "双库共用（主备自动备份）",
+            "cloud" => "仅云端对象存储",
+            _ => "仅本地存储",
+        };
+        let backup_label = st
+            .effective_backup
+            .map(|b| b.display_name())
+            .unwrap_or("无（未开启或仅启用单库）");
+        let local_bak = st
+            .local
+            .as_ref()
+            .map(|l| {
+                if l.backup_exists {
+                    format!("已生成（{} 字节）", l.backup_size_bytes.unwrap_or(0))
+                } else {
+                    "尚未生成".to_string()
+                }
+            })
+            .unwrap_or_else(|| "不可用".to_string());
+        let local_url = st
+            .local
+            .as_ref()
+            .map(|l| {
+                if l.public_url.is_empty() {
+                    "未配置（主用本地时图片将回退云端/Catbox URL）"
+                } else {
+                    l.public_url.as_str()
+                }
+            })
+            .unwrap_or("不可用");
+        let cloud_detail = if let Some(ref c) = st.cloud {
+            format!(
+                "已配置（Bucket: {} / {}）",
+                html_escape(&c.bucket),
+                html_escape(&c.region)
+            )
+        } else {
+            "未配置环境变量".to_string()
+        };
+
+        let text = format!(
+            "🗄 <b>多库共用与存储策略</b>\n\n\
+             • <b>运行模式</b>：{mode_label}\n\
+             • <b>主要使用对象</b>：{}\n\
+             • <b>备用备份对象</b>：{backup_label}\n\
+             • <b>元数据备份至备用库</b>：{}\n\
+             • <b>图片同步备份至备用库</b>：{}\n\n\
+             <b>本地存储</b>：{}\n\
+             • 备份状态：{local_bak}\n\
+             • 公网图片地址：<code>{}</code>\n\n\
+             <b>云端对象存储</b>：{}\n\
+             • 存储桶：{cloud_detail}\n\n\
+             <b>切换指令</b>：\n\
+             • <code>/storage primary local</code> 或 <code>cloud</code>\n\
+             • <code>/storage local on|off</code> / <code>cloud on|off</code>\n\
+             • <code>/storage backup on|off</code> / <code>media on|off</code>",
+            st.effective_primary.display_name(),
+            if st.config.backup_enabled {
+                "开启"
+            } else {
+                "关闭"
+            },
+            if st.config.backup_media {
+                "开启"
+            } else {
+                "关闭"
+            },
+            if st.config.local_enabled {
+                "已启用"
+            } else {
+                "已禁用"
+            },
+            html_escape(local_url),
+            if st.config.cloud_enabled {
+                "已启用"
+            } else {
+                "已禁用"
+            },
+        );
+        self.send_html(chat_id, &text, None).await;
+    }
+
     async fn cmd_backup(&self, chat_id: i64, user_id: i64) {
         let Some(mid) = self
-            .send_html(chat_id, "⏳ 正在将当前所有漫画信息备份到 R2 存储...", None)
+            .send_html(
+                chat_id,
+                "⏳ 正在将当前所有漫画信息备份到已启用的存储库...",
+                None,
+            )
             .await
         else {
             return;
         };
-        let text = match self.service.backup_library_to_r2(user_id).await {
-            Ok(v) => format!(
-                "✅ <b>漫画库已备份至 R2</b>\n\n• <b>漫画数量</b>：{} 本\n• <b>存储路径</b>：<code>{}</code>",
-                v["manga_count"],
-                html_escape(v["key"].as_str().unwrap_or(""))
-            ),
+        let text = match self.service.backup_library(user_id).await {
+            Ok(v) => {
+                let mut lines = vec![
+                    "✅ <b>漫画库备份完成</b>\n".to_string(),
+                    format!("• <b>漫画数量</b>：{} 本", v["manga_count"]),
+                ];
+                if let Some(arr) = v.get("results").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        let target = match item.get("target").and_then(|x| x.as_str()) {
+                            Some("cloud") => "云端对象存储 (S3/R2)",
+                            _ => "本地存储",
+                        };
+                        let role = if item.get("role").and_then(|x| x.as_str()) == Some("primary") {
+                            "主用"
+                        } else {
+                            "备用备份"
+                        };
+                        let ok = item.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        if ok {
+                            let loc = item.get("location").and_then(|x| x.as_str()).unwrap_or("");
+                            lines.push(format!(
+                                "• <b>{target}（{role}）</b>：✅ <code>{}</code>",
+                                html_escape(loc)
+                            ));
+                        } else {
+                            let err = item.get("error").and_then(|x| x.as_str()).unwrap_or("失败");
+                            lines.push(format!(
+                                "• <b>{target}（{role}）</b>：❌ {}",
+                                html_escape(err)
+                            ));
+                        }
+                    }
+                }
+                lines.join("\n")
+            }
             Err(e) => format!("❌ <b>备份失败</b>\n原因：{}", html_escape(&e.to_string())),
         };
         let _ = self
@@ -471,28 +678,58 @@ impl BotRunner {
     }
 
     async fn cmd_restore(&self, chat_id: i64, user_id: i64, arg: &str) {
-        let overwrite = arg.split_whitespace().any(|t| {
-            matches!(
-                t.to_ascii_lowercase().as_str(),
-                "overwrite" | "force" | "-f" | "--force"
-            ) || t == "覆盖"
-        });
+        let mut overwrite = false;
+        let mut preferred: Option<StorageTarget> = None;
+        for raw in arg.split_whitespace() {
+            let t = raw.to_ascii_lowercase();
+            if matches!(t.as_str(), "overwrite" | "force" | "-f" | "--force") || raw == "覆盖" {
+                overwrite = true;
+            } else if preferred.is_none() {
+                if let Ok(target) = StorageTarget::parse_alias(&t) {
+                    preferred = Some(target);
+                }
+            }
+        }
         let Some(mid) = self
-            .send_html(chat_id, "⏳ 正在从 R2 存储拉取并恢复漫画库信息...", None)
+            .send_html(
+                chat_id,
+                "⏳ 正在拉取并恢复漫画库信息（优先主用，备用自动兜底）...",
+                None,
+            )
             .await
         else {
             return;
         };
-        let text = match self.service.restore_library_from_r2(user_id, overwrite).await {
-            Ok(v) => format!(
-                "✅ <b>R2 漫画库恢复完成</b>\n\n• <b>备份总计</b>：{} 本\n• <b>本次恢复</b>：{} 本（{} 话 / {} 条任务）\n• <b>已存在跳过</b>：{} 本\n• <b>来源路径</b>：<code>{}</code>",
-                v["manga_count"],
-                v["imported_manga"],
-                v["imported_chapters"],
-                v["imported_tasks"],
-                v["skipped_manga"],
-                html_escape(v["key"].as_str().unwrap_or(""))
-            ),
+        let text = match self
+            .service
+            .restore_library(user_id, overwrite, preferred)
+            .await
+        {
+            Ok(v) => {
+                let src = match v.get("source_target").and_then(|x| x.as_str()) {
+                    Some("local") => "本地存储",
+                    Some("cloud") => "云端对象存储 (S3/R2)",
+                    _ => "存储库",
+                };
+                let fallback_note = if v
+                    .get("fallback_used")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    "（主用不可用，已自动从备用库恢复）"
+                } else {
+                    ""
+                };
+                format!(
+                    "✅ <b>漫画库恢复完成</b>\n\n• <b>恢复来源</b>：{src}{fallback_note}\n• <b>备份总计</b>：{} 本\n• <b>本次恢复</b>：{} 本（{} 话 / {} 条任务）\n• <b>已存在跳过</b>：{} 本\n• <b>来源路径</b>：<code>{}</code>",
+                    v["manga_count"],
+                    v["imported_manga"],
+                    v["imported_chapters"],
+                    v["imported_tasks"],
+                    v["skipped_manga"],
+                    html_escape(v["key"].as_str().unwrap_or(""))
+                )
+            }
             Err(e) => format!("❌ <b>恢复失败</b>\n原因：{}", html_escape(&e.to_string())),
         };
         let _ = self

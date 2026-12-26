@@ -3,7 +3,7 @@ use fs2::FileExt;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 fn invalid_path_chars_re() -> &'static Regex {
@@ -60,20 +60,61 @@ pub fn id_component(value: &str) -> String {
 }
 
 pub fn contained(root: &Path, relative: &str) -> Result<PathBuf, JobError> {
-    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let candidate = root_canon.join(relative);
-    if candidate == root_canon {
+    let rel = Path::new(relative);
+    if rel.is_absolute() || rel.as_os_str().is_empty() {
         return Err(JobError::job("INVALID_PATH", "文件路径超出漫画库", false));
     }
-    let resolved = if candidate.exists() {
-        fs::canonicalize(&candidate).unwrap_or(candidate)
-    } else {
-        candidate
-    };
-    if !resolved.starts_with(&root_canon) || resolved == root_canon {
+    let mut clean_rel = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => clean_rel.push(c),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(JobError::job("INVALID_PATH", "文件路径超出漫画库", false));
+            }
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
         return Err(JobError::job("INVALID_PATH", "文件路径超出漫画库", false));
     }
-    Ok(resolved)
+
+    let root_canon = fs::canonicalize(root)
+        .map_err(|_| JobError::job("INVALID_PATH", "无法解析漫画库根目录", false))?;
+    let mut cur = root_canon.clone();
+    let mut existing_prefix = root_canon.clone();
+    let mut saw_missing = false;
+    for comp in clean_rel.components() {
+        cur.push(comp);
+        if !saw_missing {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(JobError::job("INVALID_PATH", "拒绝访问符号链接", false));
+                    }
+                    existing_prefix = fs::canonicalize(&cur)
+                        .map_err(|_| JobError::job("INVALID_PATH", "无法解析文件路径", false))?;
+                    if !existing_prefix.starts_with(&root_canon) {
+                        return Err(JobError::job("INVALID_PATH", "文件路径超出漫画库", false));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    saw_missing = true;
+                }
+                Err(_) => {
+                    return Err(JobError::job("INVALID_PATH", "无法检查文件路径", false));
+                }
+            }
+        }
+    }
+
+    let candidate = root_canon.join(&clean_rel);
+    if !existing_prefix.starts_with(&root_canon)
+        || !candidate.starts_with(&root_canon)
+        || candidate == root_canon
+    {
+        return Err(JobError::job("INVALID_PATH", "文件路径超出漫画库", false));
+    }
+    Ok(candidate)
 }
 
 pub fn staged_pages(staging: &Path, number: u32) -> Vec<PathBuf> {
@@ -113,5 +154,21 @@ impl InstanceLock {
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contained_blocks_parent_dir_and_absolute_paths() {
+        let root = std::env::temp_dir().join(format!("ht-fs-safe-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        assert!(contained(&root, "a/b.jpg").is_ok());
+        assert!(contained(&root, "sub/../../outside").is_err());
+        assert!(contained(&root, "../outside").is_err());
+        assert!(contained(&root, "").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

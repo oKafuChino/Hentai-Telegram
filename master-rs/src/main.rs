@@ -10,7 +10,7 @@ use ht_providers::jmcomic::JmProvider;
 use ht_providers::nhentai::NHentaiProvider;
 use ht_providers::SourceProvider;
 use ht_service::{Diagnostics, NodeInspector, SelfUpdater, TaskService};
-use ht_storage::{LibrarySyncer, S3Client};
+use ht_storage::{LibrarySyncer, LocalStore, MultiStorage, S3Client, StorageConfig, StorageTarget};
 use ht_telegraph::TelegraphClient;
 use ht_tg_api::{ChannelPublisher, TgClient};
 use ht_web::jobs::JobTracker;
@@ -74,6 +74,15 @@ enum Commands {
     BackupR2,
     /// Restore library JSON backup from R2/S3 into SQLite
     RestoreR2 {
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
+    /// Backup library metadata to enabled primary & backup storage targets
+    BackupLibrary,
+    /// Restore library metadata from primary (with backup fallback) or specified target
+    RestoreLibrary {
+        #[arg(long, default_value = "auto")]
+        target: String,
         #[arg(long, default_value_t = false)]
         overwrite: bool,
     },
@@ -261,8 +270,10 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     let _instance_lock = InstanceLock::acquire(&lock_path)?;
 
     let db = Db::open(&db_path)?;
-    let (s3, telegraph) = build_s3_and_telegraph(&settings);
-    let syncer = LibrarySyncer::new(s3.clone());
+    let (s3, base_telegraph) = build_s3_and_telegraph(&settings);
+    let storage = MultiStorage::from_settings_and_db(&settings, &db, s3.clone());
+    let telegraph = base_telegraph.with_storage(storage.clone());
+    let syncer = LibrarySyncer::with_multi(storage.clone());
     let _ = syncer.restore_if_empty(&db).await;
 
     // Clean up stale host updater trigger/status files on startup.
@@ -311,6 +322,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         logs: logs.clone(),
         publisher: Some(publisher.clone()),
         storage_root: storage_root.clone(),
+        storage: Some(storage.clone()),
         multi_node_enabled: settings.multi_node_enabled,
         started,
         secrets: secrets.clone(),
@@ -384,7 +396,8 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         heartbeat_ms.clone(),
         current_task_id.clone(),
         secrets.clone(),
-    );
+    )
+    .with_storage(storage);
 
     let cancel = CancellationToken::new();
     let mut handles = Vec::new();
@@ -565,11 +578,17 @@ async fn main() {
         Commands::WorkerNode => unreachable!(),
         Commands::CheckConfig => {
             let has_s3 = S3Client::from_settings(&settings).is_some();
+            let cfg = StorageConfig::from_settings(&settings, has_s3);
             println!(
                 "{}",
                 json!({
                     "ok": true,
                     "storage_backend": if has_s3 { "s3" } else { "http" },
+                    "storage_local_enabled": cfg.local_enabled,
+                    "storage_cloud_enabled": cfg.cloud_enabled,
+                    "storage_primary": cfg.primary.as_str(),
+                    "storage_backup_enabled": cfg.backup_enabled,
+                    "storage_backup_media": cfg.backup_media,
                     "multi_node_enabled": settings.multi_node_enabled,
                     "miniapp_enabled": settings.miniapp_enabled,
                     "image_format": settings.image_format,
@@ -596,19 +615,34 @@ async fn main() {
                 Err(e) => Err(e.to_string()),
             }
         }
-        Commands::CheckStorage => match S3Client::from_settings(&settings) {
-            Some(s3) => match s3.verify_bucket().await {
-                Ok(info) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&info).unwrap_or_else(|_| "{}".into())
-                    );
-                    Ok(())
-                }
-                Err(e) => Err(e.to_string()),
-            },
-            None => Err("未配置 S3/R2/B2 对象存储".to_string()),
-        },
+        Commands::CheckStorage => {
+            let local = LocalStore::from_settings(&settings);
+            let local_res = local.verify().await;
+            let cloud_res = match S3Client::from_settings(&settings) {
+                Some(s3) => Some(s3.verify_bucket().await),
+                None => None,
+            };
+            let local_ok = local_res.is_ok();
+            let cloud_ok = cloud_res.as_ref().map(|r| r.is_ok()).unwrap_or(false);
+            let payload = json!({
+                "ok": local_ok || cloud_ok,
+                "local": match &local_res {
+                    Ok(info) => json!({ "ok": true, "info": info }),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                },
+                "cloud": match &cloud_res {
+                    Some(Ok(info)) => json!({ "ok": true, "info": info }),
+                    Some(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                    None => json!({ "configured": false }),
+                },
+            });
+            println!("{}", payload);
+            if local_ok || cloud_ok {
+                Ok(())
+            } else {
+                Err("所有存储后端校验失败".to_string())
+            }
+        }
         Commands::CheckSource { manga_id } => {
             let http = match build_http_client(settings.operation_timeout) {
                 Ok(h) => h,
@@ -705,6 +739,61 @@ async fn main() {
             },
             None => Err("未配置 S3/R2/B2 对象存储".to_string()),
         },
+        Commands::BackupLibrary => {
+            let s3 = S3Client::from_settings(&settings);
+            match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
+                Ok(db) => {
+                    let storage = MultiStorage::from_settings_and_db(&settings, &db, s3);
+                    let syncer = LibrarySyncer::with_multi(storage);
+                    match syncer.sync_library(&db).await {
+                        Some(res) if res.ok => {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+                            );
+                            Ok(())
+                        }
+                        Some(res) => Err(format!(
+                            "备份失败: {}",
+                            serde_json::to_string(&res).unwrap_or_default()
+                        )),
+                        None => Err("未启用任何可用存储库或导出失败".to_string()),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Commands::RestoreLibrary { target, overwrite } => {
+            let preferred = if target.trim().is_empty() || target.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                match StorageTarget::parse_alias(&target) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                }
+            };
+            let s3 = S3Client::from_settings(&settings);
+            match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
+                Ok(db) => {
+                    let storage = MultiStorage::from_settings_and_db(&settings, &db, s3);
+                    let syncer = LibrarySyncer::with_multi(storage);
+                    match syncer.restore_library(&db, overwrite, preferred).await {
+                        Ok(res) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+                            );
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
     };
 
     if let Err(err) = result {

@@ -35,7 +35,10 @@ pub async fn upload_presigned_s3(
         .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传图片失败: {e}"), false))?;
 
     for attempt in 0..3 {
-        let mut req = http.put(&signed.upload_url).body(bytes.clone());
+        let mut req = http
+            .put(&signed.upload_url)
+            .timeout(Duration::from_secs(60))
+            .body(bytes.clone());
         for (k, v) in &signed.headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -224,6 +227,13 @@ pub async fn upload_telegraph_proxy(
                         if src.starts_with("http://") || src.starts_with("https://") {
                             return Ok(src.to_string());
                         }
+                        if !src.starts_with('/') {
+                            return Err(JobError::job(
+                                "UPLOAD_ERROR",
+                                "代理上传返回的相对路径无效",
+                                true,
+                            ));
+                        }
                         let base = if let Some((scheme, rest)) = url.split_once("://") {
                             let host = rest.split('/').next().unwrap_or("telegra.ph");
                             format!("{scheme}://{host}")
@@ -237,6 +247,13 @@ pub async fn upload_telegraph_proxy(
                         .or_else(|| val.get("src"))
                         .and_then(|v| v.as_str())
                     {
+                        if !u.starts_with("http://") && !u.starts_with("https://") {
+                            return Err(JobError::job(
+                                "UPLOAD_ERROR",
+                                "代理上传返回了非 HTTP(S) 链接",
+                                true,
+                            ));
+                        }
                         return Ok(u.to_string());
                     }
                     if let Some(err) = val.get("error") {

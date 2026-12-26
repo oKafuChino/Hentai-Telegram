@@ -9,7 +9,7 @@ pub use types::*;
 
 use ht_core::JobError;
 use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -93,7 +93,7 @@ impl Db {
 
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> Result<(), String> {
         let dest = destination.as_ref();
-        if dest.exists() {
+        if dest.symlink_metadata().is_ok() {
             return Err("Backup destination must not exist".to_string());
         }
         if let Some(parent) = dest.parent() {
@@ -117,6 +117,8 @@ impl Db {
                 .map_err(db_err)?;
             let val = stmt
                 .query_row([key], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(db_err)?
                 .unwrap_or_default();
             Ok(val)
         })

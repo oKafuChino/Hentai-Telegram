@@ -1,16 +1,20 @@
 import { getInitData } from "../telegram";
 import type {
   AdminJob,
+  BackupSyncResult,
   BatchesListPayload,
   BatchPreviewPayload,
   BatchRecord,
   MangaDetailPayload,
   MangaListPayload,
   MePayload,
+  MultiStorageStatus,
   NodeItem,
   NodesPayload,
   OverviewPayload,
   ProbesPayload,
+  RestoreLibraryResult,
+  StorageConfig,
   TaskSummary,
 } from "../types";
 
@@ -181,8 +185,19 @@ export const api = {
       { method: "POST" },
     ),
 
+  getStorage: () => request<MultiStorageStatus>("/api/v1/storage"),
+  updateStorage: (patch: Partial<StorageConfig>) =>
+    request<MultiStorageStatus>("/api/v1/storage", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   backupR2: () =>
-    request<{ manga_count: number; key: string }>("/api/v1/system/backup", { method: "POST" }),
+    request<BackupSyncResult>("/api/v1/system/backup", { method: "POST" }),
+  restoreLibrary: (params: { target?: "auto" | "local" | "cloud"; overwrite?: boolean }) =>
+    request<RestoreLibraryResult>("/api/v1/system/restore", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
   triggerUpdate: (force = false) =>
     request<AdminJob>("/api/v1/system/update", {
       method: "POST",

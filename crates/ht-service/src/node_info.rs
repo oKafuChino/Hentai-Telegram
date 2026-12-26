@@ -2,7 +2,7 @@ use crate::diagnostics::read_disk_usage;
 use ht_core::security::{redact_secrets, unix_now};
 use ht_core::{Settings, ALL_SOURCES};
 use ht_db::{Db, NodeActiveTask, NodeRow};
-use ht_storage::S3Client;
+use ht_storage::{MultiStorage, S3Client};
 use ht_telegraph::TelegraphClient;
 use ht_tg_api::ChannelPublisher;
 use reqwest::Client;
@@ -58,6 +58,7 @@ pub struct NodeInspector {
     pub storage_root: PathBuf,
     pub publisher: Option<ChannelPublisher>,
     pub s3: Option<S3Client>,
+    pub storage: Option<MultiStorage>,
     pub telegraph: Option<TelegraphClient>,
     pub started: Instant,
     pub heartbeat_ms: Arc<AtomicI64>,
@@ -91,6 +92,7 @@ impl NodeInspector {
             storage_root,
             publisher,
             s3,
+            storage: None,
             telegraph,
             started,
             heartbeat_ms,
@@ -99,6 +101,11 @@ impl NodeInspector {
             probe_cache: Arc::new(Mutex::new(None)),
             probe_http,
         }
+    }
+
+    pub fn with_storage(mut self, storage: MultiStorage) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     pub fn heartbeat_age_secs(&self) -> f64 {
@@ -417,29 +424,120 @@ impl NodeInspector {
     }
 
     async fn probe_storage(&self) -> Value {
-        let Some(ref s3) = self.s3 else {
-            return json!({
-                "configured": false, "ok": true, "mode": "catbox",
-                "upload_url": self.settings.telegraph_upload_url,
-            });
+        let storage_status = self.storage.as_ref().map(|st| st.status());
+        let local_enabled = storage_status
+            .as_ref()
+            .map(|s| s.config.local_enabled)
+            .unwrap_or(false);
+        let local_probe = match self
+            .storage
+            .as_ref()
+            .filter(|_| local_enabled)
+            .and_then(|st| st.local())
+        {
+            Some(local) => {
+                let t0 = Instant::now();
+                match local.verify().await {
+                    Ok(info) => Some(json!({
+                        "configured": true,
+                        "ok": true,
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                        "root": info.root,
+                        "backup_exists": info.backup_exists,
+                        "backup_size_bytes": info.backup_size_bytes,
+                        "backup_updated_at": info.backup_updated_at,
+                        "public_url": info.public_url,
+                    })),
+                    Err(e) => Some(json!({
+                        "configured": true,
+                        "ok": false,
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                        "error": redact_secrets(&e.to_string(), &self.secrets, false, Some(300)),
+                    })),
+                }
+            }
+            None => None,
         };
-        if !s3.is_configured() {
-            return json!({
+
+        let cloud_probe = match self.s3.as_ref().filter(|s| s.is_configured()) {
+            Some(s3) => {
+                let t0 = Instant::now();
+                match s3.verify_bucket().await {
+                    Ok(info) => Some(json!({
+                        "configured": true,
+                        "ok": true,
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                        "bucket": info.bucket,
+                        "region": info.region,
+                        "public_url": info.public_url,
+                    })),
+                    Err(e) => Some(json!({
+                        "configured": true,
+                        "ok": false,
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                        "error": redact_secrets(&e.to_string(), &self.secrets, false, Some(300)),
+                    })),
+                }
+            }
+            None => None,
+        };
+
+        if let Some(status) = storage_status {
+            let primary = status.effective_primary.as_str();
+            let backup = status.effective_backup.map(|b| b.as_str());
+            let mode = match (status.effective_primary, status.effective_backup) {
+                (_, Some(_)) => "dual",
+                (ht_storage::StorageTarget::Cloud, None) => "s3",
+                (ht_storage::StorageTarget::Local, None) => "local",
+            };
+            let local_ok = local_probe
+                .as_ref()
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            let cloud_ok = cloud_probe
+                .as_ref()
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            let overall_ok = match status.effective_primary {
+                ht_storage::StorageTarget::Local => status.config.local_enabled && local_ok,
+                ht_storage::StorageTarget::Cloud => status.config.cloud_enabled && cloud_ok,
+            };
+            let mut out = json!({
+                "configured": status.local_available || status.cloud_available,
+                "ok": overall_ok,
+                "mode": mode,
+                "primary": primary,
+                "backup": backup,
+                "backup_media": status.config.backup_media,
+                "local": local_probe,
+                "cloud": cloud_probe,
+            });
+            if let Some(ref cp) = cloud_probe {
+                for key in ["latency_ms", "bucket", "region", "public_url", "error"] {
+                    if let Some(val) = cp.get(key) {
+                        out[key] = val.clone();
+                    }
+                }
+            } else if let Some(ref lp) = local_probe {
+                if let Some(ms) = lp.get("latency_ms") {
+                    out["latency_ms"] = ms.clone();
+                }
+                if let Some(err) = lp.get("error") {
+                    out["error"] = err.clone();
+                }
+            }
+            return out;
+        }
+
+        match cloud_probe {
+            Some(cp) => {
+                let mut out = cp;
+                out["mode"] = json!("s3");
+                out
+            }
+            None => json!({
                 "configured": false, "ok": true, "mode": "catbox",
                 "upload_url": self.settings.telegraph_upload_url,
-            });
-        }
-        let t0 = Instant::now();
-        match s3.verify_bucket().await {
-            Ok(info) => json!({
-                "configured": true, "ok": true, "mode": "s3",
-                "latency_ms": t0.elapsed().as_millis() as u64,
-                "bucket": info.bucket, "region": info.region, "public_url": info.public_url,
-            }),
-            Err(e) => json!({
-                "configured": true, "ok": false, "mode": "s3",
-                "latency_ms": t0.elapsed().as_millis() as u64,
-                "error": redact_secrets(&e.to_string(), &self.secrets, false, Some(300)),
             }),
         }
     }

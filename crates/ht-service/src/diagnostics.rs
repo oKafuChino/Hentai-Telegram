@@ -1,5 +1,6 @@
 use ht_core::security::{html_escape, redact_secrets, unix_now, RecentLogs, UserService};
 use ht_db::Db;
+use ht_storage::MultiStorage;
 use ht_tg_api::ChannelPublisher;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ pub struct Diagnostics {
     pub logs: RecentLogs,
     pub publisher: Option<ChannelPublisher>,
     pub storage_root: PathBuf,
+    pub storage: Option<MultiStorage>,
     pub multi_node_enabled: bool,
     pub started: Instant,
     pub secrets: Vec<String>,
@@ -76,11 +78,29 @@ impl Diagnostics {
             String::new()
         };
 
+        let storage_line = if let Some(ref st) = self.storage {
+            let info = st.status();
+            match info.effective_backup {
+                Some(b) => format!(
+                    "🗄 存储库：双库共用（主：{} / 备：{}）\n",
+                    info.effective_primary.display_name(),
+                    b.display_name()
+                ),
+                None => format!(
+                    "🗄 存储库：单库（{}）\n",
+                    info.effective_primary.display_name()
+                ),
+            }
+        } else {
+            String::new()
+        };
+
         Ok(format!(
             "🩺 <b>Hentai-Telegram 系统状态</b>\n\n\
              ⏱ 运行时长：{} 秒\n\
              ⚙️ Worker：{}（{:.0} 秒前）\n\
              {multi_line}\
+             {storage_line}\
              💾 缓存磁盘：{disk_text}\n\
              📢 发布频道：{channel_status}\n\n\
              📊 <b>任务统计</b>：\n{task_lines}",

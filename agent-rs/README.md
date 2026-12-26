@@ -7,8 +7,8 @@
 - **原生静态二进制，无需 Docker / Python**：基于 `musl` 静态编译，可直接运行在 **Ubuntu / Debian / Alpine**（`x86_64` / `aarch64`）。
 - **单线程 Tokio 运行时**（`current_thread`）：避免多线程栈内存开销。
 - **纯 Rust + Rustls**：无 OpenSSL 依赖，并启用 `opt-level = "z"` + full LTO + `strip`。
-- **逐页流式落盘 + 即时清理**：图片流式写入临时目录，逐张解码/缩放/切片/上传后立即 `unlink`，避免整本图片驻留内存。
-- **零永久存储凭据**：通过 Master 签发的 R2/S3 预签名 `PUT` URL 直传图片（未配置 S3 时回退 Catbox）。
+- **逐页流式落盘 + 即时清理**：图片流式写入临时目录，默认将原始图片直接流式传回宿主机（Master）完成解混淆、缩放、WebP 压缩与上传（`WORKER_COMPRESS_ON_MASTER=true`），附属节点零图像解码/编码开销；若宿主机显式设为 `false`，则退回节点本地纯 Rust 压缩。
+- **零永久存储凭据**：传回宿主机压缩模式无需任何存储凭据；本地压缩模式通过 Master 签发的 R2/S3 预签名 `PUT` URL 直传（未配置 S3 时回退 Catbox）。
 
 ## 支持的图源
 

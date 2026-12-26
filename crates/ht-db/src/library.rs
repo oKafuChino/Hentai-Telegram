@@ -313,7 +313,7 @@ impl Db {
         let src_trimmed = source.trim().to_ascii_lowercase();
         let clean_src = normalize_source_alias(&src_trimmed).unwrap_or(&src_trimmed);
         if !clean_src.is_empty() && clean_src != "all" {
-            conds.push("m.source = ?".to_string());
+            conds.push("LOWER(m.source) = ?".to_string());
             vals.push(clean_src.to_string().into());
         }
 
@@ -372,9 +372,11 @@ impl Db {
                 )
                 .map_err(db_err)?;
 
-            let offset = (page - 1) * page_size;
+            let safe_page = page.clamp(1, 1_000_000);
+            let safe_size = page_size.clamp(1, 100);
+            let offset = safe_page.saturating_sub(1).saturating_mul(safe_size);
             let mut row_vals = vals;
-            row_vals.push(page_size.into());
+            row_vals.push(safe_size.into());
             row_vals.push(offset.into());
 
             let sql = format!(

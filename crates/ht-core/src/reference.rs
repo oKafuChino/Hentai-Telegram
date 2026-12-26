@@ -128,8 +128,7 @@ pub fn parse_gallery_reference(
 
 pub fn parse_reference(reference: &str, domains: &[String]) -> Result<String, String> {
     let value = reference.trim();
-    if value.len() > 2
-        && value[..2].eq_ignore_ascii_case("jm")
+    if value.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("jm"))
         && re_gallery_id().is_match(&value[2..])
     {
         return Ok(value[2..].to_string());
@@ -267,7 +266,10 @@ pub fn original_work_url(
     let clean_id = source_id.trim();
     match source.to_ascii_lowercase().as_str() {
         "jmcomic" | "jm" => {
-            let album_id = if clean_id.len() > 2 && clean_id[..2].eq_ignore_ascii_case("jm") {
+            let album_id = if clean_id
+                .get(..2)
+                .is_some_and(|p| p.eq_ignore_ascii_case("jm"))
+            {
                 &clean_id[2..]
             } else {
                 clean_id
@@ -338,5 +340,11 @@ mod tests {
         assert!(gf);
         assert_eq!(items.len(), 2);
         assert!(items.iter().all(|(_, f)| *f));
+    }
+
+    #[test]
+    fn multibyte_utf8_does_not_panic() {
+        assert!(parse_reference("漫画标题", &[]).is_err());
+        assert!(original_work_url("jmcomic", "漫画标题", &[]).is_none());
     }
 }

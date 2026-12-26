@@ -329,9 +329,16 @@ impl ChannelPublisher {
                 Err(e) => {
                     if let Some(wait) = e.retry_after {
                         if attempt < 2 {
-                            tokio::time::sleep(Duration::from_secs((wait + 1).min(60))).await;
+                            tokio::time::sleep(Duration::from_secs(wait.saturating_add(1).min(60)))
+                                .await;
                             continue;
                         }
+                        return Err(JobError::job_delay(
+                            "CHANNEL_PUBLISH_FAILED",
+                            format!("发布到频道失败: {e}"),
+                            true,
+                            wait.min(3600) as f64,
+                        ));
                     }
                     if e.code == 400 || e.code == 403 || attempt == 2 {
                         return Err(JobError::job(

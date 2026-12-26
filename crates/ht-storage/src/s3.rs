@@ -145,6 +145,14 @@ impl S3Client {
             && !self.secret_access_key.is_empty()
     }
 
+    pub fn bucket_name(&self) -> &str {
+        &self.bucket_name
+    }
+
+    pub fn region_name(&self) -> &str {
+        &self.region_name
+    }
+
     pub fn public_base_url(&self) -> String {
         if !self.public_url.is_empty() {
             self.public_url.clone()
@@ -331,7 +339,7 @@ impl S3Client {
                 "S3_ERROR",
                 format!(
                     "上传数据至存储桶失败 HTTP {status}: {}",
-                    &text[..text.len().min(200)]
+                    text.chars().take(200).collect::<String>()
                 ),
                 true,
             ));
@@ -556,6 +564,8 @@ impl S3Client {
 
         for prefix in prefixes {
             let mut continuation: Option<String> = None;
+            let mut seen_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             loop {
                 let mut query = format!("list-type=2&prefix={}", encode_s3_segment(&prefix));
                 if let Some(ref token) = continuation {
@@ -577,12 +587,17 @@ impl S3Client {
                 let xml = resp.text().await.unwrap_or_default();
                 let (keys, next_token) = parse_list_objects_xml(&xml);
                 for chunk in keys.chunks(1000) {
-                    if let Ok(n) = self.delete_batch(chunk).await {
-                        deleted_total += n;
+                    match self.delete_batch(chunk).await {
+                        Ok(n) => deleted_total += n,
+                        Err(e) => {
+                            warn!(prefix = %prefix, error = %e, "delete_manga_objects_batch_failed");
+                        }
                     }
                 }
                 match next_token {
-                    Some(t) if !t.is_empty() => continuation = Some(t),
+                    Some(t) if !t.is_empty() && seen_tokens.insert(t.clone()) => {
+                        continuation = Some(t);
+                    }
                     _ => break,
                 }
             }
@@ -625,7 +640,14 @@ impl S3Client {
             ));
         }
         let resp_xml = resp.text().await.unwrap_or_default();
-        Ok(count_deleted_tags(&resp_xml).max(keys.len()))
+        if resp_xml.contains("<Error>") {
+            warn!(
+                bucket = %self.bucket_name,
+                requested = keys.len(),
+                "s3_delete_batch_partial_errors"
+            );
+        }
+        Ok(count_deleted_tags(&resp_xml))
     }
 }
 

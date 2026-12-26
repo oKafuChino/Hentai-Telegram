@@ -7,11 +7,14 @@ license.workspace = true
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
 ht-bot = { path = "../ht-bot" }
 ht-core = { path = "../ht-core" }
 ht-db = { path = "../ht-db" }
+ht-media = { path = "../ht-media" }
+ht-providers = { path = "../ht-providers" }
 ht-service = { path = "../ht-service" }
 ht-storage = { path = "../ht-storage" }
 ht-telegraph = { path = "../ht-telegraph" }

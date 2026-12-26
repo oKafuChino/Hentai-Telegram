@@ -206,7 +206,7 @@ impl TgClient {
             .await
             .map_err(|e| TgError {
                 code: -1,
-                description: e.to_string(),
+                description: e.to_string().replace(&self.base_url, "[TELEGRAM_API]"),
                 retry_after: None,
             })?;
         let env: Value = resp.json().await.map_err(|e| TgError {
@@ -331,7 +331,7 @@ impl TgClient {
             .mime_str("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             .map_err(|e| TgError {
                 code: -1,
-                description: e.to_string(),
+                description: e.to_string().replace(&self.base_url, "[TELEGRAM_API]"),
                 retry_after: None,
             })?;
         let mut form = Form::new()
@@ -350,7 +350,7 @@ impl TgClient {
             .await
             .map_err(|e| TgError {
                 code: -1,
-                description: e.to_string(),
+                description: e.to_string().replace(&self.base_url, "[TELEGRAM_API]"),
                 retry_after: None,
             })?;
         let env: Value = resp.json().await.map_err(|e| TgError {

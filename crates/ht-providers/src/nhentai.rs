@@ -158,16 +158,28 @@ impl NHentaiProvider {
             ));
         }
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| JobError::job("NETWORK", format!("读取 nHentai 响应失败: {e}"), true))?;
-        if bytes.len() > JSON_LIMIT {
+        let mut resp = resp;
+        if resp.content_length().is_some_and(|cl| cl > JSON_LIMIT as u64) {
             return Err(JobError::job(
                 "SIZE_LIMIT",
                 "nHentai API 响应超出大小限制",
                 false,
             ));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| JobError::job("NETWORK", format!("读取 nHentai 响应失败: {e}"), true))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > JSON_LIMIT {
+                return Err(JobError::job(
+                    "SIZE_LIMIT",
+                    "nHentai API 响应超出大小限制",
+                    false,
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&bytes)
             .map_err(|_| JobError::job("NHENTAI_API", "nHentai API 返回的 JSON 数据无效", false))

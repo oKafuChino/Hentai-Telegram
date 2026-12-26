@@ -61,8 +61,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              CREATE TABLE IF NOT EXISTS settings (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
-             );
-             COMMIT;",
+             );",
         )?;
         let cols_ch = table_columns(conn, "chapters")?;
         if !cols_ch.contains("telegraph_url") {
@@ -83,7 +82,8 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             "CREATE UNIQUE INDEX IF NOT EXISTS one_active_manga ON tasks(manga_id)
                  WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED');
              CREATE INDEX IF NOT EXISTS ready_tasks ON tasks(status, next_at);
-             PRAGMA user_version = 20;",
+             PRAGMA user_version = 20;
+             COMMIT;",
         )?;
     }
 
@@ -123,8 +123,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
                  meta TEXT NOT NULL DEFAULT '{}',
                  created_at REAL NOT NULL,
                  updated_at REAL NOT NULL
-             );
-             COMMIT;",
+             );",
         )?;
         let cols_t = table_columns(conn, "tasks")?;
         if !cols_t.contains("assigned_node_id") {
@@ -148,11 +147,13 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS tasks_node_lease ON tasks(assigned_node_id, lease_expires_at);
-             PRAGMA user_version = 22;",
+             PRAGMA user_version = 22;
+             COMMIT;",
         )?;
     }
 
     if version < 23 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
         let cols_t = table_columns(conn, "tasks")?;
         if !cols_t.contains("lease_token") {
             conn.execute("ALTER TABLE tasks ADD COLUMN lease_token TEXT", [])?;
@@ -194,11 +195,13 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS tasks_assigned_status ON tasks(assigned_node_id, status);
-             PRAGMA user_version = 23;",
+             PRAGMA user_version = 23;
+             COMMIT;",
         )?;
     }
 
     if version < 24 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
         let cols_n = table_columns(conn, "nodes")?;
         if !cols_n.contains("priority") {
             conn.execute(
@@ -206,7 +209,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
                 [],
             )?;
         }
-        conn.execute_batch("PRAGMA user_version = 24;")?;
+        conn.execute_batch("PRAGMA user_version = 24; COMMIT;")?;
     }
 
     let cols_ch = table_columns(conn, "chapters")?;

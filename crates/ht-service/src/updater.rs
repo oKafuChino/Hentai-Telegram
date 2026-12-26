@@ -120,6 +120,7 @@ impl SelfUpdater {
                     .args(&args[1..])
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await

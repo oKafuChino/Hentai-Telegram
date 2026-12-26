@@ -1,5 +1,74 @@
 export type TabKey = "overview" | "batch" | "nodes" | "library";
 
+export type StorageTarget = "local" | "cloud";
+
+export interface StorageConfig {
+  local_enabled: boolean;
+  cloud_enabled: boolean;
+  primary: StorageTarget;
+  backup_enabled: boolean;
+  backup_media: boolean;
+}
+
+export interface LocalStorageInfo {
+  root: string;
+  library_dir: string;
+  backup_path: string;
+  public_url: string;
+  backup_exists: boolean;
+  backup_size_bytes: number | null;
+  backup_updated_at: number | null;
+}
+
+export interface CloudStorageInfo {
+  configured: boolean;
+  bucket: string;
+  region: string;
+  public_url: string;
+  backup_key: string;
+}
+
+export interface MultiStorageStatus {
+  config: StorageConfig;
+  effective_primary: StorageTarget;
+  effective_backup: StorageTarget | null;
+  mode: "dual" | "local" | "cloud" | string;
+  local_available: boolean;
+  cloud_available: boolean;
+  local: LocalStorageInfo | null;
+  cloud: CloudStorageInfo | null;
+}
+
+export interface BackupSyncResult {
+  ok: boolean;
+  primary_ok: boolean;
+  backup_ok: boolean | null;
+  fallback_used: boolean;
+  primary: StorageTarget;
+  backup: StorageTarget | null;
+  key: string;
+  manga_count: number;
+  exported_at: number;
+  results: Array<{
+    target: StorageTarget;
+    role: string;
+    ok: boolean;
+    location: string | null;
+    error: string | null;
+  }>;
+}
+
+export interface RestoreLibraryResult {
+  source_target: StorageTarget;
+  fallback_used: boolean;
+  key: string;
+  manga_count: number;
+  imported_manga: number;
+  skipped_manga: number;
+  imported_chapters: number;
+  imported_tasks: number;
+}
+
 export interface MePayload {
   user: {
     id: number;
@@ -11,11 +80,17 @@ export interface MePayload {
   channel_url: string | null;
   send_bot_notifications: boolean;
   r2_configured: boolean;
+  storage_mode?: "dual" | "local" | "cloud" | string;
+  storage_primary?: StorageTarget;
+  storage_backup?: StorageTarget | null;
+  local_storage_enabled?: boolean;
+  cloud_storage_enabled?: boolean;
   updater_configured: boolean;
   git_revision: string;
   max_batch_items: number;
   features: {
     multi_node: boolean;
+    multi_storage?: boolean;
     metadata_edit: boolean;
   };
 }
@@ -226,12 +301,35 @@ export interface ProbesPayload {
     configured: boolean;
     ok: boolean;
     mode: string;
+    primary?: StorageTarget;
+    backup?: StorageTarget | null;
+    backup_media?: boolean;
     latency_ms?: number;
     bucket?: string;
     region?: string;
     public_url?: string;
     upload_url?: string;
     error?: string;
+    local?: {
+      configured: boolean;
+      ok: boolean;
+      latency_ms?: number;
+      root?: string;
+      backup_exists?: boolean;
+      backup_size_bytes?: number | null;
+      backup_updated_at?: number | null;
+      public_url?: string;
+      error?: string;
+    } | null;
+    cloud?: {
+      configured: boolean;
+      ok: boolean;
+      latency_ms?: number;
+      bucket?: string;
+      region?: string;
+      public_url?: string;
+      error?: string;
+    } | null;
   };
   telegraph: {
     ok: boolean;

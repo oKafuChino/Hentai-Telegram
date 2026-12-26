@@ -1,12 +1,18 @@
 use crate::{json_err, json_ok, AppState};
 use axum::body::Body;
 use axum::extract::{Extension, Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::StreamExt;
+use ht_core::fs_safe::contained;
 use ht_core::{manga_display_id, manga_storage_id, JobError};
 use ht_db::{CompleteChapterInput, NodeRow};
+use ht_media::{detect_image_ext, optimize_and_slice_page};
+use ht_providers::jmcomic::descramble_dynamic_image;
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 const INSTALL_AGENT_SCRIPT: &str =
     include_str!("../../../src/hentai_telegram/web/install_agent.sh");
@@ -147,15 +153,20 @@ pub async fn claim_task(
         })
         .collect();
 
-    let storage_cfg = if state
-        .s3
-        .as_ref()
-        .map(|s| s.is_configured())
-        .unwrap_or(false)
-    {
-        json!({ "mode": "presigned_s3" })
+    let storage = state.syncer.storage();
+    let storage_cfg = if storage.is_cloud_enabled() {
+        json!({
+            "mode": "presigned_s3",
+            "primary": storage.effective_primary().as_str(),
+            "backup": storage.effective_backup().map(|b| b.as_str()),
+        })
     } else {
-        json!({ "mode": "http", "upload_url": state.settings.telegraph_upload_url })
+        json!({
+            "mode": "http",
+            "upload_url": state.settings.telegraph_upload_url,
+            "primary": storage.effective_primary().as_str(),
+            "backup": storage.effective_backup().map(|b| b.as_str()),
+        })
     };
 
     json_ok(
@@ -174,6 +185,7 @@ pub async fn claim_task(
             "chapters": chapters,
             "policy": state.settings.image_policy(),
             "storage": storage_cfg,
+            "compress_on_master": state.settings.worker_compress_on_master,
             "lease_seconds": state.settings.node_lease_seconds,
             "heartbeat_interval": state.settings.node_heartbeat_interval,
         }),
@@ -221,14 +233,48 @@ pub async fn chapter_checkpoint(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let pages_json = body
-        .get("pages")
-        .filter(|v| !v.is_null())
-        .and_then(|v| serde_json::to_string(v).ok());
-    let urls_json = body
-        .get("image_urls")
-        .filter(|v| !v.is_null())
-        .and_then(|v| serde_json::to_string(v).ok());
+    let pages_json = match body.get("pages").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let pages: Vec<ht_core::Page> = match serde_json::from_value(v.clone()) {
+                Ok(p) => p,
+                Err(_) => return json_err("pages 格式无效", StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+            };
+            if pages.len() > state.settings.max_chapter_pages {
+                return json_err("pages 数量超出上限", StatusCode::BAD_REQUEST, "BAD_REQUEST");
+            }
+            serde_json::to_string(&pages).ok()
+        }
+        None => None,
+    };
+    let urls_json = match body.get("image_urls").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let urls: Vec<String> = match serde_json::from_value(v.clone()) {
+                Ok(u) => u,
+                Err(_) => {
+                    return json_err(
+                        "image_urls 必须是字符串数组",
+                        StatusCode::BAD_REQUEST,
+                        "BAD_REQUEST",
+                    )
+                }
+            };
+            if urls.is_empty() || urls.len() > 5000 {
+                return json_err("image_urls 数量无效", StatusCode::BAD_REQUEST, "BAD_REQUEST");
+            }
+            if !urls
+                .iter()
+                .all(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                return json_err(
+                    "image_urls 必须是 HTTP(S) 链接",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                );
+            }
+            serde_json::to_string(&urls).ok()
+        }
+        None => None,
+    };
     match state.db.save_chapter_checkpoint(
         &task_id,
         &node.id,
@@ -303,7 +349,12 @@ pub async fn fail_task(
         .get("cancelled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let delay = body.get("delay").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let delay = body
+        .get("delay")
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite())
+        .map(|d| d.clamp(0.0, 300.0))
+        .unwrap_or(0.0);
     let error_code = body
         .get("error_code")
         .and_then(|v| v.as_str())
@@ -338,6 +389,13 @@ pub async fn presign_upload(
     Extension(node): Extension<NodeRow>,
     Json(body): Json<Value>,
 ) -> Response {
+    if !state.syncer.storage().is_cloud_enabled() {
+        return json_err(
+            "云端对象存储已禁用",
+            StatusCode::FORBIDDEN,
+            "CLOUD_DISABLED",
+        );
+    }
     let Some(ref s3) = state.s3 else {
         return json_err(
             "Master 未配置 S3/R2 对象存储",
@@ -468,4 +526,340 @@ pub async fn presign_upload(
             StatusCode::OK,
         )
     }
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Receive a single raw page image streamed from a lightweight worker node,
+/// validate & descramble (if JMComic) & optimize/slice on the Master host,
+/// upload via Master's configured storage stack, and return the public URLs.
+pub async fn upload_raw_page(
+    State(state): State<AppState>,
+    Extension(node): Extension<NodeRow>,
+    Path((task_id, chapter_id, page_number)): Path<(String, i64, u32)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let lease_token = headers
+        .get("x-lease-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if lease_token.is_empty() {
+        return json_err(
+            "缺少 X-Lease-Token 请求头",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    }
+
+    let segments: usize = match headers
+        .get("x-descramble-segments")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => 0,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n <= 20 => n,
+            _ => {
+                return json_err(
+                    "X-Descramble-Segments 必须是 0-20 的整数",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        },
+    };
+
+    let is_first_image = headers
+        .get("x-is-first-image")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+
+    let chapter_ordinal: i64 = match headers
+        .get("x-chapter-ordinal")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => 1,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(n) if (0..=100_000).contains(&n) => n,
+            _ => {
+                return json_err(
+                    "X-Chapter-Ordinal 超出有效范围",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        },
+    };
+
+    let task = match state.db.verify_task_lease(&task_id, &node.id, &lease_token) {
+        Ok(t) => t,
+        Err(JobError::LeaseConflict(m)) => {
+            return json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT")
+        }
+        Err(e) => return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    };
+
+    if page_number == 0 || page_number as usize > state.settings.max_chapter_pages {
+        return json_err(
+            "page_number 超出有效范围",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    }
+
+    let chapter_ok = state
+        .db
+        .chapters(task.manga_id)
+        .map(|chs| chs.iter().any(|c| c.id == chapter_id))
+        .unwrap_or(false);
+    if !chapter_ok {
+        return json_err(
+            "章节不属于当前任务",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    }
+
+    let snap: Value = serde_json::from_str(&task.snapshot).unwrap_or_default();
+    let source = snap
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("jmcomic");
+    let source_id = snap.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+    if source_id.is_empty() {
+        return json_err(
+            "任务缺少有效 source_id",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    }
+    let storage_id = manga_storage_id(source, source_id);
+    let version: String = {
+        let v: String = lease_token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(8)
+            .collect();
+        if v.is_empty() {
+            "v1".to_string()
+        } else {
+            v
+        }
+    };
+
+    let raw_root = std::path::PathBuf::from(&state.settings.storage_root)
+        .join("staging")
+        .join("worker_raw");
+    if let Err(e) = tokio::fs::create_dir_all(&raw_root).await {
+        return json_err(
+            format!("创建宿主机缓存目录失败: {e}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "FILESYSTEM",
+        );
+    }
+    let job_rel = format!(
+        "{task_id}-{chapter_id}-{page_number}-{}",
+        Uuid::new_v4().simple()
+    );
+    let job_dir = match contained(&raw_root, &job_rel) {
+        Ok(p) => p,
+        Err(e) => return json_err(e.to_string(), StatusCode::BAD_REQUEST, "INVALID_PATH"),
+    };
+    if let Err(e) = tokio::fs::create_dir_all(&job_dir).await {
+        return json_err(
+            format!("创建图片临时目录失败: {e}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "FILESYSTEM",
+        );
+    }
+    let _cleanup = TempDirGuard(job_dir.clone());
+
+    let max_bytes = state.settings.max_page_bytes;
+    let stem = format!("{page_number:06}");
+    let part_path = job_dir.join(format!("{stem}.part"));
+    let mut file = match tokio::fs::File::create(&part_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return json_err(
+                format!("创建临时图片文件失败: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "FILESYSTEM",
+            )
+        }
+    };
+
+    let mut written: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                return json_err(
+                    format!("读取节点上传图片流失败: {e}"),
+                    StatusCode::BAD_REQUEST,
+                    "NETWORK",
+                )
+            }
+        };
+        written = written.saturating_add(chunk.len() as u64);
+        if written > max_bytes {
+            return json_err(
+                "图片超出大小限制",
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "SIZE_LIMIT",
+            );
+        }
+        if let Err(e) = file.write_all(&chunk).await {
+            return json_err(
+                format!("写入宿主机临时图片失败: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "FILESYSTEM",
+            );
+        }
+    }
+    if written == 0 {
+        return json_err("上传的图片为空", StatusCode::BAD_REQUEST, "BAD_IMAGE");
+    }
+    if let Err(e) = file.flush().await {
+        return json_err(
+            format!("刷新宿主机临时图片失败: {e}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "FILESYSTEM",
+        );
+    }
+    drop(file);
+
+    let policy = state.settings.image_policy();
+    let max_pixels = policy.max_pixels;
+    let dir_for_proc = job_dir.clone();
+    let stem_for_proc = stem.clone();
+    let processed = match tokio::task::spawn_blocking(move || {
+        let ext = detect_image_ext(&part_path, max_bytes, max_pixels)?;
+        let img_path = dir_for_proc.join(format!("{stem_for_proc}{ext}"));
+        std::fs::rename(&part_path, &img_path).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            JobError::job("FILESYSTEM", format!("保存原始图片失败: {e}"), false)
+        })?;
+        optimize_and_slice_page(
+            &img_path,
+            &dir_for_proc,
+            &stem_for_proc,
+            &policy,
+            is_first_image,
+            segments,
+            if segments > 1 {
+                Some(descramble_dynamic_image)
+            } else {
+                None
+            },
+        )
+    })
+    .await
+    {
+        Ok(Ok(files)) => files,
+        Ok(Err(e)) => {
+            let status = if e.code() == "SIZE_LIMIT" {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return json_err(e.to_string(), status, e.code());
+        }
+        Err(e) => {
+            return json_err(
+                format!("宿主机图片处理线程异常: {e}"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL",
+            )
+        }
+    };
+
+    let total_slices = processed.len();
+    let mut image_urls = Vec::with_capacity(total_slices);
+    for (si, ufile) in processed.iter().enumerate() {
+        let ext = ufile
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_else(|| ".jpg".to_string());
+        let page_token = if total_slices == 1 {
+            format!("{page_number:04}")
+        } else {
+            format!("{page_number:04}_{:02}", si + 1)
+        };
+        let s3_key = state
+            .s3
+            .as_ref()
+            .filter(|s| s.is_configured())
+            .and_then(|s3| {
+                s3.build_key(&storage_id, chapter_ordinal, &page_token, &ext, &version)
+                    .ok()
+            });
+
+        let url = if let Some(ref tg) = state.telegraph {
+            match tg
+                .upload_image_with_meta(
+                    ufile,
+                    Some(&storage_id),
+                    Some(chapter_ordinal),
+                    Some(&page_token),
+                    Some(&version),
+                    s3_key.as_deref(),
+                )
+                .await
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    return json_err(
+                        e.to_string(),
+                        StatusCode::BAD_GATEWAY,
+                        e.code(),
+                    )
+                }
+            }
+        } else {
+            match state
+                .syncer
+                .storage()
+                .upload_image(
+                    ufile,
+                    Some(&storage_id),
+                    Some(chapter_ordinal),
+                    Some(&page_token),
+                    Some(&version),
+                    s3_key.as_deref(),
+                )
+                .await
+            {
+                Ok(out) => match out.public_url {
+                    Some(u) => u,
+                    None => {
+                        return json_err(
+                            "存储上传成功但未返回公开访问 URL",
+                            StatusCode::BAD_GATEWAY,
+                            "STORAGE_URL_MISSING",
+                        )
+                    }
+                },
+                Err(e) => {
+                    return json_err(e.to_string(), StatusCode::BAD_GATEWAY, e.code())
+                }
+            }
+        };
+        image_urls.push(url);
+    }
+
+    json_ok(json!({ "image_urls": image_urls }), StatusCode::OK)
 }

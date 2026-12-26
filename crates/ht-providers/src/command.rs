@@ -28,6 +28,11 @@ const PRIVATE_ENV_PREFIXES: &[&str] = &[
     "EXHENTAI_",
     "NHENTAI_",
     "DATABASE_",
+    "WORKER_",
+    "MASTER_",
+    "REDIS_",
+    "SESSION_",
+    "JWT_",
 ];
 
 fn code_re() -> &'static Regex {

@@ -300,7 +300,15 @@ fn encode_bounded_image(
     if size <= MAX_TELEGRAPH_IMAGE_BYTES {
         return Ok(size);
     }
-    let mut work = img.clone();
+    if img.width().min(img.height()) <= 400 {
+        return Ok(size);
+    }
+    let mut work = img.resize_exact(
+        ((img.width() as f64) * 0.85).round().max(400.0) as u32,
+        ((img.height() as f64) * 0.85).round().max(400.0) as u32,
+        FilterType::Triangle,
+    );
+    size = encode_once(&work, q)?;
     while size > MAX_TELEGRAPH_IMAGE_BYTES && work.width().min(work.height()) > 400 {
         let nw = ((work.width() as f64) * 0.85).round().max(400.0) as u32;
         let nh = ((work.height() as f64) * 0.85).round().max(400.0) as u32;
@@ -398,14 +406,17 @@ pub fn optimize_and_slice_page(
     }
 
     let mut img = open_image_by_content(input_path)?;
+    // Flatten alpha onto white BEFORE descrambling so transparent areas don't turn black.
+    img = flatten_alpha_if_needed(img);
     if descramble_segments > 0 {
         if let Some(f) = descramble_fn {
             img = f(img, descramble_segments);
         }
     }
-    img = flatten_alpha_if_needed(img);
     let grayscale = is_grayscale(&img, policy.grayscale_threshold);
-    let (target_w, target_q) = if grayscale {
+    let (target_w, target_q) = if !policy.image_optimize_enabled {
+        (0, 92)
+    } else if grayscale {
         (policy.max_width_bw, policy.quality_bw)
     } else {
         (policy.max_width_color, policy.quality_color)
@@ -431,9 +442,10 @@ pub fn optimize_and_slice_page(
     } else {
         8000
     };
-    let should_slice = (policy.max_slice_height > 0 && h > strip_threshold && ratio > 3.5)
-        || (w + h > 9500)
-        || (ratio > 18.0);
+    let should_slice = policy.image_optimize_enabled
+        && ((policy.max_slice_height > 0 && h > strip_threshold && ratio > 3.5)
+            || (w + h > 9500)
+            || (ratio > 18.0));
 
     let ranges = if should_slice {
         let base_h = if policy.max_slice_height > 0 {
@@ -460,16 +472,25 @@ pub fn optimize_and_slice_page(
         };
         let dest = output_dir.join(part_name);
         let tmp = output_dir.join(format!("{stem}_tmp_{idx}{out_ext}"));
-        let slice_img = if ranges.len() == 1 {
-            img.clone()
+        let out_bytes = if ranges.len() == 1 {
+            encode_bounded_image(&img, grayscale, target_q, want_webp, &tmp)
         } else {
-            img.crop_imm(0, *y, w, *slice_h)
-        };
-        let out_bytes = encode_bounded_image(&slice_img, grayscale, target_q, want_webp, &tmp)
-            .map_err(|e| JobError::job("BAD_IMAGE", format!("图片编码失败: {e}"), false))?;
+            let slice_img = img.crop_imm(0, *y, w, *slice_h);
+            encode_bounded_image(&slice_img, grayscale, target_q, want_webp, &tmp)
+        }
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            JobError::job("BAD_IMAGE", format!("图片编码失败: {e}"), false)
+        })?;
         total_out_bytes = total_out_bytes.saturating_add(out_bytes);
-        fs::rename(&tmp, &dest)
-            .map_err(|e| JobError::job("FILESYSTEM", format!("保存优化图片失败: {e}"), false))?;
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(JobError::job(
+                "FILESYSTEM",
+                format!("保存优化图片失败: {e}"),
+                false,
+            ));
+        }
         outputs.push(dest);
     }
 

@@ -1,6 +1,6 @@
 use futures_util::StreamExt;
 use ht_core::{manga_display_id, source_display_name, JobError};
-use ht_storage::{upload_catbox, upload_telegraph_proxy, S3Client};
+use ht_storage::{upload_catbox, upload_telegraph_proxy, MultiStorage, S3Client};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -317,8 +317,36 @@ async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
     out
 }
 
+fn is_safe_warm_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let port_ok = matches!(
+        (parsed.scheme(), parsed.port()),
+        ("https", None | Some(443)) | ("http", None | Some(80))
+    );
+    if !port_ok {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = parsed.host() else {
+        return false;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    !(lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.parse::<std::net::IpAddr>().is_ok())
+}
+
 pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
-    if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+    if !is_safe_warm_url(page_url) {
         return false;
     }
     let mut page_ok = false;
@@ -354,6 +382,9 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
     }
 
     async fn fetch_img(http: &Client, url: &str, retries: usize) -> bool {
+        if !is_safe_warm_url(url) {
+            return false;
+        }
         for attempt in 0..=retries {
             if let Ok(resp) = http
                 .get(url)
@@ -436,6 +467,7 @@ pub struct TelegraphClient {
     pub token_file: Option<PathBuf>,
     pub catbox_userhash: String,
     pub s3: Option<S3Client>,
+    pub storage: Option<MultiStorage>,
     pub max_images_per_page: usize,
 }
 
@@ -481,8 +513,14 @@ impl TelegraphClient {
             token_file,
             catbox_userhash: catbox_userhash.trim().to_string(),
             s3,
+            storage: None,
             max_images_per_page: max_images_per_page.max(1),
         }
+    }
+
+    pub fn with_storage(mut self, storage: MultiStorage) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     pub fn http(&self) -> &Client {
@@ -609,6 +647,19 @@ impl TelegraphClient {
         image_path: &Path,
         s3_key: Option<&str>,
     ) -> Result<String, JobError> {
+        self.upload_image_with_meta(image_path, None, None, None, None, s3_key)
+            .await
+    }
+
+    pub async fn upload_image_with_meta(
+        &self,
+        image_path: &Path,
+        storage_id: Option<&str>,
+        chapter_ordinal: Option<i64>,
+        page_token: Option<&str>,
+        version: Option<&str>,
+        s3_key: Option<&str>,
+    ) -> Result<String, JobError> {
         if !image_path.is_file() {
             return Err(JobError::job(
                 "TELEGRAPH_ERROR",
@@ -616,7 +667,32 @@ impl TelegraphClient {
                 false,
             ));
         }
-        if let Some(ref s3) = self.s3 {
+        if let Some(ref multi) = self.storage {
+            match multi
+                .upload_image(
+                    image_path,
+                    storage_id,
+                    chapter_ordinal,
+                    page_token,
+                    version,
+                    s3_key,
+                )
+                .await
+            {
+                Ok(outcome) => {
+                    if let Some(url) = outcome.public_url {
+                        return Ok(url);
+                    }
+                    // Local primary succeeded without a public URL (and cloud backup didn't return one):
+                    // fall back to HTTP image host so Telegraph receives a valid HTTPS src URL.
+                }
+                Err(e) => {
+                    if multi.is_cloud_enabled() || multi.is_local_enabled() {
+                        return Err(e);
+                    }
+                }
+            }
+        } else if let Some(ref s3) = self.s3 {
             if s3.is_configured() {
                 return s3.upload_file(image_path, s3_key).await;
             }
@@ -629,7 +705,14 @@ impl TelegraphClient {
                 u
             }
         };
-        if target.contains("catbox.moe") {
+        let is_catbox = url::Url::parse(target)
+            .ok()
+            .is_some_and(|u| {
+                u.scheme() == "https"
+                    && u.host_str()
+                        .is_some_and(|h| h == "catbox.moe" || h.ends_with(".catbox.moe"))
+            });
+        if is_catbox {
             return upload_catbox(&self.http, target, &self.catbox_userhash, image_path).await;
         }
         match upload_telegraph_proxy(&self.http, target, image_path).await {

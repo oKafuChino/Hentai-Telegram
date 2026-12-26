@@ -6,7 +6,8 @@ pub mod reference;
 pub mod security;
 
 pub use config::{
-    normalize_worker_sources, Settings, VALID_DISPATCH_POLICIES, VALID_WORKER_SOURCES,
+    normalize_storage_target, normalize_worker_sources, Settings, VALID_DISPATCH_POLICIES,
+    VALID_STORAGE_TARGETS, VALID_WORKER_SOURCES,
 };
 pub use errors::JobError;
 pub use models::{

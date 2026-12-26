@@ -10,7 +10,9 @@ name = "hentai-telegram-agent"
 path = "src/main.rs"
 
 [features]
-default = ["webp-lossy"]
+# Keep agent-rs pure-Rust and ultra-lightweight by default (Master compresses with libwebp).
+# Pass `--features webp-lossy` only if you want local libwebp encoding on a beefy worker.
+default = []
 webp-lossy = ["ht-media/webp-lossy"]
 
 [dependencies]

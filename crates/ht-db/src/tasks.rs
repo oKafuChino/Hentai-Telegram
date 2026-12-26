@@ -480,7 +480,8 @@ impl Db {
         let now = unix_now();
         self.with_conn(|db| {
             db.query_row(
-                "SELECT * FROM tasks WHERE status='QUEUED' OR (status='RETRY_WAIT' AND next_at <= ?) \
+                "SELECT * FROM tasks WHERE (status='QUEUED' OR (status='RETRY_WAIT' AND next_at <= ?)) \
+                 AND cancel_requested=0 AND assigned_node_id IS NULL \
                  ORDER BY created_at ASC, rowid ASC LIMIT 1",
                 [now],
                 row_to_task,
@@ -494,7 +495,7 @@ impl Db {
         let now = unix_now();
         self.with_tx(|db| {
             db.execute(
-                "UPDATE tasks SET status='QUEUED', error_code=NULL, error=NULL, \
+                "UPDATE tasks SET status='QUEUED', phase='queued', error_code=NULL, error=NULL, \
                  progress='磁盘空间已恢复，重新排队', updated_at=? \
                  WHERE status='PAUSED_DISK' AND cancel_requested=0",
                 [now],

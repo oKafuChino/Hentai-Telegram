@@ -15,6 +15,7 @@ use ht_core::{
     manga_display_id, normalize_source_alias, normalize_tags, JobError, GALLERY_SOURCES,
 };
 use ht_db::{BatchRow, MangaPatch, NodeConfigPatch, TaskRow};
+use ht_storage::{StorageConfigPatch, StorageTarget};
 use ht_tg_api::channel_post_link;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -168,6 +169,7 @@ pub async fn get_me(
 ) -> Response {
     let ch = state.settings.telegram_channel_id.trim();
     let ch_url = ch.strip_prefix('@').map(|u| format!("https://t.me/{u}"));
+    let storage_status = state.syncer.storage().status();
     json_ok(
         json!({
             "user": sess.user,
@@ -175,11 +177,17 @@ pub async fn get_me(
             "channel_url": ch_url,
             "send_bot_notifications": state.settings.miniapp_send_bot_notifications,
             "r2_configured": state.s3.as_ref().map(|s| s.is_configured()).unwrap_or(false),
+            "storage_mode": storage_status.mode,
+            "storage_primary": storage_status.effective_primary.as_str(),
+            "storage_backup": storage_status.effective_backup.map(|b| b.as_str()),
+            "local_storage_enabled": storage_status.config.local_enabled,
+            "cloud_storage_enabled": storage_status.config.cloud_enabled,
             "updater_configured": state.updater.is_some(),
             "git_revision": state.inspector.git_revision(),
             "max_batch_items": MAX_BATCH_ITEMS,
             "features": {
                 "multi_node": state.settings.multi_node_enabled,
+                "multi_storage": true,
                 "metadata_edit": true,
             }
         }),
@@ -644,22 +652,49 @@ pub async fn create_node(State(state): State<AppState>, Json(body): Json<Value>)
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let caps: Vec<String> = body
-        .get("capabilities")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .filter(|v: &Vec<String>| !v.is_empty())
-        .unwrap_or_else(|| {
-            vec!["jmcomic", "exhentai", "ehentai", "nhentai"]
-                .into_iter()
-                .map(String::from)
-                .collect()
-        });
-    let priority = body.get("priority").and_then(|v| v.as_i64()).unwrap_or(0);
+    let caps: Vec<String> = match body.get("capabilities") {
+        None | Some(Value::Null) => vec!["jmcomic", "exhentai", "ehentai", "nhentai"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        Some(Value::Array(a)) => {
+            let mut parsed = Vec::with_capacity(a.len());
+            for item in a {
+                let Some(s) = item.as_str() else {
+                    return json_err(
+                        "capabilities 元素必须是字符串",
+                        StatusCode::BAD_REQUEST,
+                        "BAD_REQUEST",
+                    );
+                };
+                parsed.push(s.to_string());
+            }
+            if parsed.is_empty() {
+                return json_err(
+                    "capabilities 至少包含一个图源",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                );
+            }
+            parsed
+        }
+        Some(_) => {
+            return json_err(
+                "capabilities 必须是字符串数组",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let priority = match body.get("priority") {
+        None => 0,
+        Some(v) => match v.as_i64() {
+            Some(p) => p,
+            None => {
+                return json_err("priority 必须是整数", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+            }
+        },
+    };
     match state.db.create_worker_node(name, &caps, None, priority) {
         Ok((row, token)) => json_ok(
             json!({ "node": state.inspector.format_worker_node(&row, None), "token": token }),
@@ -677,23 +712,71 @@ pub async fn update_node(
     if node_id == "local" {
         let _ = state.inspector.collect_local_snapshot().await;
     }
+    let drain_requested = match body.get("drain_requested") {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                return json_err(
+                    "drain_requested 必须是布尔值",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        },
+    };
+    let enabled = match body.get("enabled") {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                return json_err("enabled 必须是布尔值", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+            }
+        },
+    };
+    let priority = match body.get("priority") {
+        None => None,
+        Some(v) => match v.as_i64() {
+            Some(p) => Some(p),
+            None => {
+                return json_err("priority 必须是整数", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+            }
+        },
+    };
+    let capabilities = match body.get("capabilities") {
+        None => None,
+        Some(Value::Array(a)) => {
+            let mut parsed = Vec::with_capacity(a.len());
+            for item in a {
+                let Some(s) = item.as_str() else {
+                    return json_err(
+                        "capabilities 元素必须是字符串",
+                        StatusCode::BAD_REQUEST,
+                        "BAD_REQUEST",
+                    );
+                };
+                parsed.push(s.to_string());
+            }
+            Some(parsed)
+        }
+        Some(_) => {
+            return json_err(
+                "capabilities 必须是字符串数组",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
     let patch = NodeConfigPatch {
         name: body.get("name").and_then(|v| v.as_str()).map(String::from),
-        capabilities: body
-            .get("capabilities")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            }),
-        drain_requested: body.get("drain_requested").and_then(|v| v.as_bool()),
-        enabled: body.get("enabled").and_then(|v| v.as_bool()),
+        capabilities,
+        drain_requested,
+        enabled,
         affinity_mode: body
             .get("affinity_mode")
             .and_then(|v| v.as_str())
             .map(String::from),
-        priority: body.get("priority").and_then(|v| v.as_i64()),
+        priority,
     };
     let row = match state.db.update_node_config(&node_id, patch) {
         Ok(r) => r,
@@ -789,7 +872,12 @@ pub async fn get_logs(State(state): State<AppState>, Query(q): Query<LogsQuery>)
     let all = state.diagnostics.logs.lines();
     let filtered: Vec<String> = all
         .into_iter()
-        .filter(|line| level.is_empty() || level == "ALL" || line.contains(&format!(" {level} ")))
+        .filter(|line| {
+            level.is_empty()
+                || level == "ALL"
+                || line.contains(&format!("\"level\":\"{level}\""))
+                || line.contains(&format!(" {level} "))
+        })
         .filter(|line| keyword.is_empty() || line.to_ascii_lowercase().contains(&keyword))
         .collect();
     let total = filtered.len();
@@ -819,8 +907,8 @@ pub async fn list_manga(
         q.source.as_deref().unwrap_or(""),
         q.status.as_deref().unwrap_or(""),
         q.sort.as_deref().unwrap_or("newest"),
-        q.page.unwrap_or(1),
-        q.page_size.unwrap_or(20),
+        q.page.unwrap_or(1).clamp(1, 1_000_000),
+        q.page_size.unwrap_or(20).clamp(1, 100),
     ) {
         Ok(d) => d,
         Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
@@ -1243,10 +1331,73 @@ pub async fn backup_r2(
     State(state): State<AppState>,
     Extension(sess): Extension<TgSession>,
 ) -> Response {
-    match state.service.backup_library_to_r2(sess.user_id).await {
+    match state.service.backup_library(sess.user_id).await {
         Ok(v) => json_ok(v, StatusCode::OK),
         Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
     }
+}
+
+pub async fn restore_library(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let val = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let overwrite = val
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let raw_target = val
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let preferred = if raw_target.is_empty() || raw_target == "auto" {
+        None
+    } else {
+        match StorageTarget::parse_alias(&raw_target) {
+            Ok(t) => Some(t),
+            Err(e) => return json_err(e, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        }
+    };
+    match state
+        .service
+        .restore_library(sess.user_id, overwrite, preferred)
+        .await
+    {
+        Ok(v) => json_ok(v, StatusCode::OK),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
+pub async fn get_storage(State(state): State<AppState>) -> Response {
+    let status = state.syncer.storage().status();
+    json_ok(
+        serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+        StatusCode::OK,
+    )
+}
+
+pub async fn update_storage(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let patch = StorageConfigPatch {
+        local_enabled: body.get("local_enabled").and_then(|v| v.as_bool()),
+        cloud_enabled: body.get("cloud_enabled").and_then(|v| v.as_bool()),
+        primary: body
+            .get("primary")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        backup_enabled: body.get("backup_enabled").and_then(|v| v.as_bool()),
+        backup_media: body.get("backup_media").and_then(|v| v.as_bool()),
+    };
+    if let Err(e) = state.syncer.storage().update_config(patch, Some(&state.db)) {
+        return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST");
+    }
+    let status = state.syncer.storage().status();
+    json_ok(
+        serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+        StatusCode::OK,
+    )
 }
 
 pub async fn trigger_update(

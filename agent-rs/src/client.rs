@@ -1,12 +1,14 @@
 use crate::error::AgentError;
 use crate::models::{
     ApiEnvelope, ClaimResponse, CompleteChapterPayload, HeartbeatRequest, HeartbeatResponse, Page,
-    PresignResponse, ProgressResponse,
+    PresignResponse, ProgressResponse, RawUploadResponse,
 };
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct MasterClient {
@@ -122,6 +124,7 @@ impl MasterClient {
         if let Some(msg) = progress {
             payload.insert("progress".to_string(), json!(msg));
         }
+        Self::validate_task_id(task_id)?;
         let path = format!("/api/worker/v1/tasks/{task_id}/progress");
         let data = self.post_json(&path, &payload, false).await?;
         data.ok_or_else(|| AgentError::job("MASTER_API_ERROR", "进度响应缺少 data", true))
@@ -143,6 +146,7 @@ impl MasterClient {
         if let Some(u) = image_urls {
             payload.insert("image_urls".to_string(), json!(u));
         }
+        Self::validate_task_id(task_id)?;
         let path = format!("/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/checkpoint");
         let data = self.post_json(&path, &payload, false).await?;
         data.ok_or_else(|| AgentError::job("MASTER_API_ERROR", "章节检查点响应缺少 data", true))
@@ -158,6 +162,7 @@ impl MasterClient {
             "lease_token": lease_token,
             "chapters": chapters,
         });
+        Self::validate_task_id(task_id)?;
         let path = format!("/api/worker/v1/tasks/{task_id}/complete");
         let _: Option<Value> = self.post_json(&path, &payload, false).await?;
         Ok(())
@@ -182,8 +187,21 @@ impl MasterClient {
             "delay": delay,
             "cancelled": cancelled,
         });
+        Self::validate_task_id(task_id)?;
         let path = format!("/api/worker/v1/tasks/{task_id}/fail");
         let _: Option<Value> = self.post_json(&path, &payload, false).await?;
+        Ok(())
+    }
+
+    fn validate_task_id(task_id: &str) -> Result<(), AgentError> {
+        if task_id.is_empty()
+            || task_id.len() > 128
+            || !task_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(AgentError::job("INVALID_TASK_ID", "无效的任务 ID 格式", false));
+        }
         Ok(())
     }
 
@@ -206,5 +224,121 @@ impl MasterClient {
             .post_json("/api/worker/v1/storage/presign", &payload, false)
             .await?;
         data.ok_or_else(|| AgentError::job("MASTER_API_ERROR", "预签名响应缺少 data", true))
+    }
+
+    /// Stream a raw downloaded image file directly from disk to Master so Master
+    /// handles descrambling, resizing, compression (libwebp), and storage upload.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_raw_page(
+        &self,
+        upload_http: &Client,
+        task_id: &str,
+        chapter_id: i64,
+        page_number: u32,
+        lease_token: &str,
+        chapter_ordinal: i64,
+        is_first_image: bool,
+        descramble_segments: usize,
+        file_path: &Path,
+    ) -> Result<Vec<String>, AgentError> {
+        Self::validate_task_id(task_id)?;
+        let meta = tokio::fs::metadata(file_path)
+            .await
+            .map_err(|e| AgentError::job("FILESYSTEM", format!("读取原始图片失败: {e}"), false))?;
+        let file_len = meta.len();
+        if file_len == 0 {
+            return Err(AgentError::job("BAD_IMAGE", "原始图片为空", false));
+        }
+
+        let url = format!(
+            "{}/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/pages/{page_number}/raw",
+            self.base_url
+        );
+
+        for attempt in 0..3 {
+            let file = tokio::fs::File::open(file_path).await.map_err(|e| {
+                AgentError::job("FILESYSTEM", format!("打开原始图片失败: {e}"), false)
+            })?;
+            let resp = upload_http
+                .post(&url)
+                .bearer_auth(&self.token)
+                .header("X-Lease-Token", lease_token)
+                .header("X-Chapter-Ordinal", chapter_ordinal.to_string())
+                .header(
+                    "X-Is-First-Image",
+                    if is_first_image { "true" } else { "false" },
+                )
+                .header("X-Descramble-Segments", descramble_segments.to_string())
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", file_len.to_string())
+                .body(reqwest::Body::from(file))
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    let envelope: Option<ApiEnvelope<RawUploadResponse>> =
+                        serde_json::from_str(&text).ok();
+
+                    if status.as_u16() == 409 {
+                        let msg = envelope
+                            .and_then(|e| e.error)
+                            .unwrap_or_else(|| "任务租约冲突或已过期".to_string());
+                        return Err(AgentError::LeaseLost(msg));
+                    }
+
+                    if status.is_success() {
+                        if let Some(env) = envelope {
+                            if env.ok {
+                                if let Some(data) = env.data {
+                                    if !data.image_urls.is_empty() {
+                                        return Ok(data.image_urls);
+                                    }
+                                }
+                            } else {
+                                return Err(AgentError::job(
+                                    "MASTER_API_ERROR",
+                                    env.error.unwrap_or_else(|| "宿主机处理图片失败".to_string()),
+                                    false,
+                                ));
+                            }
+                        }
+                        return Err(AgentError::job(
+                            "MASTER_API_ERROR",
+                            "宿主机图片上传响应无效",
+                            true,
+                        ));
+                    }
+
+                    let msg = envelope
+                        .and_then(|e| e.error)
+                        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                    let retryable = status.is_server_error() || status.as_u16() == 429;
+                    if retryable && attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                        continue;
+                    }
+                    return Err(AgentError::job(
+                        "UPLOAD_ERROR",
+                        format!("传回宿主机压缩失败 ({}): {msg}", status.as_u16()),
+                        retryable,
+                    ));
+                }
+                Err(e) => {
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                        continue;
+                    }
+                    return Err(AgentError::job(
+                        "NETWORK",
+                        format!("传回宿主机连接失败: {e}"),
+                        true,
+                    ));
+                }
+            }
+        }
+        Err(AgentError::job("UPLOAD_ERROR", "传回宿主机重试耗尽", true))
     }
 }

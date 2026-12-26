@@ -199,7 +199,7 @@ pub fn extract_exhentai_cookie(raw_header: &str) -> Option<String> {
 
 fn validate_media_url(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() {
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
@@ -342,19 +342,29 @@ impl EHentaiProvider {
             req = req.header("Cookie", cookie);
         }
 
-        let resp = req.send().await.map_err(|e| {
+        let mut resp = req.send().await.map_err(|e| {
             JobError::job("NETWORK", format!("{} 页面连接失败: {e}", self.name), true)
         })?;
         self.check_status(resp.status().as_u16(), true)?;
-        let bytes = resp.bytes().await.map_err(|e| {
-            JobError::job("NETWORK", format!("{} 页面读取失败: {e}", self.name), true)
-        })?;
-        if bytes.len() > HTML_LIMIT {
+        if resp.content_length().is_some_and(|cl| cl > HTML_LIMIT as u64) {
             return Err(JobError::job(
                 "SIZE_LIMIT",
                 format!("{} 页面超出大小限制", self.name),
                 false,
             ));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            JobError::job("NETWORK", format!("{} 页面读取失败: {e}", self.name), true)
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > HTML_LIMIT {
+                return Err(JobError::job(
+                    "SIZE_LIMIT",
+                    format!("{} 页面超出大小限制", self.name),
+                    false,
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let text = String::from_utf8_lossy(&bytes);
         Ok(parse_gallery_html(&text))

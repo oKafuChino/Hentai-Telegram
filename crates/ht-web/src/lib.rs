@@ -4,7 +4,7 @@ pub mod routes_miniapp;
 pub mod routes_worker;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -136,8 +136,45 @@ async fn spa_tail(state: State<AppState>, Path(tail): Path<String>) -> Response 
     serve_spa_path(state, tail.trim_start_matches('/').to_string()).await
 }
 
+async fn serve_local_media(state: State<AppState>, Path(key): Path<String>) -> Response {
+    let storage = state.syncer.storage();
+    let cfg = storage.config();
+    let allow_public = storage.is_local_enabled()
+        && (cfg.primary == ht_storage::StorageTarget::Local
+            || storage.local().is_some_and(|l| l.has_public_url()));
+    if !allow_public {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(local) = storage.local() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(path) = local.resolve_safe_media_path(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) if m.is_file() && m.len() <= 64 * 1024 * 1024 => m,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, guess_mime(&path))
+            .header(header::CONTENT_LENGTH, meta.len())
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 fn guess_mime(path: &std::path::Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -146,6 +183,7 @@ fn guess_mime(path: &std::path::Path) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
@@ -184,8 +222,22 @@ pub fn build_router(state: AppState) -> Router {
             auth::worker_auth_middleware,
         ));
 
+    // Streaming raw image upload endpoint for lightweight workers offloading
+    // descrambling + compression to the Master host (enforces MAX_PAGE_BYTES inline).
+    let worker_raw_routes = Router::new()
+        .route(
+            "/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/pages/{page_number}/raw",
+            post(routes_worker::upload_raw_page),
+        )
+        .layer(DefaultBodyLimit::disable())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::worker_auth_middleware,
+        ));
+
     let mut router = Router::new()
         .route("/worker/install.sh", get(routes_worker::install_script))
+        .route("/media/{*key}", get(serve_local_media))
         .merge(worker_routes);
 
     if state.settings.miniapp_enabled {
@@ -252,6 +304,14 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/v1/system/backup", post(routes_miniapp::backup_r2))
             .route(
+                "/api/v1/system/restore",
+                post(routes_miniapp::restore_library),
+            )
+            .route(
+                "/api/v1/storage",
+                get(routes_miniapp::get_storage).patch(routes_miniapp::update_storage),
+            )
+            .route(
                 "/api/v1/system/update",
                 post(routes_miniapp::trigger_update),
             )
@@ -271,8 +331,10 @@ pub fn build_router(state: AppState) -> Router {
             .route("/{*tail}", get(spa_tail));
     }
 
-    router
-        .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024))
+    let limited_router = router.layer(RequestBodyLimitLayer::new(2 * 1024 * 1024));
+
+    limited_router
+        .merge(worker_raw_routes)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }

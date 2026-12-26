@@ -662,7 +662,7 @@ impl JmProvider {
                 let mut added = false;
                 for d in discovered.into_iter().rev() {
                     if !st.api_domains.iter().any(|existing| existing == &d) {
-                        st.api_domains.push(d);
+                        st.api_domains.insert(0, d);
                         added = true;
                     }
                 }
@@ -1166,7 +1166,7 @@ impl JmProvider {
         let segments = get_num(detail.photo_id, detail.scramble_id, &filename);
         let image_domains = self.state.lock().await.image_domains.clone();
         let mut downloaded = false;
-        let mut last_err = JobError::job("NETWORK", "JMComic 无可用图床域名", true);
+        let mut last_err: Option<JobError> = None;
 
         for domain in image_domains {
             let url = format!(
@@ -1176,7 +1176,7 @@ impl JmProvider {
             let resp = match self.fetch_image_with_redirects(&url).await {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = e;
+                    last_err = Some(e);
                     continue;
                 }
             };
@@ -1185,34 +1185,37 @@ impl JmProvider {
                 return Err(JobError::job("RATE_LIMIT", "JMComic 图片请求被限流", true));
             }
             if status >= 500 {
-                last_err = JobError::job(
+                last_err = Some(JobError::job(
                     "SERVER_ERROR",
                     format!("JMComic 图床服务异常 ({domain}): HTTP {status}"),
                     true,
-                );
+                ));
                 continue;
             }
             if matches!(status, 404 | 410) {
-                last_err = JobError::job(
+                let not_found_err = JobError::job(
                     "JM_NOT_FOUND",
                     format!("JMComic 图片不存在 ({domain}): HTTP {status}"),
                     false,
                 );
+                if !last_err.as_ref().is_some_and(JobError::retryable) {
+                    last_err = Some(not_found_err);
+                }
                 continue;
             }
             if status != 200 {
-                last_err = JobError::job(
+                last_err = Some(JobError::job(
                     "JM_HTTP",
                     format!("JMComic 图片返回异常状态 ({domain}): HTTP {status}"),
                     true,
-                );
+                ));
                 continue;
             }
 
             match stream_response_to_file(resp, destination, max_bytes, "JMComic").await {
                 Ok(0) => {
                     let _ = tokio::fs::remove_file(destination).await;
-                    last_err = JobError::job("BAD_IMAGE", "JMComic 返回了空图片", true);
+                    last_err = Some(JobError::job("BAD_IMAGE", "JMComic 返回了空图片", true));
                     continue;
                 }
                 Ok(_) => {
@@ -1228,16 +1231,17 @@ impl JmProvider {
                 }
                 Err(e) => {
                     let _ = tokio::fs::remove_file(destination).await;
-                    last_err = e;
-                    if matches!(last_err.code(), "SIZE_LIMIT" | "FILESYSTEM") {
-                        return Err(last_err);
+                    if matches!(e.code(), "SIZE_LIMIT" | "FILESYSTEM") {
+                        return Err(e);
                     }
+                    last_err = Some(e);
                 }
             }
         }
 
         if !downloaded {
-            return Err(last_err);
+            return Err(last_err
+                .unwrap_or_else(|| JobError::job("NETWORK", "JMComic 无可用图床域名", true)));
         }
 
         Ok(segments)

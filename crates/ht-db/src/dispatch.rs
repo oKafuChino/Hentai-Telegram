@@ -125,12 +125,12 @@ impl Db {
                 .optional()
                 .map_err(db_err)?
             {
-                Some(n) if n.enabled && !n.drain_requested => n,
+                Some(n) if n.enabled && !n.drain_requested && n.concurrency_limit > 0 => n,
                 _ => return Ok(None),
             };
 
             let active_cnt = refresh_node_active_count_tx(db, node_id, now)?;
-            if active_cnt >= 1 {
+            if active_cnt >= node.concurrency_limit {
                 return Ok(None);
             }
 
@@ -579,7 +579,7 @@ impl Db {
 
         self.with_tx(|db| {
             let row = verify_lease_tx(db, task_id, node_id, lease_token)?;
-            let attempts = row.attempts + 1;
+            let attempts = row.attempts.saturating_add(1);
             let is_cancel = cancelled || row.cancel_requested || clean_code == "CANCELLED";
 
             if is_cancel {

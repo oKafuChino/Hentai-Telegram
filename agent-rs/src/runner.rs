@@ -271,18 +271,12 @@ impl AgentRunner {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            let _ = self
-                .client
-                .fail_task(
-                    &task_id,
-                    &lease_token,
-                    "INVALID_TASK_ID",
-                    "无效的任务 ID 格式",
-                    false,
-                    0.0,
-                    false,
-                )
-                .await;
+            let log = serde_json::json!({
+                "level": "WARNING",
+                "event": "invalid_task_id_rejected",
+                "task_len": task_id.len(),
+            });
+            eprintln!("{log}");
             return;
         }
         let task_stage = self.staging.join(&task_id);
@@ -416,6 +410,7 @@ impl AgentRunner {
         let source = claimed.task.snapshot.source.as_str();
         let policy = &claimed.policy;
         let storage_mode = claimed.storage.mode.as_str();
+        let compress_on_master = claimed.compress_on_master;
         let fallback_upload_url = claimed
             .storage
             .upload_url
@@ -556,11 +551,34 @@ impl AgentRunner {
                             return Err(e);
                         }
                     };
-                    let ext = match detect_image_ext(&partial, max_bytes, max_pixels) {
-                        Ok(ext) => ext,
-                        Err(e) => {
-                            let _ = tokio::fs::remove_file(&partial).await;
-                            return Err(e);
+                    let ext = if compress_on_master {
+                        // Offload magic-byte sniffing, pixel checks, descrambling, and
+                        // compression completely to the Master host for minimum agent CPU/RAM.
+                        match tokio::fs::metadata(&partial).await {
+                            Ok(m) if m.len() > 0 && m.len() <= max_bytes => ".raw",
+                            _ => {
+                                let _ = tokio::fs::remove_file(&partial).await;
+                                return Err(AgentError::job(
+                                    "SIZE_LIMIT",
+                                    "图片大小无效或超出限制",
+                                    false,
+                                ));
+                            }
+                        }
+                    } else {
+                        let partial_for_sniff = partial.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            detect_image_ext(&partial_for_sniff, max_bytes, max_pixels)
+                        })
+                        .await
+                        .map_err(|e| {
+                            AgentError::job("INTERNAL", format!("图片检测任务异常: {e}"), false)
+                        })? {
+                            Ok(ext) => ext,
+                            Err(e) => {
+                                let _ = tokio::fs::remove_file(&partial).await;
+                                return Err(e);
+                            }
                         }
                     };
                     let final_path = stage.join(format!("{:06}{ext}", page.number));
@@ -609,63 +627,92 @@ impl AgentRunner {
 
                 let is_first_image = ch_idx == 0 && page.number == 1;
                 let descramble_segments = page_segments.remove(&page.number).unwrap_or(0);
-                let policy_clone = policy.clone();
-                let stem = img_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("page")
-                    .to_string();
-                let out_dir = img_path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                let upload_files = tokio::task::spawn_blocking(move || {
-                    optimize_and_slice_page(
-                        &img_path,
-                        &out_dir,
-                        &stem,
-                        &policy_clone,
-                        is_first_image,
-                        descramble_segments,
-                        if descramble_segments > 0 {
-                            Some(descramble_dynamic_image)
-                        } else {
-                            None
-                        },
-                    )
-                })
-                .await
-                .map_err(|e| AgentError::job("INTERNAL", format!("图片处理失败: {e}"), false))??;
-
-                let total_slices = upload_files.len();
-                for (slice_idx, upload_file) in upload_files.iter().enumerate() {
-                    let page_token = if total_slices == 1 {
-                        page.number.to_string()
-                    } else {
-                        format!("{:04}_{:02}", page.number, slice_idx + 1)
-                    };
-                    let url = if storage_mode == "presigned_s3" {
-                        upload_presigned_s3(
-                            &self.client,
+                if compress_on_master {
+                    let urls = self
+                        .client
+                        .upload_raw_page(
                             &self.http,
                             task_id,
+                            chapter.id,
+                            page.number,
                             lease_token,
-                            upload_file,
                             chapter.ordinal,
-                            &page_token,
+                            is_first_image,
+                            descramble_segments,
+                            &img_path,
                         )
-                        .await?
-                    } else {
-                        upload_catbox(
-                            &self.http,
-                            fallback_upload_url,
-                            &self.cfg.catbox_userhash,
-                            upload_file,
+                        .await?;
+                    image_urls.extend(urls);
+                    let _ = tokio::fs::remove_file(&img_path).await;
+                } else {
+                    let policy_clone = policy.clone();
+                    let stem = img_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("page")
+                        .to_string();
+                    let out_dir = img_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let upload_files = tokio::task::spawn_blocking(move || {
+                        optimize_and_slice_page(
+                            &img_path,
+                            &out_dir,
+                            &stem,
+                            &policy_clone,
+                            is_first_image,
+                            descramble_segments,
+                            if descramble_segments > 0 {
+                                Some(descramble_dynamic_image)
+                            } else {
+                                None
+                            },
                         )
-                        .await?
-                    };
-                    image_urls.push(url);
-                    let _ = tokio::fs::remove_file(upload_file).await;
+                    })
+                    .await
+                    .map_err(|e| AgentError::job("INTERNAL", format!("图片处理失败: {e}"), false))??;
+
+                    let total_slices = upload_files.len();
+                    for (slice_idx, upload_file) in upload_files.iter().enumerate() {
+                        let page_token = if total_slices == 1 {
+                            page.number.to_string()
+                        } else {
+                            format!("{:04}_{:02}", page.number, slice_idx + 1)
+                        };
+                        let url = if storage_mode == "presigned_s3" {
+                            upload_presigned_s3(
+                                &self.client,
+                                &self.http,
+                                task_id,
+                                lease_token,
+                                upload_file,
+                                chapter.ordinal,
+                                &page_token,
+                            )
+                            .await?
+                        } else {
+                            let safe_userhash = url::Url::parse(fallback_upload_url)
+                                .ok()
+                                .filter(|u| {
+                                    u.scheme() == "https"
+                                        && u.host_str().is_some_and(|h| {
+                                            h == "catbox.moe" || h.ends_with(".catbox.moe")
+                                        })
+                                })
+                                .map(|_| self.cfg.catbox_userhash.as_str())
+                                .unwrap_or("");
+                            upload_catbox(
+                                &self.http,
+                                fallback_upload_url,
+                                safe_userhash,
+                                upload_file,
+                            )
+                            .await?
+                        };
+                        image_urls.push(url);
+                        let _ = tokio::fs::remove_file(upload_file).await;
+                    }
                 }
 
                 if last_progress_at.elapsed() >= Duration::from_secs(2)
@@ -722,7 +769,7 @@ impl AgentRunner {
 
 fn find_staged_page(stage: &Path, number: u32) -> Option<PathBuf> {
     let prefix = format!("{number:06}.");
-    for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
+    for ext in ["raw", "jpg", "jpeg", "png", "webp", "gif"] {
         let candidate = stage.join(format!("{prefix}{ext}"));
         if candidate.is_file() {
             return Some(candidate);

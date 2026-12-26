@@ -9,6 +9,7 @@ chrono.workspace = true
 ht-core = { path = "../ht-core" }
 ht-db = { path = "../ht-db" }
 ht-service = { path = "../ht-service" }
+ht-storage = { path = "../ht-storage" }
 ht-tg-api = { path = "../ht-tg-api" }
 regex.workspace = true
 rust_xlsxwriter.workspace = true

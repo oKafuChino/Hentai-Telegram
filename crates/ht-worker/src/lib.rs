@@ -462,10 +462,16 @@ impl WorkerContext {
             )?;
 
             let sem = Arc::new(Semaphore::new(policy.download_concurrency.max(1)));
-            let mut handles = Vec::with_capacity(pages.len());
+            let mut join_set = tokio::task::JoinSet::new();
             let mut descramble_map: Vec<(u32, usize)> = Vec::new();
             for page in &pages {
                 if !staged_pages(&ch_stage, page.number).is_empty() {
+                    let segs_file = ch_stage.join(format!("{:06}.segs", page.number));
+                    if let Ok(raw) = std::fs::read_to_string(&segs_file) {
+                        if let Ok(s) = raw.trim().parse::<usize>() {
+                            descramble_map.push((page.number, s));
+                        }
+                    }
                     continue;
                 }
                 let sem = sem.clone();
@@ -474,21 +480,30 @@ impl WorkerContext {
                 let stage = ch_stage.clone();
                 let max_b = policy.max_page_bytes;
                 let max_px = policy.max_pixels;
-                handles.push(tokio::spawn(async move {
+                join_set.spawn(async move {
                     let _permit = sem.acquire().await.map_err(|_| JobError::cancelled())?;
                     let part = stage.join(format!("{:06}.part", p_clone.number));
                     let segs = prov.download_page(&p_clone, &part, max_b).await?;
-                    let ext = detect_image_ext(&part, max_b, max_px)?;
+                    let part_for_sniff = part.clone();
+                    let ext = tokio::task::spawn_blocking(move || {
+                        detect_image_ext(&part_for_sniff, max_b, max_px)
+                    })
+                    .await
+                    .map_err(|e| JobError::job("INTERNAL", format!("图片检测任务异常: {e}"), true))??;
                     let final_path = stage.join(format!("{:06}{ext}", p_clone.number));
-                    std::fs::rename(&part, &final_path).map_err(|e| {
+                    tokio::fs::rename(&part, &final_path).await.map_err(|e| {
                         let _ = std::fs::remove_file(&part);
                         JobError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
                     })?;
+                    if segs > 0 {
+                        let segs_file = stage.join(format!("{:06}.segs", p_clone.number));
+                        let _ = tokio::fs::write(&segs_file, segs.to_string()).await;
+                    }
                     Ok::<(u32, usize), JobError>((p_clone.number, segs))
-                }));
+                });
             }
-            for h in handles {
-                let res = h.await.map_err(|e| {
+            while let Some(joined) = join_set.join_next().await {
+                let res = joined.map_err(|e| {
                     JobError::job("INTERNAL", format!("下载任务异常中止: {e}"), true)
                 })??;
                 descramble_map.push(res);
@@ -544,35 +559,37 @@ impl WorkerContext {
                 })??;
 
                 let total_slices = upload_files.len();
+                let storage_id = manga_storage_id(&manga.source, &manga.source_id);
                 for (si, ufile) in upload_files.iter().enumerate() {
+                    let ext = ufile
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| format!(".{e}"))
+                        .unwrap_or_else(|| ".jpg".to_string());
+                    let token = if total_slices == 1 {
+                        format!("{:04}", page.number)
+                    } else {
+                        format!("{:04}_{:02}", page.number, si + 1)
+                    };
                     let s3_key = self
                         .telegraph
                         .s3
                         .as_ref()
                         .filter(|s| s.is_configured())
                         .and_then(|s3| {
-                            let ext = ufile
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|e| format!(".{e}"))
-                                .unwrap_or_else(|| ".jpg".to_string());
-                            let token = if total_slices == 1 {
-                                format!("{:04}", page.number)
-                            } else {
-                                format!("{:04}_{:02}", page.number, si + 1)
-                            };
-                            s3.build_key(
-                                &manga_storage_id(&manga.source, &manga.source_id),
-                                chapter.ordinal,
-                                &token,
-                                &ext,
-                                &version,
-                            )
-                            .ok()
+                            s3.build_key(&storage_id, chapter.ordinal, &token, &ext, &version)
+                                .ok()
                         });
                     let url = self
                         .telegraph
-                        .upload_image(ufile, s3_key.as_deref())
+                        .upload_image_with_meta(
+                            ufile,
+                            Some(&storage_id),
+                            Some(chapter.ordinal),
+                            Some(&token),
+                            Some(&version),
+                            s3_key.as_deref(),
+                        )
                         .await?;
                     image_urls.push(url);
                     let _ = std::fs::remove_file(ufile);

@@ -6,7 +6,18 @@ use url::Url;
 
 pub const VALID_WORKER_SOURCES: &[&str] = &["jmcomic", "exhentai", "ehentai", "nhentai"];
 pub const VALID_DISPATCH_POLICIES: &[&str] = &["affinity", "strict", "fifo"];
+pub const VALID_STORAGE_TARGETS: &[&str] = &["local", "cloud"];
 pub const DEFAULT_UPLOAD_URL: &str = "https://catbox.moe/user/api.php";
+
+pub fn normalize_storage_target(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local" | "disk" | "fs" => Ok("local".to_string()),
+        "cloud" | "s3" | "r2" | "b2" | "object" => Ok("cloud".to_string()),
+        other => Err(format!(
+            "不支持的存储目标: {other}（可选值: local、cloud、s3、r2、b2）"
+        )),
+    }
+}
 
 fn env_str(name: &str) -> String {
     env::var(name).unwrap_or_default().trim().to_string()
@@ -122,6 +133,12 @@ pub struct Settings {
     pub s3_public_url: String,
     pub s3_region_name: String,
     pub s3_key_prefix: String,
+    pub storage_local_enabled: bool,
+    pub storage_cloud_enabled: bool,
+    pub storage_primary: String,
+    pub storage_backup_enabled: bool,
+    pub storage_backup_media: bool,
+    pub local_storage_public_url: String,
     pub image_format: String,
     pub image_optimize_enabled: bool,
     pub image_jpeg_quality: u8,
@@ -142,6 +159,7 @@ pub struct Settings {
     pub multi_node_enabled: bool,
     pub local_worker_enabled: bool,
     pub worker_api_enabled: bool,
+    pub worker_compress_on_master: bool,
     pub node_lease_seconds: i64,
     pub node_heartbeat_interval: i64,
     pub node_dispatch_policy: String,
@@ -156,6 +174,11 @@ impl fmt::Debug for Settings {
             .field("database_url", &self.database_url)
             .field("storage_root", &self.storage_root)
             .field("s3_bucket_name", &self.s3_bucket_name)
+            .field("storage_local_enabled", &self.storage_local_enabled)
+            .field("storage_cloud_enabled", &self.storage_cloud_enabled)
+            .field("storage_primary", &self.storage_primary)
+            .field("storage_backup_enabled", &self.storage_backup_enabled)
+            .field("storage_backup_media", &self.storage_backup_media)
             .field("miniapp_enabled", &self.miniapp_enabled)
             .field("miniapp_port", &self.miniapp_port)
             .field("multi_node_enabled", &self.multi_node_enabled)
@@ -247,6 +270,53 @@ impl Settings {
             }
         };
 
+        let s3_is_configured = !s3_endpoint.is_empty()
+            && !s3_bucket.is_empty()
+            && !s3_key_id.is_empty()
+            && !s3_secret.is_empty();
+        let storage_local_enabled = env_bool("STORAGE_LOCAL_ENABLED", true);
+        let storage_cloud_enabled = env_bool("STORAGE_CLOUD_ENABLED", s3_is_configured);
+        if !storage_local_enabled && !storage_cloud_enabled {
+            return Err(
+                "STORAGE_LOCAL_ENABLED 和 STORAGE_CLOUD_ENABLED 不能同时为 false".to_string(),
+            );
+        }
+        let raw_primary = env_str("STORAGE_PRIMARY");
+        let storage_primary = if raw_primary.is_empty() {
+            if storage_cloud_enabled && s3_is_configured {
+                "cloud".to_string()
+            } else {
+                "local".to_string()
+            }
+        } else {
+            normalize_storage_target(&raw_primary)?
+        };
+        let storage_backup_enabled = env_bool("STORAGE_BACKUP_ENABLED", true);
+        let storage_backup_media = env_bool("STORAGE_BACKUP_MEDIA", false);
+        let local_storage_public_url = env_str("LOCAL_STORAGE_PUBLIC_URL")
+            .trim_end_matches('/')
+            .to_string();
+        if !local_storage_public_url.is_empty() {
+            if local_storage_public_url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("LOCAL_STORAGE_PUBLIC_URL 不能包含空白或控制字符".to_string());
+            }
+            let parsed = Url::parse(&local_storage_public_url).map_err(|_| {
+                "LOCAL_STORAGE_PUBLIC_URL 必须是合法的 http:// 或 https:// 地址".to_string()
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(
+                    "LOCAL_STORAGE_PUBLIC_URL 必须是合法的 http:// 或 https:// 地址".to_string(),
+                );
+            }
+        }
+
         let mut img_format = env_str("IMAGE_FORMAT").to_ascii_uppercase();
         if img_format.is_empty() {
             img_format = "WEBP".to_string();
@@ -296,6 +366,7 @@ impl Settings {
         let multi_node_enabled = env_bool("MULTI_NODE_ENABLED", false);
         let local_worker_enabled = env_bool("LOCAL_WORKER_ENABLED", true);
         let worker_api_enabled = env_bool("WORKER_API_ENABLED", multi_node_enabled);
+        let worker_compress_on_master = env_bool("WORKER_COMPRESS_ON_MASTER", true);
         let node_lease_seconds = env_i64("NODE_LEASE_SECONDS", 120)?;
         let node_heartbeat_interval = env_i64("NODE_HEARTBEAT_INTERVAL", 20)?;
         if node_lease_seconds < 30 {
@@ -403,6 +474,12 @@ impl Settings {
             s3_public_url: s3_public,
             s3_region_name: s3_region,
             s3_key_prefix: s3_prefix,
+            storage_local_enabled,
+            storage_cloud_enabled,
+            storage_primary,
+            storage_backup_enabled,
+            storage_backup_media,
+            local_storage_public_url,
             image_format: img_format,
             image_optimize_enabled: env_bool("IMAGE_OPTIMIZE_ENABLED", true),
             image_jpeg_quality: env_i64("IMAGE_JPEG_QUALITY", 85)?.clamp(50, 95) as u8,
@@ -424,6 +501,7 @@ impl Settings {
             multi_node_enabled,
             local_worker_enabled,
             worker_api_enabled,
+            worker_compress_on_master,
             node_lease_seconds,
             node_heartbeat_interval,
             node_dispatch_policy,
@@ -453,6 +531,16 @@ impl Settings {
             && !self.s3_bucket_name.is_empty()
             && !self.s3_access_key_id.is_empty()
             && !self.s3_secret_access_key.is_empty()
+    }
+
+    pub fn effective_local_public_url(&self) -> String {
+        if !self.local_storage_public_url.is_empty() {
+            self.local_storage_public_url.clone()
+        } else if self.miniapp_enabled && !self.miniapp_public_url.is_empty() {
+            format!("{}/media", self.miniapp_public_url.trim_end_matches('/'))
+        } else {
+            String::new()
+        }
     }
 
     pub fn image_policy(&self) -> ImagePolicy {
