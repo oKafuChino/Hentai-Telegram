@@ -10,7 +10,7 @@ name = "hentai-telegram-agent"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["webp-lossy"]
 webp-lossy = ["ht-media/webp-lossy"]
 
 [dependencies]
