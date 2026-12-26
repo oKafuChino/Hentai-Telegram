@@ -15,7 +15,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use url::Url;
@@ -104,10 +104,7 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
     if host.is_empty()
         || host.len() > 253
         || !host.contains('.')
-        || host.parse::<std::net::IpAddr>().is_ok()
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host == "localhost"
+        || !ht_core::security::is_safe_public_hostname(host)
         || !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
@@ -554,12 +551,12 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
     }
 }
 
-#[derive(Debug, Clone)]
 struct PhotoDetail {
     photo_id: u64,
     scramble_id: u64,
     images: Vec<String>,
     fetched_at: Instant,
+    ttl: Duration,
 }
 
 struct JmState {
@@ -567,7 +564,7 @@ struct JmState {
     image_domains: Vec<String>,
     last_domain_refresh: Option<Instant>,
     last_setting_check: Option<Instant>,
-    photo_cache: HashMap<u64, PhotoDetail>,
+    photo_cache: HashMap<u64, Arc<PhotoDetail>>,
 }
 
 pub struct JmProvider {
@@ -672,6 +669,10 @@ impl JmProvider {
                 );
                 return added;
             }
+        }
+        {
+            let mut st = self.state.lock().await;
+            st.last_domain_refresh = Some(Instant::now());
         }
         eprintln!("{{\"level\":\"WARNING\",\"event\":\"jm_domains_refresh_failed\"}}");
         false
@@ -874,11 +875,14 @@ impl JmProvider {
                 }
             }
         }
+        {
+            let mut st = self.state.lock().await;
+            st.last_setting_check = Some(Instant::now());
+        }
         if let Ok(setting) = self.api_get_json("/setting").await {
             if let Some(host) = setting.get("img_host").and_then(|v| v.as_str()) {
                 if let Some(norm) = normalize_domain(host) {
                     let mut st = self.state.lock().await;
-                    st.last_setting_check = Some(Instant::now());
                     st.image_domains.retain(|d| d != &norm);
                     st.image_domains.insert(0, norm);
                     st.image_domains.truncate(16);
@@ -887,7 +891,7 @@ impl JmProvider {
         }
     }
 
-    async fn fetch_scramble_id(&self, photo_id: u64) -> u64 {
+    async fn fetch_scramble_id(&self, photo_id: u64) -> (u64, bool) {
         let query = format!(
             "/chapter_view_template?id={photo_id}&mode=vertical&page=0&app_img_shunt=1&express=off"
         );
@@ -898,20 +902,20 @@ impl JmProvider {
             if let Some(caps) = scramble_id_re().captures(&html) {
                 if let Ok(val) = caps[1].parse::<u64>() {
                     if val > 0 {
-                        return val;
+                        return (val, false);
                     }
                 }
             }
         }
-        DEFAULT_SCRAMBLE_ID
+        (DEFAULT_SCRAMBLE_ID, true)
     }
 
-    async fn get_photo_detail(&self, photo_id: u64) -> Result<PhotoDetail, JobError> {
+    async fn get_photo_detail(&self, photo_id: u64) -> Result<Arc<PhotoDetail>, JobError> {
         {
             let st = self.state.lock().await;
             if let Some(cached) = st.photo_cache.get(&photo_id) {
-                if cached.fetched_at.elapsed() < CHAPTER_CACHE_TTL {
-                    return Ok(cached.clone());
+                if cached.fetched_at.elapsed() < cached.ttl {
+                    return Ok(Arc::clone(cached));
                 }
             }
         }
@@ -948,17 +952,22 @@ impl JmProvider {
             ));
         }
 
-        let scramble_id = match parse_u64_field(data.get("scramble_id")) {
-            Some(v) if v > 0 => v,
+        let (scramble_id, is_fallback) = match parse_u64_field(data.get("scramble_id")) {
+            Some(v) if v > 0 => (v, false),
             _ => self.fetch_scramble_id(photo_id).await,
         };
 
-        let detail = PhotoDetail {
+        let detail = Arc::new(PhotoDetail {
             photo_id,
             scramble_id,
             images,
             fetched_at: Instant::now(),
-        };
+            ttl: if is_fallback {
+                Duration::from_secs(30)
+            } else {
+                CHAPTER_CACHE_TTL
+            },
+        });
 
         let mut st = self.state.lock().await;
         if st.photo_cache.len() >= CHAPTER_CACHE_MAX && !st.photo_cache.contains_key(&photo_id) {
@@ -971,7 +980,7 @@ impl JmProvider {
                 st.photo_cache.remove(&oldest_key);
             }
         }
-        st.photo_cache.insert(photo_id, detail.clone());
+        st.photo_cache.insert(photo_id, Arc::clone(&detail));
         Ok(detail)
     }
 
@@ -1016,15 +1025,29 @@ impl JmProvider {
                     (next.scheme(), next.port()),
                     ("https", None | Some(443)) | ("http", None | Some(80))
                 );
-                let host_ok = next.host_str().and_then(normalize_domain).is_some();
+                let next_host = next.host_str().and_then(normalize_domain);
                 if !matches!(next.scheme(), "http" | "https")
                     || (current.scheme() == "https" && next.scheme() != "https")
                     || !next.username().is_empty()
                     || next.password().is_some()
                     || !port_ok
-                    || !host_ok
+                    || next_host.is_none()
                 {
                     return Err(JobError::job("NETWORK", "JMComic 图片重定向不安全", true));
+                }
+                let host_str = next_host.unwrap();
+                let port = next.port_or_known_default().unwrap_or(443);
+                if let Ok(addrs) = tokio::net::lookup_host((host_str.as_str(), port)).await {
+                    let mut saw_any = false;
+                    for addr in addrs {
+                        saw_any = true;
+                        if !ht_core::security::is_public_ip(addr.ip()) {
+                            return Err(JobError::job("NETWORK", "JMComic 图片重定向目标为内网地址", false));
+                        }
+                    }
+                    if !saw_any {
+                        return Err(JobError::job("NETWORK", "JMComic 图片重定向域名无法解析", true));
+                    }
                 }
                 current = next;
                 continue;

@@ -18,6 +18,8 @@ services:
       - "127.0.0.1:${MINIAPP_PORT:-8080}:${MINIAPP_PORT:-8080}"
     restart: unless-stopped
     init: true
+    security_opt:
+      - no-new-privileges:true
     stop_grace_period: 30s
     mem_limit: 1g
     cpus: 1.0
@@ -33,9 +35,11 @@ services:
         max-file: "3"
 
   tunnel:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.2
     profiles: ["tunnel"]
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+    command: tunnel --no-autoupdate run
     depends_on:
       - app
     restart: unless-stopped

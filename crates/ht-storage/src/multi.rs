@@ -1,12 +1,19 @@
-use crate::local::{LocalStorageInfo, LocalStore};
+use crate::local::{LocalInventoryStats, LocalStorageInfo, LocalStore};
 use crate::s3::S3Client;
+use ht_core::security::unix_now;
 use ht_core::{normalize_storage_target, JobError, Settings};
 use ht_db::Db;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tracing::{info, warn};
+
+const MAX_SYNC_OBJECTS: usize = 50_000;
+const MAX_SYNC_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SYNC_ERROR_SAMPLES: usize = 20;
+const ALLOWED_SYNC_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 pub const STORAGE_CONFIG_DB_KEY: &str = "storage_config";
 
@@ -209,10 +216,107 @@ pub struct RestoreLibraryResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudStorageInfo {
     pub configured: bool,
+    pub endpoint: String,
     pub bucket: String,
     pub region: String,
+    pub key_prefix: String,
     pub public_url: String,
     pub backup_key: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDirection {
+    #[default]
+    PrimaryToBackup,
+    LocalToCloud,
+    CloudToLocal,
+    Bidirectional,
+}
+
+impl SyncDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncDirection::PrimaryToBackup => "primary_to_backup",
+            SyncDirection::LocalToCloud => "local_to_cloud",
+            SyncDirection::CloudToLocal => "cloud_to_local",
+            SyncDirection::Bidirectional => "bidirectional",
+        }
+    }
+
+    pub fn parse_alias(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "primary_to_backup" | "p2b" | "primary" => {
+                Ok(SyncDirection::PrimaryToBackup)
+            }
+            "local_to_cloud" | "l2c" | "push" | "upload" => Ok(SyncDirection::LocalToCloud),
+            "cloud_to_local" | "c2l" | "pull" | "download" => Ok(SyncDirection::CloudToLocal),
+            "bidirectional" | "both" | "bi" | "2way" | "all" => Ok(SyncDirection::Bidirectional),
+            other => Err(format!(
+                "不支持的同步方向: {other}（可选: primary_to_backup、local_to_cloud、cloud_to_local、bidirectional）"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageScanReport {
+    pub scanned_at: f64,
+    pub local_file_count: usize,
+    pub local_total_bytes: u64,
+    pub local_manga_dirs: usize,
+    pub cloud_scanned: bool,
+    pub cloud_file_count: usize,
+    pub cloud_total_bytes: u64,
+    pub cloud_backup_exists: Option<bool>,
+    pub cloud_backup_size_bytes: Option<u64>,
+    pub cloud_error: Option<String>,
+    pub in_sync_count: usize,
+    pub local_only_count: usize,
+    pub cloud_only_count: usize,
+    pub local_only_bytes: u64,
+    pub cloud_only_bytes: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaSyncResult {
+    pub direction: String,
+    pub skipped_reason: Option<String>,
+    pub scanned_local: usize,
+    pub scanned_cloud: usize,
+    pub copied_to_cloud: usize,
+    pub copied_to_local: usize,
+    pub bytes_transferred: u64,
+    pub skipped_existing: usize,
+    pub failed_count: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FullLibrarySyncResult {
+    pub ok: bool,
+    pub metadata: BackupSyncResult,
+    pub media: Option<MediaSyncResult>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullFromCloudResult {
+    pub ok: bool,
+    pub scanned_cloud: usize,
+    pub downloaded_files: usize,
+    pub skipped_existing: usize,
+    pub overwritten_files: usize,
+    pub bytes_transferred: u64,
+    pub backup_pulled: bool,
+    pub backup_size_bytes: Option<u64>,
+    pub db_imported_manga: Option<i64>,
+    pub db_skipped_manga: Option<i64>,
+    pub failed_count: usize,
+    pub truncated: bool,
+    pub errors: Vec<String>,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +328,7 @@ pub struct MultiStorageStatus {
     pub local_available: bool,
     pub cloud_available: bool,
     pub local: Option<LocalStorageInfo>,
+    pub local_inventory: Option<LocalInventoryStats>,
     pub cloud: Option<CloudStorageInfo>,
 }
 
@@ -241,6 +346,7 @@ pub struct MultiStorage {
     local: Option<LocalStore>,
     s3: Option<S3Client>,
     config: Arc<RwLock<StorageConfig>>,
+    update_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl MultiStorage {
@@ -249,6 +355,7 @@ impl MultiStorage {
             local,
             s3,
             config: Arc::new(RwLock::new(config)),
+            update_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -362,9 +469,10 @@ impl MultiStorage {
     }
 
     fn target_usable(&self, target: StorageTarget) -> bool {
+        let cfg = self.config();
         match target {
-            StorageTarget::Local => self.is_local_available(),
-            StorageTarget::Cloud => self.is_cloud_available(),
+            StorageTarget::Local => cfg.local_enabled && self.is_local_available(),
+            StorageTarget::Cloud => cfg.cloud_enabled && self.is_cloud_available(),
         }
     }
 
@@ -373,8 +481,8 @@ impl MultiStorage {
         patch: StorageConfigPatch,
         db: Option<&Db>,
     ) -> Result<StorageConfig, JobError> {
-        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
-        let mut next = guard.clone();
+        let _update_guard = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = self.config();
         if let Some(v) = patch.local_enabled {
             if v && !self.is_local_available() {
                 return Err(JobError::validation("当前运行模式未初始化本地存储"));
@@ -408,6 +516,7 @@ impl MultiStorage {
         if let Some(d) = db {
             next.save_to_db(d)?;
         }
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         *guard = next.clone();
         Ok(next)
     }
@@ -423,14 +532,17 @@ impl MultiStorage {
         }
         .to_string();
         let local_info = self.local.as_ref().map(|l| l.info());
+        let local_inventory = self.local.as_ref().map(|l| l.inventory_stats());
         let cloud_info = self
             .s3
             .as_ref()
             .filter(|s| s.is_configured())
             .map(|s| CloudStorageInfo {
                 configured: true,
+                endpoint: s.endpoint_url().to_string(),
                 bucket: s.bucket_name().to_string(),
                 region: s.region_name().to_string(),
+                key_prefix: s.key_prefix().to_string(),
                 public_url: s.public_base_url(),
                 backup_key: s.library_backup_key(),
             });
@@ -442,14 +554,457 @@ impl MultiStorage {
             local_available: self.is_local_available(),
             cloud_available: self.is_cloud_available(),
             local: local_info,
+            local_inventory,
             cloud: cloud_info,
         }
     }
 
+    pub async fn scan_inventory(&self, include_cloud: bool) -> StorageScanReport {
+        let local_stats = self
+            .local
+            .as_ref()
+            .map(|l| l.inventory_stats())
+            .unwrap_or_default();
+        let local_entries = self
+            .local
+            .as_ref()
+            .map(|l| l.list_library_objects(MAX_SYNC_OBJECTS))
+            .unwrap_or_default();
+        let local_map: BTreeMap<String, u64> = local_entries
+            .into_iter()
+            .map(|e| (e.rel_key, e.size))
+            .collect();
+        let mut truncated = local_map.len() >= MAX_SYNC_OBJECTS;
+
+        let mut report = StorageScanReport {
+            scanned_at: unix_now(),
+            local_file_count: local_stats.file_count,
+            local_total_bytes: local_stats.total_bytes,
+            local_manga_dirs: local_stats.manga_dir_count,
+            cloud_scanned: false,
+            cloud_file_count: 0,
+            cloud_total_bytes: 0,
+            cloud_backup_exists: None,
+            cloud_backup_size_bytes: None,
+            cloud_error: None,
+            in_sync_count: 0,
+            local_only_count: local_map.len(),
+            cloud_only_count: 0,
+            local_only_bytes: local_map.values().sum(),
+            cloud_only_bytes: 0,
+            truncated,
+        };
+
+        if !include_cloud {
+            return report;
+        }
+        let Some(s3) = self.s3.as_ref().filter(|s| s.is_configured()) else {
+            report.cloud_error = Some("未配置 S3/R2 对象存储".to_string());
+            return report;
+        };
+
+        let bak_key = s3.library_backup_key();
+        match s3.head_object_size(&bak_key).await {
+            Ok(Some(sz)) => {
+                report.cloud_backup_exists = Some(true);
+                report.cloud_backup_size_bytes = Some(sz);
+            }
+            Ok(None) => {
+                report.cloud_backup_exists = Some(false);
+                report.cloud_backup_size_bytes = None;
+            }
+            Err(e) => {
+                report.cloud_error = Some(e.to_string());
+            }
+        }
+
+        let prefix = s3.key_prefix();
+        match s3.list_objects(prefix, MAX_SYNC_OBJECTS).await {
+            Ok(entries) => {
+                if entries.len() >= MAX_SYNC_OBJECTS {
+                    truncated = true;
+                }
+                let mut cloud_map: BTreeMap<String, u64> = BTreeMap::new();
+                for entry in entries {
+                    if let Some(rel) = normalize_cloud_media_key(&entry.key, prefix, &bak_key) {
+                        cloud_map.insert(rel, entry.size);
+                    }
+                }
+                report.cloud_scanned = true;
+                report.cloud_file_count = cloud_map.len();
+                report.cloud_total_bytes = cloud_map.values().sum();
+                report.truncated = truncated;
+
+                let mut in_sync = 0usize;
+                let mut local_only = 0usize;
+                let mut local_only_bytes = 0u64;
+                for (k, sz) in &local_map {
+                    if cloud_map.contains_key(k) {
+                        in_sync += 1;
+                    } else {
+                        local_only += 1;
+                        local_only_bytes += *sz;
+                    }
+                }
+                let mut cloud_only = 0usize;
+                let mut cloud_only_bytes = 0u64;
+                for (k, sz) in &cloud_map {
+                    if !local_map.contains_key(k) {
+                        cloud_only += 1;
+                        cloud_only_bytes += *sz;
+                    }
+                }
+                report.in_sync_count = in_sync;
+                report.local_only_count = local_only;
+                report.local_only_bytes = local_only_bytes;
+                report.cloud_only_count = cloud_only;
+                report.cloud_only_bytes = cloud_only_bytes;
+            }
+            Err(e) => {
+                report.cloud_error = Some(e.to_string());
+            }
+        }
+        report
+    }
+
+    pub async fn sync_media<F>(&self, direction: SyncDirection, on_progress: F) -> MediaSyncResult
+    where
+        F: Fn(&str),
+    {
+        let resolved_dir = match direction {
+            SyncDirection::PrimaryToBackup => match self.effective_primary() {
+                StorageTarget::Local => SyncDirection::LocalToCloud,
+                StorageTarget::Cloud => SyncDirection::CloudToLocal,
+            },
+            other => other,
+        };
+        let mut res = MediaSyncResult {
+            direction: resolved_dir.as_str().to_string(),
+            skipped_reason: None,
+            scanned_local: 0,
+            scanned_cloud: 0,
+            copied_to_cloud: 0,
+            copied_to_local: 0,
+            bytes_transferred: 0,
+            skipped_existing: 0,
+            failed_count: 0,
+            errors: Vec::new(),
+        };
+
+        let (Some(local), Some(s3)) = (
+            self.local.as_ref(),
+            self.s3.as_ref().filter(|s| s.is_configured()),
+        ) else {
+            res.skipped_reason =
+                Some("需同时配置本地存储与云端对象存储后才可同步图片文件".to_string());
+            return res;
+        };
+        if !self.is_local_enabled() || !self.is_cloud_enabled() {
+            res.skipped_reason =
+                Some("本地存储或云端对象存储当前处于禁用状态，已跳过图片同步".to_string());
+            return res;
+        }
+
+        on_progress("正在扫描本地与云端图片清单...");
+        let local_entries = local.list_library_objects(MAX_SYNC_OBJECTS);
+        let local_map: BTreeMap<String, u64> = local_entries
+            .into_iter()
+            .map(|e| (e.rel_key, e.size))
+            .collect();
+        res.scanned_local = local_map.len();
+
+        let prefix = s3.key_prefix().to_string();
+        let bak_key = s3.library_backup_key();
+        let cloud_entries = match s3.list_objects(&prefix, MAX_SYNC_OBJECTS).await {
+            Ok(list) => list,
+            Err(e) => {
+                res.failed_count += 1;
+                push_error_sample(&mut res.errors, format!("扫描云端对象列表失败: {e}"));
+                return res;
+            }
+        };
+        let mut cloud_map: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        for entry in cloud_entries {
+            if let Some(rel) = normalize_cloud_media_key(&entry.key, &prefix, &bak_key) {
+                cloud_map.insert(rel, (entry.key, entry.size));
+            }
+        }
+        res.scanned_cloud = cloud_map.len();
+
+        let push_to_cloud = matches!(
+            resolved_dir,
+            SyncDirection::LocalToCloud | SyncDirection::Bidirectional
+        );
+        let pull_to_local = matches!(
+            resolved_dir,
+            SyncDirection::CloudToLocal | SyncDirection::Bidirectional
+        );
+
+        let to_upload: Vec<(String, u64)> = if push_to_cloud {
+            local_map
+                .iter()
+                .filter(|(k, _)| !cloud_map.contains_key(*k))
+                .map(|(k, s)| (k.clone(), *s))
+                .collect()
+        } else {
+            vec![]
+        };
+        let to_download: Vec<(String, String, u64)> = if pull_to_local {
+            cloud_map
+                .iter()
+                .filter(|(k, _)| !local_map.contains_key(*k))
+                .map(|(k, (full_key, s))| (k.clone(), full_key.clone(), *s))
+                .collect()
+        } else {
+            vec![]
+        };
+
+        let union_keys: BTreeSet<&String> = local_map.keys().chain(cloud_map.keys()).collect();
+        res.skipped_existing = union_keys
+            .iter()
+            .filter(|k| local_map.contains_key(**k) && cloud_map.contains_key(**k))
+            .count();
+
+        let total_ops = to_upload.len() + to_download.len();
+        if total_ops == 0 {
+            on_progress("图片库已一致，无需传输文件");
+            return res;
+        }
+
+        let mut done_ops = 0usize;
+        for (rel_key, size) in to_upload {
+            done_ops += 1;
+            on_progress(&format!(
+                "正在上传缺失图片至云端 ({done_ops}/{total_ops}): {rel_key}"
+            ));
+            let Some(local_path) = local.resolve_safe_media_path(&rel_key) else {
+                res.failed_count += 1;
+                push_error_sample(&mut res.errors, format!("跳过非法本地路径: {rel_key}"));
+                continue;
+            };
+            let cloud_key = format!("{prefix}{rel_key}");
+            match s3.upload_file(&local_path, Some(&cloud_key)).await {
+                Ok(_) => {
+                    res.copied_to_cloud += 1;
+                    res.bytes_transferred += size;
+                }
+                Err(e) => {
+                    res.failed_count += 1;
+                    push_error_sample(&mut res.errors, format!("上传 {rel_key} 失败: {e}"));
+                }
+            }
+        }
+
+        for (rel_key, cloud_key, _) in to_download {
+            done_ops += 1;
+            on_progress(&format!(
+                "正在拉取缺失图片至本地 ({done_ops}/{total_ops}): {rel_key}"
+            ));
+            match s3.download_bytes(&cloud_key, MAX_SYNC_OBJECT_BYTES).await {
+                Ok(Some(bytes)) => match local.save_bytes(&rel_key, &bytes).await {
+                    Ok(_) => {
+                        res.copied_to_local += 1;
+                        res.bytes_transferred += bytes.len() as u64;
+                    }
+                    Err(e) => {
+                        res.failed_count += 1;
+                        push_error_sample(&mut res.errors, format!("写入本地 {rel_key} 失败: {e}"));
+                    }
+                },
+                Ok(None) => {
+                    res.failed_count += 1;
+                    push_error_sample(&mut res.errors, format!("云端对象不存在: {cloud_key}"));
+                }
+                Err(e) => {
+                    res.failed_count += 1;
+                    push_error_sample(&mut res.errors, format!("下载 {cloud_key} 失败: {e}"));
+                }
+            }
+        }
+
+        res
+    }
+
+    pub async fn pull_all_from_cloud<F>(
+        &self,
+        overwrite: bool,
+        include_backup: bool,
+        on_progress: F,
+    ) -> Result<(PullFromCloudResult, Option<Value>), JobError>
+    where
+        F: Fn(&str),
+    {
+        let local = self
+            .local
+            .as_ref()
+            .ok_or_else(|| JobError::validation("本地存储不可用，无法拉取文件到本地"))?;
+        let s3 = self
+            .s3
+            .as_ref()
+            .filter(|s| s.is_configured())
+            .ok_or_else(|| JobError::validation("未配置 S3/R2/B2 云端对象存储，无法拉取"))?;
+
+        let t0 = std::time::Instant::now();
+        let mut res = PullFromCloudResult {
+            ok: true,
+            scanned_cloud: 0,
+            downloaded_files: 0,
+            skipped_existing: 0,
+            overwritten_files: 0,
+            bytes_transferred: 0,
+            backup_pulled: false,
+            backup_size_bytes: None,
+            db_imported_manga: None,
+            db_skipped_manga: None,
+            failed_count: 0,
+            truncated: false,
+            errors: Vec::new(),
+            elapsed_ms: 0,
+        };
+
+        let bak_key = s3.library_backup_key();
+        let mut backup_payload: Option<Value> = None;
+        if include_backup {
+            on_progress("正在检查并拉取云端漫画库元数据备份 (library.json)...");
+            match s3.download_json(&bak_key).await {
+                Ok(Some(payload)) => {
+                    match local.upload_json(&payload).await {
+                        Ok(_) => {
+                            let sz = serde_json::to_vec(&payload)
+                                .map(|b| b.len() as u64)
+                                .unwrap_or(0);
+                            res.backup_pulled = true;
+                            res.backup_size_bytes = Some(sz);
+                            res.bytes_transferred += sz;
+                        }
+                        Err(e) => {
+                            res.failed_count += 1;
+                            push_error_sample(
+                                &mut res.errors,
+                                format!("保存云端元数据备份到本地失败: {e}"),
+                            );
+                        }
+                    }
+                    backup_payload = Some(payload);
+                }
+                Ok(None) => {
+                    // No cloud backup file present; still proceed to pull media files.
+                }
+                Err(e) => {
+                    res.failed_count += 1;
+                    push_error_sample(&mut res.errors, format!("拉取云端元数据备份失败: {e}"));
+                }
+            }
+        }
+
+        on_progress("正在扫描云端对象存储中的全部漫画文件...");
+        let prefix = s3.key_prefix().to_string();
+        let cloud_entries = s3.list_objects(&prefix, MAX_SYNC_OBJECTS).await?;
+        res.truncated = cloud_entries.len() >= MAX_SYNC_OBJECTS;
+
+        let mut cloud_map: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        for entry in cloud_entries {
+            if let Some(rel) = normalize_cloud_media_key(&entry.key, &prefix, &bak_key) {
+                cloud_map.insert(rel, (entry.key, entry.size));
+            }
+        }
+        res.scanned_cloud = cloud_map.len();
+
+        if cloud_map.is_empty() {
+            on_progress("云端对象存储中未发现可拉取的漫画图片文件");
+            res.ok = res.failed_count == 0;
+            res.elapsed_ms = t0.elapsed().as_millis() as u64;
+            return Ok((res, backup_payload));
+        }
+
+        let local_entries = local.list_library_objects(MAX_SYNC_OBJECTS);
+        let local_map: BTreeMap<String, u64> = local_entries
+            .into_iter()
+            .map(|e| (e.rel_key, e.size))
+            .collect();
+
+        let mut to_download: Vec<(String, String, u64, bool)> = Vec::new();
+        for (rel_key, (cloud_key, cloud_size)) in cloud_map {
+            let local_size = local_map.get(&rel_key).copied();
+            let exists_locally = local_size.is_some();
+            if !overwrite && local_size.is_some() && local_size == Some(cloud_size) {
+                res.skipped_existing += 1;
+                continue;
+            }
+            to_download.push((rel_key, cloud_key, cloud_size, exists_locally));
+        }
+
+        let total = to_download.len();
+        if total == 0 {
+            on_progress("本地已包含云端全部漫画文件，无需重复下载");
+            res.ok = res.failed_count == 0;
+            res.elapsed_ms = t0.elapsed().as_millis() as u64;
+            return Ok((res, backup_payload));
+        }
+
+        for (idx, (rel_key, cloud_key, _cloud_size, exists_locally)) in
+            to_download.into_iter().enumerate()
+        {
+            on_progress(&format!(
+                "正在从云端拉取漫画文件 ({}/{}): {rel_key}",
+                idx + 1,
+                total
+            ));
+            match s3.download_bytes(&cloud_key, MAX_SYNC_OBJECT_BYTES).await {
+                Ok(Some(bytes)) => match local.save_bytes(&rel_key, &bytes).await {
+                    Ok(_) => {
+                        res.downloaded_files += 1;
+                        if exists_locally {
+                            res.overwritten_files += 1;
+                        }
+                        res.bytes_transferred += bytes.len() as u64;
+                    }
+                    Err(e) => {
+                        res.failed_count += 1;
+                        push_error_sample(&mut res.errors, format!("写入本地 {rel_key} 失败: {e}"));
+                    }
+                },
+                Ok(None) => {
+                    res.failed_count += 1;
+                    push_error_sample(&mut res.errors, format!("云端对象不存在: {cloud_key}"));
+                }
+                Err(e) => {
+                    res.failed_count += 1;
+                    push_error_sample(&mut res.errors, format!("下载 {cloud_key} 失败: {e}"));
+                }
+            }
+        }
+
+        res.ok = res.failed_count == 0;
+        res.elapsed_ms = t0.elapsed().as_millis() as u64;
+        Ok((res, backup_payload))
+    }
+
     pub async fn backup_payload(&self, payload: &Value) -> BackupSyncResult {
-        let order = self.effective_order();
-        let primary = self.effective_primary();
-        let backup = self.effective_backup();
+        let encoded = match serde_json::to_vec(payload) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!(error = %e, "library_backup_serialize_failed");
+                return BackupSyncResult {
+                    ok: false,
+                    primary_ok: false,
+                    backup_ok: None,
+                    fallback_used: false,
+                    primary: self.effective_primary(),
+                    backup: self.effective_backup(),
+                    key: String::new(),
+                    manga_count: payload
+                        .get("manga_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    exported_at: payload
+                        .get("exported_at")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    results: Vec::new(),
+                };
+            }
+        };
         let manga_count = payload
             .get("manga_count")
             .and_then(|v| v.as_u64())
@@ -458,6 +1013,19 @@ impl MultiStorage {
             .get("exported_at")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
+        self.backup_encoded_payload(&encoded, manga_count, exported_at)
+            .await
+    }
+
+    pub async fn backup_encoded_payload(
+        &self,
+        encoded: &[u8],
+        manga_count: u64,
+        exported_at: f64,
+    ) -> BackupSyncResult {
+        let order = self.effective_order();
+        let primary = self.effective_primary();
+        let backup = self.effective_backup();
 
         let mut results = Vec::with_capacity(order.len());
         let mut primary_ok = false;
@@ -468,7 +1036,7 @@ impl MultiStorage {
             let role = if idx == 0 { "primary" } else { "backup" };
             let outcome = match target {
                 StorageTarget::Local => match &self.local {
-                    Some(local) => match local.upload_json(payload).await {
+                    Some(local) => match local.upload_json_bytes(encoded).await {
                         Ok(path) => {
                             if idx == 0 {
                                 primary_key = local.library_backup_key();
@@ -503,7 +1071,15 @@ impl MultiStorage {
                 StorageTarget::Cloud => match &self.s3 {
                     Some(s3) if s3.is_configured() => {
                         let key = s3.library_backup_key();
-                        match s3.upload_json(&key, payload).await {
+                        match s3
+                            .upload_bytes(
+                                &key,
+                                encoded.to_vec(),
+                                "application/json; charset=utf-8",
+                                "no-store",
+                            )
+                            .await
+                        {
                             Ok(_) => {
                                 if idx == 0 {
                                     primary_key = key.clone();
@@ -781,6 +1357,42 @@ impl MultiStorage {
     }
 }
 
+fn normalize_cloud_media_key(full_key: &str, prefix: &str, backup_key: &str) -> Option<String> {
+    if full_key == backup_key || full_key.contains("/_backup/") || full_key.starts_with("_backup/")
+    {
+        return None;
+    }
+    let rel = if !prefix.is_empty() {
+        full_key.strip_prefix(prefix)?
+    } else {
+        full_key
+    };
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return None;
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.'))
+    {
+        return None;
+    }
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !ALLOWED_SYNC_EXTS.contains(&ext.as_str()) {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+fn push_error_sample(errors: &mut Vec<String>, msg: String) {
+    if errors.len() < MAX_SYNC_ERROR_SAMPLES {
+        errors.push(msg.chars().take(240).collect());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,5 +1481,51 @@ mod tests {
         assert!(!fallback);
         assert_eq!(restored["manga_count"], 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_direction_and_cloud_key_normalization() {
+        assert_eq!(
+            SyncDirection::parse_alias("push").unwrap(),
+            SyncDirection::LocalToCloud
+        );
+        assert_eq!(
+            SyncDirection::parse_alias("both").unwrap(),
+            SyncDirection::Bidirectional
+        );
+        assert!(SyncDirection::parse_alias("invalid").is_err());
+
+        assert_eq!(
+            normalize_cloud_media_key(
+                "manga/jm_1/0001/0001.jpg",
+                "manga/",
+                "manga/_backup/library.json"
+            ),
+            Some("jm_1/0001/0001.jpg".to_string())
+        );
+        assert_eq!(
+            normalize_cloud_media_key(
+                "manga/_backup/library.json",
+                "manga/",
+                "manga/_backup/library.json"
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_cloud_media_key(
+                "manga/../secret.jpg",
+                "manga/",
+                "manga/_backup/library.json"
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_cloud_media_key(
+                "manga/jm_1/note.txt",
+                "manga/",
+                "manga/_backup/library.json"
+            ),
+            None
+        );
     }
 }

@@ -41,8 +41,10 @@ impl AgentConfig {
             || parsed.host_str().is_none()
             || !parsed.username().is_empty()
             || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
         {
-            return Err("MASTER_URL 必须是合法的 http:// 或 https:// 地址".to_string());
+            return Err("MASTER_URL 必须是合法的 http:// 或 https:// 地址（不含查询参数或片段）".to_string());
         }
 
         let worker_token = env::var("WORKER_TOKEN")

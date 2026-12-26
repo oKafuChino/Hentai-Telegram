@@ -121,7 +121,9 @@ pub fn staged_pages(staging: &Path, number: u32) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"] {
         let p = staging.join(format!("{number:06}{ext}"));
-        if p.exists() || p.symlink_metadata().is_ok() {
+        if p.symlink_metadata()
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
             out.push(p);
         }
     }

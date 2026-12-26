@@ -199,56 +199,87 @@ impl ChannelPublisher {
             format!("📖 来源:{source_text}"),
         ];
 
+        let is_http = |u: &str| {
+            u.starts_with("http://") || u.starts_with("https://")
+        };
+        let safe_index_url = manga.index_url.as_deref().filter(|u| is_http(u));
         let preview_url = chapters
             .iter()
-            .find(|c| {
-                c.telegraph_url.starts_with("http://") || c.telegraph_url.starts_with("https://")
-            })
+            .find(|c| ht_telegraph::is_valid_telegraph_url(&c.telegraph_url).is_some())
             .map(|c| c.telegraph_url.clone())
             .or_else(|| {
-                manga
-                    .index_url
-                    .as_ref()
-                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                    .cloned()
-            });
+                safe_index_url
+                    .filter(|u| ht_telegraph::is_valid_telegraph_url(u).is_some())
+                    .map(String::from)
+            })
+            .or_else(|| {
+                chapters
+                    .iter()
+                    .find(|c| is_http(&c.telegraph_url))
+                    .map(|c| c.telegraph_url.clone())
+            })
+            .or_else(|| safe_index_url.map(String::from));
 
-        let mut ch_lines = Vec::new();
+        let mut ch_lines: Vec<(String, usize)> = Vec::new();
         if chapters.len() > 1 {
-            let fmt_ch = |ch: &PublishChapterRef| {
+            let fmt_ch = |ch: &PublishChapterRef| -> Option<(String, usize)> {
+                if !is_http(&ch.telegraph_url) {
+                    return None;
+                }
                 let u = html_escape(&ch.telegraph_url);
-                let t = html_escape(&bound_text(&ch.title, 80, &format!("第 {} 话", ch.ordinal)));
-                format!(r#"• <a href="{u}">第 {} 话：{t}</a>"#, ch.ordinal)
+                let plain_title = bound_text(&ch.title, 80, &format!("第 {} 话", ch.ordinal));
+                let plain = format!("• 第 {} 话：{plain_title}", ch.ordinal);
+                let t = html_escape(&plain_title);
+                Some((
+                    format!(r#"• <a href="{u}">第 {} 话：{t}</a>"#, ch.ordinal),
+                    ht_core::security::utf16_len(&plain) + 1,
+                ))
             };
-            ch_lines.push(String::new());
-            ch_lines.push("📑 <b>章节列表</b>：".to_string());
+            ch_lines.push((String::new(), 1));
+            ch_lines.push(("📑 <b>章节列表</b>：".to_string(), ht_core::security::utf16_len("📑 章节列表：") + 1));
             if chapters.len() <= 12 {
                 for ch in chapters {
-                    ch_lines.push(fmt_ch(ch));
+                    if let Some(entry) = fmt_ch(ch) {
+                        ch_lines.push(entry);
+                    }
                 }
             } else {
-                if let Some(ref idx_url) = manga.index_url {
-                    ch_lines.push(format!(
-                        r#"• <a href="{}">📑 查看全本完整目录（共 {} 话）</a>"#,
-                        html_escape(idx_url),
-                        chapters.len()
+                if let Some(idx_url) = safe_index_url {
+                    let plain = format!("• 📑 查看全本完整目录（共 {} 话）", chapters.len());
+                    ch_lines.push((
+                        format!(
+                            r#"• <a href="{}">📑 查看全本完整目录（共 {} 话）</a>"#,
+                            html_escape(idx_url),
+                            chapters.len()
+                        ),
+                        ht_core::security::utf16_len(&plain) + 1,
                     ));
                 }
                 for ch in &chapters[..5] {
-                    ch_lines.push(fmt_ch(ch));
+                    if let Some(entry) = fmt_ch(ch) {
+                        ch_lines.push(entry);
+                    }
                 }
-                ch_lines.push("• ... （更多章节请查看完整目录）".to_string());
+                let more = "• ... （更多章节请查看完整目录）";
+                ch_lines.push((more.to_string(), ht_core::security::utf16_len(more) + 1));
                 for ch in &chapters[chapters.len() - 3..] {
-                    ch_lines.push(fmt_ch(ch));
+                    if let Some(entry) = fmt_ch(ch) {
+                        ch_lines.push(entry);
+                    }
                 }
             }
         }
 
-        let mut cur_len: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
-        for l in ch_lines {
-            let add = l.chars().count() + 1;
-            if cur_len + add > 3500 {
-                if let Some(ref idx_url) = manga.index_url {
+        // Measure rendered plain text length in UTF-16 code units (Telegram 4096 limit).
+        let base_plain_len = ht_core::security::utf16_len(&format!(
+            "📚 {title_text}\n📝 作者：{authors_text}\n🏷 标签：{tags_text}\n🆔 漫画 ID：{id_text}\n📖 来源:{source_text}\n"
+        ));
+        const MAX_CAPTION_UTF16: usize = 3900;
+        const NOTICE_RESERVE_UTF16: usize = 40;
+        let mut cur_len: usize = base_plain_len;
+        for (l, plain_add) in ch_lines {
+            if cur_len + plain_add > MAX_CAPTION_UTF16 - NOTICE_RESERVE_UTF16 {
+                if let Some(idx_url) = safe_index_url {
                     lines.push(format!(
                         r#"• <a href="{}">📑 更多章节详见全本目录...</a>"#,
                         html_escape(idx_url)
@@ -259,7 +290,7 @@ impl ChannelPublisher {
                 break;
             }
             lines.push(l);
-            cur_len += add;
+            cur_len += plain_add;
         }
         let caption = lines.join("\n");
 
@@ -328,8 +359,8 @@ impl ChannelPublisher {
                 }
                 Err(e) => {
                     if let Some(wait) = e.retry_after {
-                        if attempt < 2 {
-                            tokio::time::sleep(Duration::from_secs(wait.saturating_add(1).min(60)))
+                        if attempt < 2 && wait <= 60 {
+                            tokio::time::sleep(Duration::from_secs(wait.saturating_add(1)))
                                 .await;
                             continue;
                         }

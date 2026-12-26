@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use ht_core::JobError;
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
@@ -6,6 +7,56 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
+
+const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_UPLOAD_RESP_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_file(file_path: &Path) -> Result<Vec<u8>, JobError> {
+    let meta = tokio::fs::symlink_metadata(file_path).await.map_err(|e| {
+        JobError::job(
+            "FILESYSTEM",
+            format!("读取待上传图片元数据失败: {e}"),
+            false,
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(JobError::job(
+            "FILESYSTEM",
+            "拒绝上传符号链接或非普通文件",
+            false,
+        ));
+    }
+    if meta.len() > MAX_MEDIA_BYTES {
+        return Err(JobError::job(
+            "SIZE_LIMIT",
+            "待上传图片体积超出上限 (64 MiB)",
+            false,
+        ));
+    }
+    tokio::fs::read(file_path)
+        .await
+        .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传图片失败: {e}"), false))
+}
+
+async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else {
+            break;
+        };
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = bytes.len().min(remaining);
+        buf.extend_from_slice(&bytes[..take]);
+        if take < bytes.len() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 fn content_type_for_ext(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
@@ -30,9 +81,7 @@ pub async fn upload_presigned_s3(
     signed: &PresignedPut,
     file_path: &Path,
 ) -> Result<String, JobError> {
-    let bytes = tokio::fs::read(file_path)
-        .await
-        .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传图片失败: {e}"), false))?;
+    let bytes = read_bounded_file(file_path).await?;
 
     for attempt in 0..3 {
         let mut req = http
@@ -52,7 +101,7 @@ pub async fn upload_presigned_s3(
                     tokio::time::sleep(Duration::from_secs(1 + attempt)).await;
                     continue;
                 }
-                let text = resp.text().await.unwrap_or_default();
+                let text = read_text_bounded(resp, MAX_UPLOAD_RESP_BYTES).await;
                 let snippet: String = text.chars().take(180).collect();
                 return Err(JobError::job(
                     "UPLOAD_ERROR",
@@ -99,9 +148,7 @@ pub async fn upload_catbox(
         .and_then(|n| n.to_str())
         .unwrap_or("page.jpg")
         .to_string();
-    let bytes = tokio::fs::read(file_path)
-        .await
-        .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传图片失败: {e}"), false))?;
+    let bytes = read_bounded_file(file_path).await?;
 
     for attempt in 0..3 {
         let part = Part::bytes(bytes.clone())
@@ -127,7 +174,10 @@ pub async fn upload_catbox(
         {
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default().trim().to_string();
+                let text = read_text_bounded(resp, MAX_UPLOAD_RESP_BYTES)
+                    .await
+                    .trim()
+                    .to_string();
                 if code == 200
                     && (text.starts_with("https://") || text.starts_with("http://"))
                     && !text.chars().any(char::is_whitespace)
@@ -179,9 +229,7 @@ pub async fn upload_telegraph_proxy(
         .and_then(|n| n.to_str())
         .unwrap_or("page.jpg")
         .to_string();
-    let bytes = tokio::fs::read(file_path)
-        .await
-        .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传图片失败: {e}"), false))?;
+    let bytes = read_bounded_file(file_path).await?;
 
     for attempt in 0..3 {
         let part = Part::bytes(bytes.clone())
@@ -202,7 +250,7 @@ pub async fn upload_telegraph_proxy(
         {
             Ok(resp) => {
                 let code = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default();
+                let text = read_text_bounded(resp, MAX_UPLOAD_RESP_BYTES).await;
                 if code != 200 {
                     if (code == 429 || code >= 500) && attempt < 2 {
                         tokio::time::sleep(Duration::from_secs(1 + attempt)).await;

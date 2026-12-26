@@ -1,4 +1,4 @@
-export type TabKey = "overview" | "batch" | "nodes" | "library";
+export type TabKey = "overview" | "batch" | "nodes" | "storage" | "library";
 
 export type StorageTarget = "local" | "cloud";
 
@@ -20,12 +20,84 @@ export interface LocalStorageInfo {
   backup_updated_at: number | null;
 }
 
+export interface LocalInventoryStats {
+  file_count: number;
+  total_bytes: number;
+  manga_dir_count: number;
+  staging_file_count: number;
+  staging_bytes: number;
+}
+
 export interface CloudStorageInfo {
   configured: boolean;
+  endpoint?: string;
   bucket: string;
   region: string;
+  key_prefix?: string;
   public_url: string;
   backup_key: string;
+}
+
+export type SyncDirection =
+  | "primary_to_backup"
+  | "local_to_cloud"
+  | "cloud_to_local"
+  | "bidirectional";
+
+export interface StorageScanReport {
+  scanned_at: number;
+  local_file_count: number;
+  local_total_bytes: number;
+  local_manga_dirs: number;
+  cloud_scanned: boolean;
+  cloud_file_count: number;
+  cloud_total_bytes: number;
+  cloud_backup_exists: boolean | null;
+  cloud_backup_size_bytes: number | null;
+  cloud_error: string | null;
+  in_sync_count: number;
+  local_only_count: number;
+  cloud_only_count: number;
+  local_only_bytes: number;
+  cloud_only_bytes: number;
+  truncated: boolean;
+}
+
+export interface MediaSyncResult {
+  direction: string;
+  skipped_reason: string | null;
+  scanned_local: number;
+  scanned_cloud: number;
+  copied_to_cloud: number;
+  copied_to_local: number;
+  bytes_transferred: number;
+  skipped_existing: number;
+  failed_count: number;
+  errors: string[];
+}
+
+export interface FullLibrarySyncResult {
+  ok: boolean;
+  metadata: BackupSyncResult;
+  media: MediaSyncResult | null;
+  elapsed_ms: number;
+}
+
+export interface PullFromCloudResult {
+  ok: boolean;
+  scanned_cloud: number;
+  downloaded_files: number;
+  skipped_existing: number;
+  overwritten_files: number;
+  bytes_transferred: number;
+  backup_pulled: boolean;
+  backup_size_bytes: number | null;
+  db_imported_manga: number | null;
+  db_skipped_manga: number | null;
+  failed_count: number;
+  truncated: boolean;
+  errors: string[];
+  elapsed_ms: number;
 }
 
 export interface MultiStorageStatus {
@@ -36,7 +108,9 @@ export interface MultiStorageStatus {
   local_available: boolean;
   cloud_available: boolean;
   local: LocalStorageInfo | null;
+  local_inventory?: LocalInventoryStats | null;
   cloud: CloudStorageInfo | null;
+  disk?: DiskMetrics | null;
 }
 
 export interface BackupSyncResult {

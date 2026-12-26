@@ -108,7 +108,12 @@ pub fn parse_gallery_reference(
     let parsed = Url::parse(value).map_err(|_| msg.clone())?;
     let parsed_host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let port_ok = matches!(parsed.port(), None | Some(443));
-    if parsed.scheme() != "https" || parsed_host != host || !port_ok {
+    if parsed.scheme() != "https"
+        || parsed_host != host
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !port_ok
+    {
         return Err(msg);
     }
 

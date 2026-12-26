@@ -8,7 +8,7 @@ use ht_db::{
     ChapterPatch, Db, MangaPatch, MangaWithDetails, TaskPatch, TaskRow, TERMINAL_STATUSES,
 };
 use ht_providers::SourceProvider;
-use ht_storage::{LibrarySyncer, S3Client, StorageTarget};
+use ht_storage::{LibrarySyncer, S3Client, StorageTarget, SyncDirection};
 use ht_telegraph::{is_valid_telegraph_url, IndexChapterLink, TelegraphClient};
 use ht_tg_api::publisher::normalize_chat_target;
 use ht_tg_api::{ChannelPublisher, PublishChapterRef, TgClient};
@@ -44,6 +44,14 @@ impl Drop for BusyGuard<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
+    }
+}
+
+struct AtomicFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -400,6 +408,93 @@ impl TaskService {
         self.backup_library(user_id).await
     }
 
+    pub async fn sync_library_full<F>(
+        &self,
+        user_id: i64,
+        include_media: bool,
+        direction: SyncDirection,
+        on_progress: F,
+    ) -> Result<Value, JobError>
+    where
+        F: Fn(&str),
+    {
+        self.users
+            .require_admin(user_id)
+            .map_err(JobError::validation)?;
+        let res = self
+            .syncer
+            .sync_library_full(&self.db, include_media, direction, on_progress)
+            .await?;
+        serde_json::to_value(&res)
+            .map_err(|e| JobError::job("SYNC_FAILED", format!("序列化同步结果失败: {e}"), false))
+    }
+
+    pub async fn pull_all_from_cloud<F>(
+        &self,
+        user_id: i64,
+        overwrite: bool,
+        include_backup: bool,
+        restore_db: bool,
+        on_progress: F,
+    ) -> Result<Value, JobError>
+    where
+        F: Fn(&str),
+    {
+        self.users
+            .require_admin(user_id)
+            .map_err(JobError::validation)?;
+        let res = self
+            .syncer
+            .pull_all_from_cloud(&self.db, overwrite, include_backup, restore_db, on_progress)
+            .await?;
+        serde_json::to_value(&res)
+            .map_err(|e| JobError::job("PULL_FAILED", format!("序列化拉取结果失败: {e}"), false))
+    }
+
+    pub fn cleanup_orphaned_staging(&self, user_id: i64) -> Result<Value, JobError> {
+        self.users
+            .require_admin(user_id)
+            .map_err(JobError::validation)?;
+        let Some(local) = self.syncer.storage().local() else {
+            return Err(JobError::validation("本地存储不可用"));
+        };
+        let active_ids: Vec<String> = self
+            .db
+            .list_tasks(500, true)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let (removed_entries, freed_bytes) = local.cleanup_staging_except(&active_ids);
+        Ok(serde_json::json!({
+            "removed_entries": removed_entries,
+            "freed_bytes": freed_bytes,
+        }))
+    }
+
+    fn acquire_exclusive_guard(&self) -> Result<AtomicFlagGuard<'_>, JobError> {
+        let del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
+        let rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        if !del_guard.is_empty() {
+            return Err(JobError::validation("当前有删除操作正在进行，请稍后重试"));
+        }
+        if !rep_guard.is_empty() {
+            return Err(JobError::validation(
+                "当前有重新生成 Telegraph 页面的操作正在进行，请稍后重试",
+            ));
+        }
+        if self
+            .deleting_all
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(JobError::validation(
+                "当前有独占维护操作正在进行，请稍后重试",
+            ));
+        }
+        Ok(AtomicFlagGuard(&self.deleting_all))
+    }
+
     pub async fn restore_library(
         &self,
         user_id: i64,
@@ -409,14 +504,7 @@ impl TaskService {
         self.users
             .require_admin(user_id)
             .map_err(JobError::validation)?;
-        if self.deleting_all.load(Ordering::SeqCst)
-            || !self.deleting.lock().unwrap().is_empty()
-            || !self.republishing.lock().unwrap().is_empty()
-        {
-            return Err(JobError::validation(
-                "当前有删除或重新生成操作正在进行，请稍后重试",
-            ));
-        }
+        let _exclusive = self.acquire_exclusive_guard()?;
         let result = self
             .syncer
             .restore_library(&self.db, overwrite, preferred)
@@ -599,14 +687,7 @@ impl TaskService {
         self.users
             .require_admin(user_id)
             .map_err(JobError::validation)?;
-        if self.deleting_all.load(Ordering::SeqCst) || !self.deleting.lock().unwrap().is_empty() {
-            return Err(JobError::validation("当前有删除操作正在进行，请稍后重试"));
-        }
-        if !self.republishing.lock().unwrap().is_empty() {
-            return Err(JobError::validation(
-                "当前有重新生成 Telegraph 页面的操作正在进行，请稍后重试",
-            ));
-        }
+        let _exclusive = self.acquire_exclusive_guard()?;
         let active = self.db.count_active_tasks()?;
         if active > 0 {
             return Err(JobError::validation(format!(
@@ -614,7 +695,6 @@ impl TaskService {
             )));
         }
 
-        self.deleting_all.store(true, Ordering::SeqCst);
         let mut manga_cnt = 0usize;
         let mut del_ch_msgs = 0usize;
         let mut fail_ch_msgs = 0usize;
@@ -625,48 +705,43 @@ impl TaskService {
         let mut del_tasks = 0usize;
         let mut del_local = 0usize;
 
-        let res = async {
-            let mangas = self.db.list_manga_with_details()?;
-            for m in mangas {
-                let r = self
-                    .delete_record(
-                        &m.manga.source,
-                        &m.manga.source_id,
-                        Some(&m),
-                        tg,
-                        channel_id,
-                    )
-                    .await?;
-                manga_cnt += 1;
-                del_ch_msgs += r.deleted_channel_msgs;
-                fail_ch_msgs += r.failed_channel_msgs;
-                if reason.is_none() {
-                    reason = r.channel_delete_reason;
-                }
-                del_tg += r.deleted_telegraph_count;
-                del_r2 += r.deleted_r2_count;
-                del_chs += r.deleted_chapters;
-                del_tasks += r.deleted_tasks;
-                del_local += r.deleted_local_files;
+        let mangas = self.db.list_manga_with_details()?;
+        for m in mangas {
+            let r = self
+                .delete_record(
+                    &m.manga.source,
+                    &m.manga.source_id,
+                    Some(&m),
+                    tg,
+                    channel_id,
+                )
+                .await?;
+            manga_cnt += 1;
+            del_ch_msgs += r.deleted_channel_msgs;
+            fail_ch_msgs += r.failed_channel_msgs;
+            if reason.is_none() {
+                reason = r.channel_delete_reason;
             }
-            del_local += clear_storage_subdirs(&self.storage_root);
-            let _ = self.db.clear_batches();
-            self.syncer.sync_to_r2(&self.db).await;
-            Ok::<_, JobError>(serde_json::json!({
-                "deleted_manga_count": manga_cnt,
-                "deleted_channel_msgs": del_ch_msgs,
-                "failed_channel_msgs": fail_ch_msgs,
-                "channel_delete_reason": reason,
-                "deleted_telegraph_count": del_tg,
-                "deleted_r2_count": del_r2,
-                "deleted_chapters": del_chs,
-                "deleted_tasks": del_tasks,
-                "deleted_local_files": del_local,
-            }))
+            del_tg += r.deleted_telegraph_count;
+            del_r2 += r.deleted_r2_count;
+            del_chs += r.deleted_chapters;
+            del_tasks += r.deleted_tasks;
+            del_local += r.deleted_local_files;
         }
-        .await;
-        self.deleting_all.store(false, Ordering::SeqCst);
-        res
+        del_local += clear_storage_subdirs(&self.storage_root);
+        let _ = self.db.clear_batches();
+        self.syncer.sync_to_r2(&self.db).await;
+        Ok(serde_json::json!({
+            "deleted_manga_count": manga_cnt,
+            "deleted_channel_msgs": del_ch_msgs,
+            "failed_channel_msgs": fail_ch_msgs,
+            "channel_delete_reason": reason,
+            "deleted_telegraph_count": del_tg,
+            "deleted_r2_count": del_r2,
+            "deleted_chapters": del_chs,
+            "deleted_tasks": del_tasks,
+            "deleted_local_files": del_local,
+        }))
     }
 
     pub async fn republish_telegraph<F>(
@@ -769,9 +844,7 @@ impl TaskService {
         }
 
         let disp = manga_display_id(source, source_id);
-        on_progress(&format!(
-            "⏳ 正在从现有 Telegraph 页面读取 {disp} 图片..."
-        ));
+        on_progress(&format!("⏳ 正在从现有 Telegraph 页面读取 {disp} 图片..."));
         let mut ch_images = Vec::with_capacity(ch_old_urls.len());
         for (ch, urls) in ch_old_urls {
             let mut imgs = Vec::new();

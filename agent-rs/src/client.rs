@@ -3,12 +3,34 @@ use crate::models::{
     ApiEnvelope, ClaimResponse, CompleteChapterPayload, HeartbeatRequest, HeartbeatResponse, Page,
     PresignResponse, ProgressResponse, RawUploadResponse,
 };
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+const MAX_API_RESP_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String, AgentError> {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk
+            .map_err(|e| AgentError::job("NETWORK", format!("读取 Master 响应失败: {e}"), true))?;
+        if buf.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(AgentError::job(
+                "MASTER_API_ERROR",
+                "Master 响应体积超出限制",
+                true,
+            ));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 #[derive(Clone)]
 pub struct MasterClient {
@@ -47,10 +69,7 @@ impl MasterClient {
             return Ok(None);
         }
 
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AgentError::job("NETWORK", format!("读取 Master 响应失败: {e}"), true))?;
+        let text = read_text_bounded(resp, MAX_API_RESP_BYTES).await?;
 
         let envelope: Option<ApiEnvelope<T>> = serde_json::from_str(&text).ok();
         if status.as_u16() == 409 {
@@ -240,6 +259,8 @@ impl MasterClient {
         is_first_image: bool,
         descramble_segments: usize,
         file_path: &Path,
+        cancel: &AtomicBool,
+        lost: &AtomicBool,
     ) -> Result<Vec<String>, AgentError> {
         Self::validate_task_id(task_id)?;
         let meta = tokio::fs::metadata(file_path)
@@ -256,11 +277,18 @@ impl MasterClient {
         );
 
         for attempt in 0..3 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(AgentError::Cancelled);
+            }
+            if lost.load(Ordering::SeqCst) {
+                return Err(AgentError::LeaseLost("任务租约已失效".to_string()));
+            }
             let file = tokio::fs::File::open(file_path).await.map_err(|e| {
                 AgentError::job("FILESYSTEM", format!("打开原始图片失败: {e}"), false)
             })?;
             let resp = upload_http
                 .post(&url)
+                .timeout(Duration::from_secs(90))
                 .bearer_auth(&self.token)
                 .header("X-Lease-Token", lease_token)
                 .header("X-Chapter-Ordinal", chapter_ordinal.to_string())
@@ -278,7 +306,9 @@ impl MasterClient {
             match resp {
                 Ok(r) => {
                     let status = r.status();
-                    let text = r.text().await.unwrap_or_default();
+                    let text = read_text_bounded(r, MAX_API_RESP_BYTES)
+                        .await
+                        .unwrap_or_default();
                     let envelope: Option<ApiEnvelope<RawUploadResponse>> =
                         serde_json::from_str(&text).ok();
 

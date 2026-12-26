@@ -56,12 +56,12 @@ fn reload_token_re() -> &'static Regex {
 
 fn unescape_html_basic(input: &str) -> String {
     input
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
+        .replace("&amp;", "&")
 }
 
 #[derive(Debug, Default)]
@@ -498,7 +498,15 @@ impl EHentaiProvider {
                 )
             })?;
         self.check_status(resp.status().as_u16(), false)?;
-        stream_response_to_file(resp, destination, max_bytes, self.name).await?;
+        let written = stream_response_to_file(resp, destination, max_bytes, self.name).await?;
+        if written == 0 {
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(JobError::job(
+                "IMAGE_SERVER",
+                format!("{} 返回了空图片", self.name),
+                true,
+            ));
+        }
         Ok(())
     }
 

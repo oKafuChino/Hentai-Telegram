@@ -15,6 +15,7 @@ REPO_URL="${REPO_URL:-https://github.com/oKafuChino/Hentai-Telegram.git}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
 REPO_SLUG="${REPO_SLUG:-oKafuChino/Hentai-Telegram}"
 BIN_URL="${BIN_URL:-}"
+BIN_SHA256="${BIN_SHA256:-}"
 DOWNLOAD_CONCURRENCY="${DOWNLOAD_CONCURRENCY:-2}"
 KEEP_BUILD_DEPS=0
 SERVICE_NAME="hentai-telegram-agent"
@@ -72,6 +73,7 @@ usage() {
     [--concurrency 2] \
     [--cache-dir /var/lib/hentai-telegram-agent] \
     [--bin-url https://.../hentai-telegram-agent] \
+    [--sha256 <64-hex-sha256>] \
     [--repo https://github.com/oKafuChino/Hentai-Telegram.git] \
     [--branch main]
 EOF
@@ -97,6 +99,7 @@ while [ "$#" -gt 0 ]; do
     --repo) require_value "$1" "${2:-}"; REPO_URL="$2"; shift 2 ;;
     --branch) require_value "$1" "${2:-}"; REPO_BRANCH="$2"; shift 2 ;;
     --bin-url) require_value "$1" "${2:-}"; BIN_URL="$2"; shift 2 ;;
+    --sha256) require_value "$1" "${2:-}"; BIN_SHA256="$2"; shift 2 ;;
     --concurrency) require_value "$1" "${2:-}"; DOWNLOAD_CONCURRENCY="$2"; shift 2 ;;
     --keep-build-deps) KEEP_BUILD_DEPS=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -260,10 +263,53 @@ install_deps_for_build() {
   fi
 }
 
+verify_sha256() {
+  file="$1"
+  expected="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+  case "$expected" in
+    *[!0-9a-f]*|'') echo "错误: 无效的 SHA-256 校验值" >&2; return 1 ;;
+  esac
+  if [ "${#expected}" -ne 64 ]; then
+    echo "错误: SHA-256 校验值长度必须为 64 位十六进制" >&2
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    actual="$(openssl dgst -sha256 "$file" | awk '{print $NF}')"
+  else
+    echo "错误: 缺少 sha256sum/openssl，无法校验二进制完整性" >&2
+    return 1
+  fi
+  actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+  if [ "$actual" != "$expected" ]; then
+    echo "错误: 二进制 SHA-256 校验失败 (期望 $expected, 实际 $actual)" >&2
+    return 1
+  fi
+  return 0
+}
+
 download_binary() {
   url="$1"
   TMP_BIN="$(mktemp "$(dirname "$BIN_PATH")/.agent-bin.XXXXXX")"
   if curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 -fsSL -o "$TMP_BIN" -- "$url" && [ -s "$TMP_BIN" ]; then
+    expected_sha="$BIN_SHA256"
+    if [ -z "$expected_sha" ]; then
+      fetched_sha="$(curl --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 -fsSL -- "${url}.sha256" 2>/dev/null | awk '{print $1; exit}' || true)"
+      if [ -n "$fetched_sha" ]; then
+        expected_sha="$fetched_sha"
+      fi
+    fi
+    if [ -n "$expected_sha" ]; then
+      if ! verify_sha256 "$TMP_BIN" "$expected_sha"; then
+        rm -f "$TMP_BIN"
+        TMP_BIN=""
+        return 1
+      fi
+      echo "已通过 SHA-256 完整性校验。"
+    else
+      echo "警告: 未提供 --sha256 且远端未找到 .sha256 校验文件，跳过完整性校验。" >&2
+    fi
     chmod 0755 "$TMP_BIN"
     mv -f "$TMP_BIN" "$BIN_PATH"
     TMP_BIN=""

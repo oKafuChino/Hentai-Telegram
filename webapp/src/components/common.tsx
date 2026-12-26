@@ -200,7 +200,7 @@ export function BottomNav({
     },
     {
       key: "batch",
-      label: activeCount > 0 ? `批量 (${activeCount})` : "批量下载",
+      label: activeCount > 0 ? `批量(${activeCount})` : "批量",
       icon: (
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M12 3v12m0 0l-4-4m4 4l4-4" />
@@ -210,7 +210,7 @@ export function BottomNav({
     },
     {
       key: "nodes",
-      label: "节点状态",
+      label: "节点",
       icon: (
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <rect x="3" y="4" width="18" height="6" rx="1.5" />
@@ -221,8 +221,19 @@ export function BottomNav({
       ),
     },
     {
+      key: "storage",
+      label: "存储",
+      icon: (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <ellipse cx="12" cy="5" rx="8" ry="3" />
+          <path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+          <path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" />
+        </svg>
+      ),
+    },
+    {
       key: "library",
-      label: "漫画管理",
+      label: "漫画",
       icon: (
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />

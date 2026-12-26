@@ -76,19 +76,13 @@ impl Db {
         guard
             .execute_batch("BEGIN IMMEDIATE;")
             .map_err(|e| JobError::job("DB_ERROR", format!("开启事务失败: {e}"), true))?;
-        let res = f(&guard);
-        match res {
-            Ok(val) => {
-                guard
-                    .execute_batch("COMMIT;")
-                    .map_err(|e| JobError::job("DB_ERROR", format!("提交事务失败: {e}"), true))?;
-                Ok(val)
-            }
-            Err(err) => {
-                let _ = guard.execute_batch("ROLLBACK;");
-                Err(err)
-            }
-        }
+        let mut tx = schema::RollbackGuard::new(&guard);
+        let val = f(&guard)?;
+        guard
+            .execute_batch("COMMIT;")
+            .map_err(|e| JobError::job("DB_ERROR", format!("提交事务失败: {e}"), true))?;
+        tx.commit();
+        Ok(val)
     }
 
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> Result<(), String> {
@@ -102,7 +96,11 @@ impl Db {
         }
         let src = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| format!("打开源数据库失败: {e}"))?;
+        src.busy_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("设置源数据库 busy_timeout 失败: {e}"))?;
         let mut dst = Connection::open(dest).map_err(|e| format!("创建目标备份文件失败: {e}"))?;
+        dst.busy_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("设置目标备份数据库 busy_timeout 失败: {e}"))?;
         let backup = Backup::new(&src, &mut dst).map_err(|e| format!("初始化在线备份失败: {e}"))?;
         backup
             .run_to_completion(64, Duration::from_millis(5), None)

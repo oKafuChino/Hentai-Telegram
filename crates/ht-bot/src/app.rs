@@ -13,7 +13,7 @@ use ht_core::security::{html_escape, redact_secrets, UserService};
 use ht_core::{manga_display_id, JobError, GALLERY_SOURCES};
 use ht_db::Db;
 use ht_service::{Diagnostics, SelfUpdater, TaskService};
-use ht_storage::{StorageConfigPatch, StorageTarget};
+use ht_storage::{StorageConfigPatch, StorageTarget, SyncDirection};
 use ht_tg_api::client::{TgCallbackQuery, TgMessage};
 use ht_tg_api::{
     channel_post_link, ChannelPublisher, InlineKeyboardButton, InlineKeyboardMarkup, TgClient,
@@ -322,6 +322,8 @@ impl BotRunner {
                 .await;
             }
             "/storage" => self.cmd_storage(chat_id, user_id, &arg).await,
+            "/sync" => self.cmd_sync(chat_id, user_id, &arg).await,
+            "/pull" => self.cmd_pull(chat_id, user_id, &arg).await,
             "/backup" => self.cmd_backup(chat_id, user_id).await,
             "/restore" => self.cmd_restore(chat_id, user_id, &arg).await,
             "/update" => self.cmd_update(chat_id, &arg).await,
@@ -366,7 +368,7 @@ impl BotRunner {
             • <code>/del &lt;ID或链接&gt;</code>：删除指定漫画\n\
             • <code>/tasks</code> / <code>/cancel</code> / <code>/retry</code>\n\
             • <code>/channel</code> / <code>/status</code> / <code>/nodes</code> / <code>/logs</code>\n\
-            • <code>/storage</code> / <code>/backup</code> / <code>/restore</code> / <code>/update</code>\n\
+            • <code>/storage</code> / <code>/sync</code> / <code>/pull</code> / <code>/backup</code> / <code>/restore</code> / <code>/update</code>\n\
             • <code>/list</code> / <code>/delall</code>\n\n\
             💡 <b>提示</b>：私聊直接发送漫画 ID 或链接（支持多行批量粘贴）即可自动入队！";
         let m = miniapp_button(&self.miniapp_url, "🖥 打开管理面板");
@@ -623,6 +625,206 @@ impl BotRunner {
         self.send_html(chat_id, &text, None).await;
     }
 
+    async fn cmd_sync(&self, chat_id: i64, user_id: i64, arg: &str) {
+        let mut include_media = true;
+        let mut direction = SyncDirection::PrimaryToBackup;
+        for raw in arg.split_whitespace() {
+            let t = raw.to_ascii_lowercase();
+            match t.as_str() {
+                "meta" | "metadata" | "json" | "元数据" => include_media = false,
+                "media" | "all" | "full" => include_media = true,
+                _ => {
+                    if let Ok(dir) = SyncDirection::parse_alias(&t) {
+                        direction = dir;
+                    }
+                }
+            }
+        }
+        let Some(mid) = self
+            .send_html(
+                chat_id,
+                "⏳ 正在一键同步漫画库（元数据与图片文件）...",
+                None,
+            )
+            .await
+        else {
+            return;
+        };
+        let text = match self
+            .service
+            .sync_library_full(user_id, include_media, direction, |_| {})
+            .await
+        {
+            Ok(v) => {
+                let mut lines = vec![format!(
+                    "{} <b>一键同步漫画库完成</b>（{} ms）\n",
+                    if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                        "✅"
+                    } else {
+                        "⚠️"
+                    },
+                    v.get("elapsed_ms").and_then(|x| x.as_u64()).unwrap_or(0)
+                )];
+                if let Some(meta) = v.get("metadata") {
+                    lines.push(format!(
+                        "• <b>漫画元数据</b>：{} 本",
+                        meta.get("manga_count")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0)
+                    ));
+                    if let Some(arr) = meta.get("results").and_then(|x| x.as_array()) {
+                        for item in arr {
+                            let target = match item.get("target").and_then(|x| x.as_str()) {
+                                Some("cloud") => "云端对象存储",
+                                _ => "本地存储",
+                            };
+                            let role =
+                                if item.get("role").and_then(|x| x.as_str()) == Some("primary") {
+                                    "主用"
+                                } else {
+                                    "备用"
+                                };
+                            let ok = item.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                            lines.push(format!(
+                                "  └ {target}（{role}）：{}",
+                                if ok { "✅ 成功" } else { "❌ 失败" }
+                            ));
+                        }
+                    }
+                }
+                if let Some(media) = v.get("media").filter(|m| !m.is_null()) {
+                    if let Some(reason) = media.get("skipped_reason").and_then(|x| x.as_str()) {
+                        lines.push(format!(
+                            "• <b>图片同步</b>：已跳过（{}）",
+                            html_escape(reason)
+                        ));
+                    } else {
+                        let up = media
+                            .get("copied_to_cloud")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        let down = media
+                            .get("copied_to_local")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        let skipped = media
+                            .get("skipped_existing")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        let failed = media
+                            .get("failed_count")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        let dir_label = match media.get("direction").and_then(|x| x.as_str()) {
+                            Some("local_to_cloud") => "本地 → 云端",
+                            Some("cloud_to_local") => "云端 → 本地",
+                            Some("bidirectional") => "双向补齐",
+                            _ => "主用 → 备用",
+                        };
+                        lines.push(format!(
+                            "• <b>图片同步</b>（{dir_label}）：上传 {up} / 拉取 {down} / 已有跳过 {skipped} / 失败 {failed}"
+                        ));
+                    }
+                }
+                lines.join("\n")
+            }
+            Err(e) => format!("❌ <b>同步失败</b>\n原因：{}", html_escape(&e.to_string())),
+        };
+        let _ = self
+            .tg
+            .edit_message_text(chat_id, mid, &text, Some("HTML"), None)
+            .await;
+    }
+
+    async fn cmd_pull(&self, chat_id: i64, user_id: i64, arg: &str) {
+        let mut overwrite = false;
+        let mut restore_db = false;
+        let mut include_backup = true;
+        for raw in arg.split_whitespace() {
+            let t = raw.to_ascii_lowercase();
+            if matches!(t.as_str(), "overwrite" | "force" | "-f" | "--force") || raw == "覆盖" {
+                overwrite = true;
+            } else if matches!(t.as_str(), "restore" | "db" | "import") || raw == "导入" {
+                restore_db = true;
+            } else if matches!(t.as_str(), "nobackup" | "media-only" | "only-media") {
+                include_backup = false;
+            }
+        }
+        let Some(mid) = self
+            .send_html(chat_id, "⏳ 正在从云端存储拉取全部漫画文件到本地...", None)
+            .await
+        else {
+            return;
+        };
+        let text = match self
+            .service
+            .pull_all_from_cloud(user_id, overwrite, include_backup, restore_db, |_| {})
+            .await
+        {
+            Ok(v) => {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let scanned = v.get("scanned_cloud").and_then(|x| x.as_u64()).unwrap_or(0);
+                let downloaded = v
+                    .get("downloaded_files")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let overwritten = v
+                    .get("overwritten_files")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let skipped = v
+                    .get("skipped_existing")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let failed = v.get("failed_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                let bytes = v
+                    .get("bytes_transferred")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let elapsed = v.get("elapsed_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+                let mut lines = vec![format!(
+                    "{} <b>云端漫画文件拉取完成</b>（{elapsed} ms）\n",
+                    if ok { "✅" } else { "⚠️" }
+                )];
+                lines.push(format!("• <b>扫描云端对象</b>：{scanned} 个"));
+                lines.push(format!(
+                    "• <b>下载到本地</b>：{downloaded} 个（其中覆盖 {overwritten} 个）"
+                ));
+                lines.push(format!(
+                    "• <b>已有跳过</b>：{skipped} 个 · <b>失败</b>：{failed} 个"
+                ));
+                lines.push(format!(
+                    "• <b>传输体积</b>：{:.2} MB",
+                    bytes as f64 / (1024.0 * 1024.0)
+                ));
+                if v.get("backup_pulled")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    lines.push(
+                        "• <b>元数据备份</b>：已同步至本地 <code>_backup/library.json</code>"
+                            .to_string(),
+                    );
+                }
+                if let Some(imp) = v.get("db_imported_manga").and_then(|x| x.as_i64()) {
+                    let sk = v
+                        .get("db_skipped_manga")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    lines.push(format!(
+                        "• <b>数据库导入</b>：导入 {imp} 本（跳过 {sk} 本）"
+                    ));
+                }
+                lines.join("\n")
+            }
+            Err(e) => format!("❌ <b>拉取失败</b>\n原因：{}", html_escape(&e.to_string())),
+        };
+        let _ = self
+            .tg
+            .edit_message_text(chat_id, mid, &text, Some("HTML"), None)
+            .await;
+    }
+
     async fn cmd_backup(&self, chat_id: i64, user_id: i64) {
         let Some(mid) = self
             .send_html(
@@ -685,9 +887,32 @@ impl BotRunner {
             if matches!(t.as_str(), "overwrite" | "force" | "-f" | "--force") || raw == "覆盖" {
                 overwrite = true;
             } else if preferred.is_none() {
-                if let Ok(target) = StorageTarget::parse_alias(&t) {
-                    preferred = Some(target);
+                match StorageTarget::parse_alias(&t) {
+                    Ok(target) => preferred = Some(target),
+                    Err(_) => {
+                        self.send_html(
+                            chat_id,
+                            &format!(
+                                "⚠️ 无法识别的恢复参数：<code>{}</code>\n用法：<code>/restore [local|cloud] [overwrite]</code>",
+                                html_escape(raw)
+                            ),
+                            None,
+                        )
+                        .await;
+                        return;
+                    }
                 }
+            } else {
+                self.send_html(
+                    chat_id,
+                    &format!(
+                        "⚠️ 多余的恢复参数：<code>{}</code>\n用法：<code>/restore [local|cloud] [overwrite]</code>",
+                        html_escape(raw)
+                    ),
+                    None,
+                )
+                .await;
+                return;
             }
         }
         let Some(mid) = self
@@ -1091,10 +1316,22 @@ impl BotRunner {
             "manga_library_{}.xlsx",
             Local::now().format("%Y%m%d_%H%M%S")
         );
-        let _ = self
+        if let Err(e) = self
             .tg
             .send_document(chat_id, &filename, bytes, &caption, Some("HTML"))
+            .await
+        {
+            warn!(error = %e, "cmd_list_send_document_failed");
+            self.send_html(
+                chat_id,
+                &format!(
+                    "❌ <b>发送导出表格失败</b>\n<code>{}</code>",
+                    html_escape(&redact_secrets(&e.to_string(), &[], false, Some(200)))
+                ),
+                None,
+            )
             .await;
+        }
     }
 
     async fn cmd_delall(&self, chat_id: i64, user_id: i64) {
@@ -1199,8 +1436,7 @@ impl BotRunner {
             return;
         }
         if items.len() > 1 {
-            let bsrc = gallery_source.or(Some("jmcomic"));
-            self.handle_batch(chat_id, user_id, items, force, bsrc)
+            self.handle_batch(chat_id, user_id, items, force, gallery_source)
                 .await;
             return;
         }
@@ -1569,17 +1805,22 @@ impl BotRunner {
                             Err(e) if e.is_not_modified() => {
                                 last_batch_text.insert(b.id.clone(), key.clone());
                             }
-                            Err(e) if !has_active || e.is_not_found() || e.is_cant_edit() => {
-                                let _ = self.db.mark_batch_completed(&b.id);
-                                last_batch_text.remove(&b.id);
-                                continue;
-                            }
                             Err(e) if e.retry_after.is_some() => {
                                 tokio::time::sleep(Duration::from_secs(
                                     e.retry_after.unwrap().min(30),
                                 ))
                                 .await;
                                 break;
+                            }
+                            Err(e) if !has_active && (e.is_not_found() || e.is_cant_edit()) => {
+                                let _ = self.db.mark_batch_completed(&b.id);
+                                last_batch_text.remove(&b.id);
+                                continue;
+                            }
+                            Err(e) if e.is_not_found() || e.is_cant_edit() => {
+                                let _ = self.db.mark_batch_completed(&b.id);
+                                last_batch_text.remove(&b.id);
+                                continue;
                             }
                             Err(e) => {
                                 debug!(batch = %b.id, error = %e, "batch_progress_edit_failed")

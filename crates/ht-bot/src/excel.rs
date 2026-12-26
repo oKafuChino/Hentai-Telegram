@@ -221,7 +221,9 @@ pub fn build_library_excel(
                 && !s.contains('\n')
                 && s.len() <= 2000
             {
-                let _ = ws_m.write_url_with_text(row, col, s.as_str(), &s);
+                if ws_m.write_url_with_text(row, col, s.as_str(), &s).is_err() {
+                    let _ = ws_m.write_string_with_format(row, col, &s, &cell_fmt);
+                }
             } else {
                 let _ = ws_m.write_string_with_format(row, col, &s, &cell_fmt);
             }
@@ -262,7 +264,9 @@ pub fn build_library_excel(
                     && (s.starts_with("http://") || s.starts_with("https://"))
                     && s.len() <= 2000
                 {
-                    let _ = ws_c.write_url_with_text(crow, col, s.as_str(), &s);
+                    if ws_c.write_url_with_text(crow, col, s.as_str(), &s).is_err() {
+                        let _ = ws_c.write_string_with_format(crow, col, &s, &cell_fmt);
+                    }
                 } else {
                     let _ = ws_c.write_string_with_format(crow, col, &s, &cell_fmt);
                 }

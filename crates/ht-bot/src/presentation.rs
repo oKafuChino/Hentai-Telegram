@@ -52,7 +52,7 @@ pub fn tail_logs_html(logs: &str) -> String {
         text = String::from_utf16_lossy(&utf16);
     }
     let mut escaped = html_escape(&text);
-    while escaped.chars().count() > 3900 && !text.is_empty() {
+    while ht_core::security::utf16_len(&escaped) > 3900 && !text.is_empty() {
         let chars: Vec<char> = text.chars().collect();
         let cut = (chars.len() / 10).max(1);
         text = chars[cut..].iter().collect();

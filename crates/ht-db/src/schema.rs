@@ -1,6 +1,32 @@
 use rusqlite::Connection;
 use std::collections::HashSet;
 
+pub(crate) struct RollbackGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> RollbackGuard<'a> {
+    pub(crate) fn new(conn: &'a Connection) -> Self {
+        Self {
+            conn,
+            committed: false,
+        }
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
 fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let cols = stmt
@@ -12,9 +38,10 @@ fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<Str
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 20 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
         conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS manga (
+            "CREATE TABLE IF NOT EXISTS manga (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  source TEXT NOT NULL,
                  source_id TEXT NOT NULL,
@@ -85,12 +112,14 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              PRAGMA user_version = 20;
              COMMIT;",
         )?;
+        tx.commit();
     }
 
     if version < 21 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
         conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS batches (
+            "CREATE TABLE IF NOT EXISTS batches (
                  id TEXT PRIMARY KEY,
                  user_id INTEGER NOT NULL,
                  chat_id INTEGER NOT NULL,
@@ -104,12 +133,14 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              PRAGMA user_version = 21;
              COMMIT;",
         )?;
+        tx.commit();
     }
 
     if version < 22 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
         conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS nodes (
+            "CREATE TABLE IF NOT EXISTS nodes (
                  id TEXT PRIMARY KEY,
                  name TEXT NOT NULL,
                  role TEXT NOT NULL DEFAULT 'worker',
@@ -150,10 +181,12 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              PRAGMA user_version = 22;
              COMMIT;",
         )?;
+        tx.commit();
     }
 
     if version < 23 {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
         let cols_t = table_columns(conn, "tasks")?;
         if !cols_t.contains("lease_token") {
             conn.execute("ALTER TABLE tasks ADD COLUMN lease_token TEXT", [])?;
@@ -198,10 +231,12 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              PRAGMA user_version = 23;
              COMMIT;",
         )?;
+        tx.commit();
     }
 
     if version < 24 {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
         let cols_n = table_columns(conn, "nodes")?;
         if !cols_n.contains("priority") {
             conn.execute(
@@ -210,11 +245,24 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             )?;
         }
         conn.execute_batch("PRAGMA user_version = 24; COMMIT;")?;
+        tx.commit();
     }
 
-    let cols_ch = table_columns(conn, "chapters")?;
-    if !cols_ch.contains("telegraph_urls") {
-        conn.execute("ALTER TABLE chapters ADD COLUMN telegraph_urls TEXT", [])?;
+    if version < 25 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
+        let cols_ch = table_columns(conn, "chapters")?;
+        if !cols_ch.contains("telegraph_urls") {
+            conn.execute("ALTER TABLE chapters ADD COLUMN telegraph_urls TEXT", [])?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS tasks_manga_created ON tasks(manga_id, created_at DESC);
+             CREATE INDEX IF NOT EXISTS tasks_manga_channel_msg ON tasks(manga_id, channel_message_id);
+             CREATE INDEX IF NOT EXISTS tasks_status_updated ON tasks(status, updated_at);
+             PRAGMA user_version = 25;
+             COMMIT;",
+        )?;
+        tx.commit();
     }
     Ok(())
 }

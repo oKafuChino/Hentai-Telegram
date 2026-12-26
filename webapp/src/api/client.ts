@@ -15,6 +15,8 @@ import type {
   ProbesPayload,
   RestoreLibraryResult,
   StorageConfig,
+  StorageScanReport,
+  SyncDirection,
   TaskSummary,
 } from "../types";
 
@@ -190,6 +192,29 @@ export const api = {
     request<MultiStorageStatus>("/api/v1/storage", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+  scanStorage: (includeCloud = true) =>
+    request<StorageScanReport>("/api/v1/storage/scan", {
+      method: "POST",
+      body: JSON.stringify({ include_cloud: includeCloud }),
+    }),
+  syncLibrary: (params: { include_media?: boolean; direction?: SyncDirection }) =>
+    request<AdminJob>("/api/v1/storage/sync", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  pullAllFromCloud: (params: {
+    overwrite?: boolean;
+    include_backup?: boolean;
+    restore_db?: boolean;
+  }) =>
+    request<AdminJob>("/api/v1/storage/pull-cloud", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  cleanupStaging: () =>
+    request<{ removed_entries: number; freed_bytes: number }>("/api/v1/storage/cleanup-staging", {
+      method: "POST",
     }),
   backupR2: () =>
     request<BackupSyncResult>("/api/v1/system/backup", { method: "POST" }),

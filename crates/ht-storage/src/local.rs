@@ -9,6 +9,7 @@ use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 
 const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 const ALLOWED_MEDIA_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 fn page_token_re() -> &'static Regex {
@@ -19,11 +20,6 @@ fn page_token_re() -> &'static Regex {
 fn version_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{1,32}$").unwrap())
-}
-
-fn ext_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\.[a-z0-9]{1,8}$").unwrap())
 }
 
 pub fn validate_storage_id(source_id: &str) -> Result<String, JobError> {
@@ -49,7 +45,9 @@ pub fn validate_storage_id(source_id: &str) -> Result<String, JobError> {
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
-        return Err(JobError::validation("Invalid reserved source_id for storage key"));
+        return Err(JobError::validation(
+            "Invalid reserved source_id for storage key",
+        ));
     }
     Ok(clean_id.to_string())
 }
@@ -63,6 +61,21 @@ pub struct LocalStorageInfo {
     pub backup_exists: bool,
     pub backup_size_bytes: Option<u64>,
     pub backup_updated_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalObjectEntry {
+    pub rel_key: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalInventoryStats {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub manga_dir_count: usize,
+    pub staging_file_count: usize,
+    pub staging_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -174,7 +187,7 @@ impl LocalStore {
         } else {
             format!(".{}", ext.to_ascii_lowercase())
         };
-        if !ext_re().is_match(&normalized_ext) {
+        if !ALLOWED_MEDIA_EXTS.contains(&normalized_ext.trim_start_matches('.')) {
             return Err(JobError::validation("Invalid extension for local key"));
         }
         Ok(format!(
@@ -223,6 +236,36 @@ impl LocalStore {
         Ok(())
     }
 
+    async fn ensure_no_symlinks_under_async(base: &Path, rel: &Path) -> Result<(), JobError> {
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = tokio::fs::symlink_metadata(&cur).await {
+                if meta.file_type().is_symlink() {
+                    return Err(JobError::job(
+                        "LOCAL_STORAGE",
+                        format!("拒绝访问符号链接路径: {}", cur.display()),
+                        false,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_dir_not_symlink(path: &Path, label: &str) -> Result<(), JobError> {
+        if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+            if meta.file_type().is_symlink() {
+                return Err(JobError::job(
+                    "LOCAL_STORAGE",
+                    format!("{label}不能是符号链接"),
+                    false,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn save_file(
         &self,
         local_path: &Path,
@@ -242,17 +285,16 @@ impl LocalStore {
                 false,
             ));
         }
+        if src_meta.len() > MAX_MEDIA_BYTES {
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                "待保存图片体积超出上限 (64 MiB)",
+                false,
+            ));
+        }
 
         let clean_rel = Self::normalize_rel_key(rel_key)?;
-        if let Ok(meta) = fs::symlink_metadata(&self.root) {
-            if meta.file_type().is_symlink() {
-                return Err(JobError::job(
-                    "LOCAL_STORAGE",
-                    "本地存储根目录不能是符号链接",
-                    false,
-                ));
-            }
-        }
+        Self::ensure_dir_not_symlink(&self.root, "本地存储根目录").await?;
         let lib_dir = self.library_dir();
         tokio::fs::create_dir_all(&lib_dir).await.map_err(|e| {
             JobError::job(
@@ -261,17 +303,8 @@ impl LocalStore {
                 true,
             )
         })?;
-        if fs::symlink_metadata(&lib_dir)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            return Err(JobError::job(
-                "LOCAL_STORAGE",
-                "本地漫画库目录不能是符号链接",
-                false,
-            ));
-        }
-        Self::ensure_no_symlinks_under(&lib_dir, &clean_rel)?;
+        Self::ensure_dir_not_symlink(&lib_dir, "本地漫画库目录").await?;
+        Self::ensure_no_symlinks_under_async(&lib_dir, &clean_rel).await?;
         let dest = lib_dir.join(&clean_rel);
         let parent = dest
             .parent()
@@ -279,16 +312,8 @@ impl LocalStore {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| JobError::job("LOCAL_STORAGE", format!("创建目标目录失败: {e}"), true))?;
-        Self::ensure_no_symlinks_under(&lib_dir, &clean_rel)?;
+        Self::ensure_no_symlinks_under_async(&lib_dir, &clean_rel).await?;
 
-        const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
-        if src_meta.len() > MAX_MEDIA_BYTES {
-            return Err(JobError::job(
-                "SIZE_LIMIT",
-                "待保存图片体积超出上限 (64 MiB)",
-                false,
-            ));
-        }
         let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
         if let Err(e) = tokio::fs::copy(local_path, &tmp).await {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -316,6 +341,145 @@ impl LocalStore {
         Ok((dest, pub_url))
     }
 
+    pub async fn save_bytes(
+        &self,
+        rel_key: &str,
+        bytes: &[u8],
+    ) -> Result<(PathBuf, Option<String>), JobError> {
+        if bytes.len() as u64 > MAX_MEDIA_BYTES {
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                "待保存图片体积超出上限 (64 MiB)",
+                false,
+            ));
+        }
+        let clean_rel = Self::normalize_rel_key(rel_key)?;
+        Self::ensure_dir_not_symlink(&self.root, "本地存储根目录").await?;
+        let lib_dir = self.library_dir();
+        tokio::fs::create_dir_all(&lib_dir).await.map_err(|e| {
+            JobError::job(
+                "LOCAL_STORAGE",
+                format!("创建本地漫画库目录失败: {e}"),
+                true,
+            )
+        })?;
+        Self::ensure_dir_not_symlink(&lib_dir, "本地漫画库目录").await?;
+        Self::ensure_no_symlinks_under_async(&lib_dir, &clean_rel).await?;
+        let dest = lib_dir.join(&clean_rel);
+        let parent = dest
+            .parent()
+            .ok_or_else(|| JobError::job("LOCAL_STORAGE", "无法解析目标文件父目录", false))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| JobError::job("LOCAL_STORAGE", format!("创建目标目录失败: {e}"), true))?;
+        Self::ensure_no_symlinks_under_async(&lib_dir, &clean_rel).await?;
+
+        let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
+        if let Err(e) = tokio::fs::write(&tmp, bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(JobError::job(
+                "LOCAL_STORAGE",
+                format!("写入本地存储临时文件失败: {e}"),
+                true,
+            ));
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(JobError::job(
+                "LOCAL_STORAGE",
+                format!("提交本地存储文件失败: {e}"),
+                true,
+            ));
+        }
+
+        let normalized_str = clean_rel
+            .iter()
+            .map(|c| c.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let pub_url = self.public_url_for_key(&normalized_str);
+        Ok((dest, pub_url))
+    }
+
+    pub fn list_library_objects(&self, max_objects: usize) -> Vec<LocalObjectEntry> {
+        let lib_dir = self.library_dir();
+        if !lib_dir.is_dir() {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        collect_library_objects(&lib_dir, &lib_dir, max_objects, &mut out);
+        out
+    }
+
+    pub fn inventory_stats(&self) -> LocalInventoryStats {
+        let mut stats = LocalInventoryStats::default();
+        let lib_dir = self.library_dir();
+        if lib_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&lib_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Ok(m) = fs::symlink_metadata(&p) {
+                        if !m.file_type().is_symlink() && m.is_dir() {
+                            stats.manga_dir_count += 1;
+                        }
+                    }
+                }
+            }
+            let (cnt, bytes) = walk_file_count_and_bytes(&lib_dir);
+            stats.file_count = cnt;
+            stats.total_bytes = bytes;
+        }
+        let staging_dir = self.root.join("staging");
+        if staging_dir.is_dir() {
+            let (cnt, bytes) = walk_file_count_and_bytes(&staging_dir);
+            stats.staging_file_count = cnt;
+            stats.staging_bytes = bytes;
+        }
+        stats
+    }
+
+    pub fn cleanup_staging_except(&self, active_task_ids: &[String]) -> (usize, u64) {
+        let staging_dir = self.root.join("staging");
+        if !staging_dir.is_dir() {
+            return (0, 0);
+        }
+        let Ok(entries) = fs::read_dir(&staging_dir) else {
+            return (0, 0);
+        };
+        let mut removed_entries = 0usize;
+        let mut freed_bytes = 0u64;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if active_task_ids.iter().any(|id| id == name) {
+                continue;
+            }
+            let bytes = if meta.is_dir() {
+                walk_file_count_and_bytes(&p).1
+            } else {
+                meta.len()
+            };
+            let ok = if meta.is_dir() {
+                fs::remove_dir_all(&p).is_ok()
+            } else if meta.is_file() {
+                fs::remove_file(&p).is_ok()
+            } else {
+                false
+            };
+            if ok {
+                removed_entries += 1;
+                freed_bytes += bytes;
+            }
+        }
+        (removed_entries, freed_bytes)
+    }
+
     pub fn resolve_safe_media_path(&self, rel_key: &str) -> Option<PathBuf> {
         let clean_rel = Self::normalize_rel_key(rel_key).ok()?;
         let ext = clean_rel
@@ -340,17 +504,31 @@ impl LocalStore {
     }
 
     pub async fn upload_json(&self, data: &Value) -> Result<String, JobError> {
-        let payload = serde_json::to_vec_pretty(data).map_err(|e| {
+        let payload = serde_json::to_vec(data).map_err(|e| {
             JobError::job(
                 "LOCAL_STORAGE",
                 format!("序列化本地备份 JSON 失败: {e}"),
                 false,
             )
         })?;
+        self.upload_json_bytes(&payload).await
+    }
+
+    pub async fn upload_json_bytes(&self, payload: &[u8]) -> Result<String, JobError> {
+        if payload.len() > MAX_BACKUP_BYTES {
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                "本地备份文件体积超出上限 (64 MiB)",
+                false,
+            ));
+        }
+        Self::ensure_dir_not_symlink(&self.root, "本地存储根目录").await?;
         let dir = self.backup_dir();
+        Self::ensure_dir_not_symlink(&dir, "本地备份目录").await?;
         tokio::fs::create_dir_all(&dir).await.map_err(|e| {
             JobError::job("LOCAL_STORAGE", format!("创建本地备份目录失败: {e}"), true)
         })?;
+        Self::ensure_dir_not_symlink(&dir, "本地备份目录").await?;
         let dest = self.backup_path();
         if let Ok(meta) = tokio::fs::symlink_metadata(&dest).await {
             if meta.file_type().is_symlink() {
@@ -362,7 +540,7 @@ impl LocalStore {
             }
         }
         let tmp = dir.join(format!(".library-backup-{}.tmp", Uuid::new_v4().simple()));
-        if let Err(e) = tokio::fs::write(&tmp, &payload).await {
+        if let Err(e) = tokio::fs::write(&tmp, payload).await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(JobError::job(
                 "LOCAL_STORAGE",
@@ -382,6 +560,8 @@ impl LocalStore {
     }
 
     pub async fn download_json(&self) -> Result<Option<Value>, JobError> {
+        Self::ensure_dir_not_symlink(&self.root, "本地存储根目录").await?;
+        Self::ensure_dir_not_symlink(&self.backup_dir(), "本地备份目录").await?;
         let dest = self.backup_path();
         let meta = match tokio::fs::symlink_metadata(&dest).await {
             Ok(m) => m,
@@ -501,14 +681,19 @@ impl LocalStore {
     }
 
     pub async fn verify(&self) -> Result<LocalStorageInfo, JobError> {
+        Self::ensure_dir_not_symlink(&self.root, "本地存储根目录").await?;
         let lib_dir = self.library_dir();
         let bak_dir = self.backup_dir();
+        Self::ensure_dir_not_symlink(&lib_dir, "本地漫画库目录").await?;
+        Self::ensure_dir_not_symlink(&bak_dir, "本地备份目录").await?;
         tokio::fs::create_dir_all(&lib_dir).await.map_err(|e| {
             JobError::job("LOCAL_STORAGE", format!("创建本地库目录失败: {e}"), true)
         })?;
         tokio::fs::create_dir_all(&bak_dir).await.map_err(|e| {
             JobError::job("LOCAL_STORAGE", format!("创建本地备份目录失败: {e}"), true)
         })?;
+        Self::ensure_dir_not_symlink(&lib_dir, "本地漫画库目录").await?;
+        Self::ensure_dir_not_symlink(&bak_dir, "本地备份目录").await?;
         let probe = bak_dir.join(format!(".probe-{}", Uuid::new_v4().simple()));
         tokio::fs::write(&probe, b"ok")
             .await
@@ -519,9 +704,14 @@ impl LocalStore {
 }
 
 fn count_files_recursive(dir: &Path) -> usize {
+    walk_file_count_and_bytes(dir).0
+}
+
+fn walk_file_count_and_bytes(dir: &Path) -> (usize, u64) {
     let mut count = 0usize;
+    let mut bytes = 0u64;
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -530,13 +720,73 @@ fn count_files_recursive(dir: &Path) -> usize {
                 continue;
             }
             if m.is_dir() {
-                count += count_files_recursive(&p);
+                let (c, b) = walk_file_count_and_bytes(&p);
+                count += c;
+                bytes += b;
             } else if m.is_file() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with(".tmp-") {
+                    continue;
+                }
                 count += 1;
+                bytes += m.len();
             }
         }
     }
-    count
+    (count, bytes)
+}
+
+fn collect_library_objects(
+    root: &Path,
+    dir: &Path,
+    max_objects: usize,
+    out: &mut Vec<LocalObjectEntry>,
+) {
+    if out.len() >= max_objects {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max_objects {
+            return;
+        }
+        let p = entry.path();
+        let Ok(m) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue;
+        }
+        if m.is_dir() {
+            collect_library_objects(root, &p, max_objects, out);
+        } else if m.is_file() {
+            let Ok(rel) = p.strip_prefix(root) else {
+                continue;
+            };
+            let rel_key = rel
+                .iter()
+                .map(|c| c.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ALLOWED_MEDIA_EXTS.contains(&ext.as_str()) {
+                out.push(LocalObjectEntry {
+                    rel_key,
+                    size: m.len(),
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]

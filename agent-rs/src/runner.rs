@@ -50,6 +50,7 @@ impl AgentRunner {
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(2)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("初始化 Master 客户端失败: {e}"))?;
 
@@ -154,7 +155,20 @@ impl AgentRunner {
             self.cfg.master_url, caps
         );
 
-        let shutdown = tokio::signal::ctrl_c();
+        let shutdown = async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                if let Ok(mut term) = signal(SignalKind::terminate()) {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                    return;
+                }
+            }
+            let _ = tokio::signal::ctrl_c().await;
+        };
         tokio::pin!(shutdown);
 
         loop {
@@ -552,10 +566,33 @@ impl AgentRunner {
                         }
                     };
                     let ext = if compress_on_master {
-                        // Offload magic-byte sniffing, pixel checks, descrambling, and
-                        // compression completely to the Master host for minimum agent CPU/RAM.
+                        // Perform only a 16-byte magic-header check locally (zero image decode)
+                        // so HTML block pages still trigger CDN failover before Master offload.
                         match tokio::fs::metadata(&partial).await {
-                            Ok(m) if m.len() > 0 && m.len() <= max_bytes => ".raw",
+                            Ok(m) if m.len() > 0 && m.len() <= max_bytes => {
+                                let partial_for_sniff = partial.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    ht_media::sniff_image_magic(&partial_for_sniff)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    AgentError::job(
+                                        "INTERNAL",
+                                        format!("图片头检测任务异常: {e}"),
+                                        true,
+                                    )
+                                })? {
+                                    Ok(_) => ".raw",
+                                    Err(e) => {
+                                        let _ = tokio::fs::remove_file(&partial).await;
+                                        return Err(AgentError::job(
+                                            "BAD_IMAGE",
+                                            e.to_string(),
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
                             _ => {
                                 let _ = tokio::fs::remove_file(&partial).await;
                                 return Err(AgentError::job(
@@ -601,11 +638,13 @@ impl AgentRunner {
                     }
                     Ok(Err(e)) => {
                         join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
                         let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
                         return Err(e);
                     }
                     Err(e) => {
                         join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
                         let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
                         return Err(AgentError::job(
                             "INTERNAL",
@@ -640,6 +679,8 @@ impl AgentRunner {
                             is_first_image,
                             descramble_segments,
                             &img_path,
+                            cancel,
+                            lost,
                         )
                         .await?;
                     image_urls.extend(urls);

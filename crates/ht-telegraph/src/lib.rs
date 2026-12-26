@@ -5,6 +5,7 @@ use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore};
@@ -40,12 +41,12 @@ fn img_src_re() -> &'static Regex {
 }
 
 fn unescape_basic(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
+        .replace("&amp;", "&")
 }
 
 pub fn extract_telegraph_path(path_or_url: &str) -> String {
@@ -300,10 +301,11 @@ pub fn extract_node_images(nodes: &Value) -> Vec<String> {
     seen
 }
 
-async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
+async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
-    while let Some(Ok(chunk)) = stream.next().await {
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
         let rem = max_bytes.saturating_sub(out.len());
         if rem == 0 {
             break;
@@ -314,10 +316,36 @@ async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
-fn is_safe_warm_url(raw: &str) -> bool {
+async fn drain_bounded(resp: reqwest::Response, max_bytes: usize) -> bool {
+    let mut total = 0usize;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return false;
+        };
+        total = total.saturating_add(chunk.len());
+        if total >= max_bytes {
+            break;
+        }
+    }
+    true
+}
+
+fn is_http_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .map(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+        .unwrap_or(false)
+}
+
+async fn is_safe_warm_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
@@ -337,16 +365,65 @@ fn is_safe_warm_url(raw: &str) -> bool {
     let Some(url::Host::Domain(host)) = parsed.host() else {
         return false;
     };
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    !(lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.parse::<std::net::IpAddr>().is_ok())
+    if !ht_core::security::is_safe_public_hostname(host) {
+        return false;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let safe = match tokio::net::lookup_host((host, port)).await {
+        Ok(addrs) => {
+            let mut saw_any = false;
+            let mut all_public = true;
+            for addr in addrs {
+                saw_any = true;
+                if !ht_core::security::is_public_ip(addr.ip()) {
+                    all_public = false;
+                    break;
+                }
+            }
+            saw_any && all_public
+        }
+        Err(_) => false,
+    };
+    safe
+}
+
+async fn get_safe_with_redirects(
+    http: &Client,
+    initial_url: &str,
+    max_redirects: usize,
+) -> Option<reqwest::Response> {
+    let mut current = Url::parse(initial_url).ok()?;
+    for hops in 0..=max_redirects {
+        if !is_safe_warm_url(current.as_str()).await {
+            return None;
+        }
+        let resp = http
+            .get(current.clone())
+            .header("User-Agent", TELEGRAM_BOT_UA)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hops == max_redirects {
+                return None;
+            }
+            let loc = resp.headers().get("location")?.to_str().ok()?;
+            let next = current.join(loc).ok()?;
+            if current.scheme() == "https" && next.scheme() != "https" {
+                return None;
+            }
+            current = next;
+            continue;
+        }
+        return Some(resp);
+    }
+    None
 }
 
 pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
-    if !is_safe_warm_url(page_url) {
+    if !is_safe_warm_url(page_url).await {
         return false;
     }
     let mut page_ok = false;
@@ -354,20 +431,15 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
     let mut html_text = String::new();
 
     for attempt in 0..3 {
-        if let Ok(resp) = http
-            .get(page_url)
-            .header("User-Agent", TELEGRAM_BOT_UA)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
+        if let Some(resp) = get_safe_with_redirects(http, page_url, 4).await {
             if resp.status().as_u16() == 200 {
-                let bytes = read_bounded(resp, 2 * 1024 * 1024).await;
-                html_text = String::from_utf8_lossy(&bytes).into_owned();
-                page_ok = true;
-                og_image = extract_og_image(&html_text);
-                if og_image.is_some() {
-                    break;
+                if let Ok(bytes) = read_bounded(resp, 2 * 1024 * 1024).await {
+                    html_text = String::from_utf8_lossy(&bytes).into_owned();
+                    page_ok = true;
+                    og_image = extract_og_image(&html_text);
+                    if og_image.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -382,17 +454,11 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
     }
 
     async fn fetch_img(http: &Client, url: &str, retries: usize) -> bool {
-        if !is_safe_warm_url(url) {
+        if !is_safe_warm_url(url).await {
             return false;
         }
         for attempt in 0..=retries {
-            if let Ok(resp) = http
-                .get(url)
-                .header("User-Agent", TELEGRAM_BOT_UA)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
+            if let Some(resp) = get_safe_with_redirects(http, url, 4).await {
                 let status = resp.status().as_u16();
                 let ct = resp
                     .headers()
@@ -400,8 +466,8 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let _ = read_bounded(resp, 8 * 1024 * 1024).await;
-                if status == 200 && (ct.is_empty() || ct.starts_with("image/")) {
+                let drained = drain_bounded(resp, 8 * 1024 * 1024).await;
+                if status == 200 && drained && (ct.is_empty() || ct.starts_with("image/")) {
                     return true;
                 }
                 return false;
@@ -462,6 +528,7 @@ pub struct TelegraphClient {
     pub upload_url: String,
     initial_token: String,
     token_state: Arc<Mutex<Option<String>>>,
+    token_ready: Arc<AtomicBool>,
     pub author_name: String,
     pub author_url: String,
     pub token_file: Option<PathBuf>,
@@ -487,13 +554,15 @@ impl TelegraphClient {
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         let initial = access_token.trim().to_string();
-        let state = if initial.is_empty() {
-            None
-        } else {
+        let ready = !initial.is_empty();
+        let state = if ready {
             Some(initial.clone())
+        } else {
+            None
         };
         Self {
             http,
@@ -508,6 +577,7 @@ impl TelegraphClient {
             },
             initial_token: initial,
             token_state: Arc::new(Mutex::new(state)),
+            token_ready: Arc::new(AtomicBool::new(ready)),
             author_name: author_name.to_string(),
             author_url: author_url.to_string(),
             token_file,
@@ -528,25 +598,28 @@ impl TelegraphClient {
     }
 
     pub async fn has_token_ready(&self) -> bool {
-        if !self.initial_token.is_empty() {
+        if !self.initial_token.is_empty() || self.token_ready.load(Ordering::SeqCst) {
             return true;
         }
-        if self.token_state.lock().await.is_some() {
-            return true;
+        if let Some(ref p) = self.token_file {
+            if let Ok(m) = tokio::fs::symlink_metadata(p).await {
+                if !m.file_type().is_symlink() && m.is_file() && m.len() > 0 {
+                    return true;
+                }
+            }
         }
-        self.token_file
-            .as_ref()
-            .map(|p| p.is_file())
-            .unwrap_or(false)
+        false
     }
 
     pub async fn ensure_token(&self) -> Result<String, JobError> {
         let mut guard = self.token_state.lock().await;
         if let Some(ref t) = *guard {
+            self.token_ready.store(true, Ordering::SeqCst);
             return Ok(t.clone());
         }
         let token = self.load_or_create_token().await?;
         *guard = Some(token.clone());
+        self.token_ready.store(true, Ordering::SeqCst);
         Ok(token)
     }
 
@@ -625,17 +698,35 @@ impl TelegraphClient {
             if let Some(parent) = path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
                 let tmp = parent.join(format!(".telegraph-token-{}", Uuid::new_v4().simple()));
-                if tokio::fs::write(&tmp, &token).await.is_ok() {
+                let dest = path.clone();
+                let tok = token.clone();
+                let save_res = tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
+                    use std::io::Write;
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
                     #[cfg(unix)]
                     {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
                     }
-                    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-                        warn!(error = %e, "save_telegraph_token_failed");
-                        let _ = tokio::fs::remove_file(&tmp).await;
+                    let mut f = opts.open(&tmp)?;
+                    if let Err(e) = f.write_all(tok.as_bytes()).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
                     }
+                    drop(f);
+                    if let Err(e) = std::fs::rename(&tmp, &dest) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    Ok(())
+                })
+                .await;
+                match save_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!(error = %e, "save_telegraph_token_failed"),
+                    Err(e) => warn!(error = %e, "save_telegraph_token_join_failed"),
                 }
             }
         }
@@ -749,10 +840,27 @@ impl TelegraphClient {
             {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    let retry_after_hdr = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    let body = read_bounded(resp, 4 * 1024 * 1024)
+                        .await
+                        .map_err(|e| {
+                            JobError::job(
+                                "TELEGRAPH_ERROR",
+                                format!("Telegraph {action_label}读取响应失败: {e}"),
+                                true,
+                            )
+                        })?;
                     if status != 200 {
-                        let text = resp.text().await.unwrap_or_default();
+                        let text = String::from_utf8_lossy(&body);
                         if (status == 429 || status >= 500) && attempt < 2 {
-                            tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                            let wait = retry_after_hdr
+                                .unwrap_or(1 + attempt as u64)
+                                .clamp(1, 60);
+                            tokio::time::sleep(Duration::from_secs(wait)).await;
                             continue;
                         }
                         return Err(JobError::job(
@@ -764,7 +872,7 @@ impl TelegraphClient {
                             true,
                         ));
                     }
-                    let data: Value = resp.json().await.map_err(|e| {
+                    let data: Value = serde_json::from_slice(&body).map_err(|e| {
                         JobError::job(
                             "TELEGRAPH_ERROR",
                             format!("Telegraph {action_label}响应无效: {e}"),
@@ -816,20 +924,13 @@ impl TelegraphClient {
         ))
     }
 
-    pub async fn create_page(&self, title: &str, content: &Value) -> Result<String, JobError> {
+    async fn create_placeholder_page(&self) -> Result<(String, String), JobError> {
         let token = self.ensure_token().await?;
-        let final_title: String = {
-            let t = title.trim();
-            if t.is_empty() {
-                "Manga".to_string()
-            } else {
-                t.chars().take(250).collect()
-            }
-        };
         let temp_title = Uuid::new_v4().to_string();
         let eff_author: String = self.author_name.chars().take(128).collect();
         let eff_author_url: String = self.author_url.chars().take(512).collect();
-        let content_json = serde_json::to_string(content).unwrap_or_else(|_| "[]".to_string());
+        let placeholder = json!([{ "tag": "p", "children": ["..."] }]);
+        let content_json = serde_json::to_string(&placeholder).unwrap_or_else(|_| "[]".to_string());
 
         let data = self
             .post_api(
@@ -837,8 +938,8 @@ impl TelegraphClient {
                 &[
                     ("access_token", token),
                     ("title", temp_title),
-                    ("author_name", eff_author.clone()),
-                    ("author_url", eff_author_url.clone()),
+                    ("author_name", eff_author),
+                    ("author_url", eff_author_url),
                     ("content", content_json),
                     ("return_content", "false".to_string()),
                 ],
@@ -860,11 +961,27 @@ impl TelegraphClient {
         let page_path = result
             .get("path")
             .and_then(|v| v.as_str())
-            .unwrap_or(&page_url);
+            .unwrap_or(&page_url)
+            .to_string();
+        Ok((page_url, page_path))
+    }
 
-        if let Ok(false) = self
+    pub async fn create_page(&self, title: &str, content: &Value) -> Result<String, JobError> {
+        let final_title: String = {
+            let t = title.trim();
+            if t.is_empty() {
+                "Manga".to_string()
+            } else {
+                t.chars().take(250).collect()
+            }
+        };
+        let eff_author: String = self.author_name.chars().take(128).collect();
+        let eff_author_url: String = self.author_url.chars().take(512).collect();
+        let (page_url, page_path) = self.create_placeholder_page().await?;
+
+        match self
             .edit_page(
-                page_path,
+                &page_path,
                 &final_title,
                 content,
                 Some(&eff_author),
@@ -872,9 +989,22 @@ impl TelegraphClient {
             )
             .await
         {
-            warn!(url = %page_url, title = %final_title, "telegraph_title_replace_failed");
+            Ok(true) => Ok(page_url),
+            Ok(false) => {
+                warn!(url = %page_url, title = %final_title, "telegraph_title_replace_failed");
+                let _ = self.delete_pages(&[page_url]).await;
+                Err(JobError::job(
+                    "TELEGRAPH_ERROR",
+                    "Telegraph 更新页面内容失败",
+                    true,
+                ))
+            }
+            Err(e) => {
+                warn!(url = %page_url, error = %e, "telegraph_edit_after_create_failed");
+                let _ = self.delete_pages(&[page_url]).await;
+                Err(e)
+            }
         }
-        Ok(page_url)
     }
 
     pub async fn get_page_images(&self, path_or_url: &str) -> Result<Vec<String>, JobError> {
@@ -985,11 +1115,23 @@ impl TelegraphClient {
                 false,
             ));
         }
+        let safe_urls: Vec<String> = image_urls
+            .iter()
+            .filter(|u| is_http_url(u))
+            .cloned()
+            .collect();
+        if safe_urls.is_empty() {
+            return Err(JobError::job(
+                "TELEGRAPH_ERROR",
+                "没有有效的 HTTP(S) 图片可发布到 Telegraph",
+                false,
+            ));
+        }
         let page_title = format_chapter_page_title(manga_title, chapter_title, ordinal);
         let limit = self.max_images_per_page;
 
-        if image_urls.len() <= limit {
-            let nodes: Vec<Value> = image_urls
+        if safe_urls.len() <= limit {
+            let nodes: Vec<Value> = safe_urls
                 .iter()
                 .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
                 .collect();
@@ -1000,7 +1142,7 @@ impl TelegraphClient {
             });
         }
 
-        let num_pages = image_urls.len().div_ceil(limit);
+        let num_pages = safe_urls.len().div_ceil(limit);
         let suffixes: Vec<String> = if num_pages == 2 {
             vec![" (上)".into(), " (下)".into()]
         } else if num_pages == 3 {
@@ -1014,24 +1156,33 @@ impl TelegraphClient {
             .iter()
             .map(|s| trim_to_slug_budget(&page_title, s, 64, 180))
             .collect();
-        let chunks: Vec<&[String]> = image_urls.chunks(limit).collect();
+        let chunks: Vec<&[String]> = safe_urls.chunks(limit).collect();
 
+        let eff_author: String = self.author_name.chars().take(128).collect();
+        let eff_author_url: String = self.author_url.chars().take(512).collect();
         let mut page_urls = Vec::with_capacity(num_pages);
-        for (idx, (sub, chunk)) in subtitles.iter().zip(chunks.iter()).enumerate() {
-            let nodes: Vec<Value> = chunk
-                .iter()
-                .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
-                .collect();
-            let url = self.create_page(sub, &Value::Array(nodes)).await?;
-            page_urls.push(url);
+        let mut page_paths = Vec::with_capacity(num_pages);
+        for idx in 0..num_pages {
+            match self.create_placeholder_page().await {
+                Ok((url, path)) => {
+                    page_urls.push(url);
+                    page_paths.push(path);
+                }
+                Err(e) => {
+                    if !page_urls.is_empty() {
+                        let _ = self.delete_pages(&page_urls).await;
+                    }
+                    return Err(e);
+                }
+            }
             if idx + 1 < num_pages {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
 
-        for (idx, ((sub, part_url), chunk)) in subtitles
+        for (idx, ((sub, part_path), chunk)) in subtitles
             .iter()
-            .zip(page_urls.iter())
+            .zip(page_paths.iter())
             .zip(chunks.iter())
             .enumerate()
         {
@@ -1063,11 +1214,29 @@ impl TelegraphClient {
                 full.extend(img_nodes);
                 full.push(nav_bar);
             }
-            if let Err(e) = self
-                .edit_page(part_url, sub, &Value::Array(full), None, None)
+            match self
+                .edit_page(
+                    part_path,
+                    sub,
+                    &Value::Array(full),
+                    Some(&eff_author),
+                    Some(&eff_author_url),
+                )
                 .await
             {
-                warn!(url = %part_url, error = %e, "telegraph_chapter_nav_update_failed");
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = self.delete_pages(&page_urls).await;
+                    return Err(JobError::job(
+                        "TELEGRAPH_ERROR",
+                        format!("Telegraph 写入第 {} 卷内容失败", idx + 1),
+                        true,
+                    ));
+                }
+                Err(e) => {
+                    let _ = self.delete_pages(&page_urls).await;
+                    return Err(e);
+                }
             }
         }
 
@@ -1107,6 +1276,7 @@ impl TelegraphClient {
 
         let items: Vec<Value> = chapters
             .iter()
+            .filter(|ch| is_http_url(&ch.telegraph_url))
             .map(|ch| {
                 json!({
                     "tag": "li",

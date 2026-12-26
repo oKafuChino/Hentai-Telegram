@@ -24,6 +24,29 @@ pub fn warn_webp_fallback_once() {
     });
 }
 
+/// Lightweight magic-byte header sniff (reads at most 16 bytes, zero decoding).
+pub fn sniff_image_magic(path: &Path) -> Result<&'static str, JobError> {
+    let mut header = [0u8; 16];
+    let n = {
+        let mut f =
+            File::open(path).map_err(|_| JobError::job("BAD_IMAGE", "无法读取图片文件", false))?;
+        f.read(&mut header)
+            .map_err(|_| JobError::job("BAD_IMAGE", "无法读取图片头", false))?
+    };
+    let head = &header[..n];
+    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        Ok(".jpg")
+    } else if head.len() >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
+        Ok(".png")
+    } else if head.len() >= 6 && (&head[..6] == b"GIF87a" || &head[..6] == b"GIF89a") {
+        Ok(".gif")
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Ok(".webp")
+    } else {
+        Err(JobError::job("BAD_IMAGE", "不支持或损坏的图片格式", false))
+    }
+}
+
 /// Detect image format from magic header bytes and return canonical extension.
 pub fn detect_image_ext(
     path: &Path,
@@ -36,26 +59,7 @@ pub fn detect_image_ext(
         return Err(JobError::job("SIZE_LIMIT", "图片大小无效或超出限制", false));
     }
 
-    let mut header = [0u8; 32];
-    let n = {
-        let mut f =
-            File::open(path).map_err(|_| JobError::job("BAD_IMAGE", "无法读取图片文件", false))?;
-        f.read(&mut header)
-            .map_err(|_| JobError::job("BAD_IMAGE", "无法读取图片头", false))?
-    };
-    let head = &header[..n];
-
-    let ext = if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
-        ".jpg"
-    } else if head.len() >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
-        ".png"
-    } else if head.len() >= 6 && (&head[..6] == b"GIF87a" || &head[..6] == b"GIF89a") {
-        ".gif"
-    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
-        ".webp"
-    } else {
-        return Err(JobError::job("BAD_IMAGE", "不支持或损坏的图片格式", false));
-    };
+    let ext = sniff_image_magic(path)?;
 
     if max_pixels > 0 {
         let (w, h) = read_dimensions_by_content(path)?;
@@ -198,6 +202,23 @@ fn flatten_alpha_if_needed(img: DynamicImage) -> DynamicImage {
                 image::Luma([((p[0] as u16 * alpha + 255 * inv) / 255) as u8])
             }))
         }
+        DynamicImage::ImageRgba16(rgba) => {
+            DynamicImage::ImageRgb8(ImageBuffer::from_fn(rgba.width(), rgba.height(), |x, y| {
+                let Rgba([r, g, b, a]) = *rgba.get_pixel(x, y);
+                let alpha = a as u64;
+                let inv = 65535 - alpha;
+                let ch = |c: u16| (((c as u64 * alpha + 65535 * inv) / 65535) >> 8) as u8;
+                Rgb([ch(r), ch(g), ch(b)])
+            }))
+        }
+        DynamicImage::ImageLumaA16(la) => {
+            DynamicImage::ImageLuma8(ImageBuffer::from_fn(la.width(), la.height(), |x, y| {
+                let p = la.get_pixel(x, y);
+                let alpha = p[1] as u64;
+                let inv = 65535 - alpha;
+                image::Luma([(((p[0] as u64 * alpha + 65535 * inv) / 65535) >> 8) as u8])
+            }))
+        }
         other => other,
     }
 }
@@ -321,20 +342,39 @@ fn encode_bounded_image(
     Ok(size)
 }
 
-fn open_image_by_content(path: &Path) -> Result<DynamicImage, JobError> {
-    ImageReader::open(path)
+fn make_image_limits(max_pixels: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    let max_alloc = if max_pixels > 0 {
+        max_pixels
+            .saturating_mul(8)
+            .clamp(64 * 1024 * 1024, 512 * 1024 * 1024)
+    } else {
+        512 * 1024 * 1024
+    };
+    limits.max_alloc = Some(max_alloc);
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(65_536);
+    limits
+}
+
+fn open_image_by_content(path: &Path, max_pixels: u64) -> Result<DynamicImage, JobError> {
+    let mut reader = ImageReader::open(path)
         .map_err(|e| JobError::job("BAD_IMAGE", format!("打开图片失败: {e}"), false))?
         .with_guessed_format()
-        .map_err(|e| JobError::job("BAD_IMAGE", format!("识别图片格式失败: {e}"), false))?
+        .map_err(|e| JobError::job("BAD_IMAGE", format!("识别图片格式失败: {e}"), false))?;
+    reader.limits(make_image_limits(max_pixels));
+    reader
         .decode()
         .map_err(|e| JobError::job("BAD_IMAGE", format!("解码图片失败: {e}"), false))
 }
 
 fn read_dimensions_by_content(path: &Path) -> Result<(u32, u32), JobError> {
-    ImageReader::open(path)
+    let mut reader = ImageReader::open(path)
         .map_err(|e| JobError::job("BAD_IMAGE", format!("打开图片失败: {e}"), false))?
         .with_guessed_format()
-        .map_err(|e| JobError::job("BAD_IMAGE", format!("识别图片格式失败: {e}"), false))?
+        .map_err(|e| JobError::job("BAD_IMAGE", format!("识别图片格式失败: {e}"), false))?;
+    reader.limits(make_image_limits(0));
+    reader
         .into_dimensions()
         .map_err(|e| JobError::job("BAD_IMAGE", format!("解析图片尺寸失败: {e}"), false))
 }
@@ -384,28 +424,29 @@ pub fn optimize_and_slice_page(
     } else {
         matches!(orig_ext.as_str(), ".jpg" | ".jpeg")
     };
+    let (w0, h0) = read_dimensions_by_content(input_path)?;
+    if w0 == 0
+        || h0 == 0
+        || (policy.max_pixels > 0 && (w0 as u64).saturating_mul(h0 as u64) > policy.max_pixels)
+    {
+        return Err(JobError::job("IMAGE_LIMIT", "图片分辨率超出限制", false));
+    }
+
     if policy.image_optimize_enabled
         && descramble_segments == 0
         && policy.image_min_compress_bytes > 0
         && orig_size < policy.image_min_compress_bytes
         && same_format
     {
-        if let Ok((w, h)) = read_dimensions_by_content(input_path) {
-            let needs_slice = (policy.max_slice_height > 0 && h > policy.max_slice_height)
-                || (w + h > 9500)
-                || (w > 0 && (h as f64 / w as f64) > 18.0);
-            if !needs_slice {
-                return Ok(vec![input_path.to_path_buf()]);
-            }
+        let needs_slice = (policy.max_slice_height > 0 && h0 > policy.max_slice_height)
+            || (w0 + h0 > 9500)
+            || (w0 > 0 && (h0 as f64 / w0 as f64) > 18.0);
+        if !needs_slice {
+            return Ok(vec![input_path.to_path_buf()]);
         }
     }
 
-    let (w0, h0) = read_dimensions_by_content(input_path)?;
-    if (w0 as u64).saturating_mul(h0 as u64) > policy.max_pixels || w0 == 0 || h0 == 0 {
-        return Err(JobError::job("IMAGE_LIMIT", "图片分辨率超出限制", false));
-    }
-
-    let mut img = open_image_by_content(input_path)?;
+    let mut img = open_image_by_content(input_path, policy.max_pixels)?;
     // Flatten alpha onto white BEFORE descrambling so transparent areas don't turn black.
     img = flatten_alpha_if_needed(img);
     if descramble_segments > 0 {
@@ -480,11 +521,17 @@ pub fn optimize_and_slice_page(
         }
         .map_err(|e| {
             let _ = fs::remove_file(&tmp);
+            for prev in &outputs {
+                let _ = fs::remove_file(prev);
+            }
             JobError::job("BAD_IMAGE", format!("图片编码失败: {e}"), false)
         })?;
         total_out_bytes = total_out_bytes.saturating_add(out_bytes);
         if let Err(e) = fs::rename(&tmp, &dest) {
             let _ = fs::remove_file(&tmp);
+            for prev in &outputs {
+                let _ = fs::remove_file(prev);
+            }
             return Err(JobError::job(
                 "FILESYSTEM",
                 format!("保存优化图片失败: {e}"),

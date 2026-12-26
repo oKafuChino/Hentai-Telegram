@@ -257,21 +257,50 @@ impl Db {
             };
 
             if !manga.chapters.is_empty() {
-                let mut sql_params: Vec<rusqlite::types::Value> = vec![manga_id.into()];
-                let placeholders: Vec<&str> = manga
-                    .chapters
-                    .iter()
-                    .map(|ch| {
-                        sql_params.push(ch.source_id.clone().into());
-                        "?"
-                    })
-                    .collect();
-                let sql = format!(
-                    "DELETE FROM chapters WHERE manga_id=? AND source_id NOT IN ({})",
-                    placeholders.join(",")
-                );
-                db.execute(&sql, params_from_iter(sql_params))
-                    .map_err(db_err)?;
+                if manga.chapters.len() <= 500 {
+                    let mut sql_params: Vec<rusqlite::types::Value> = vec![manga_id.into()];
+                    let placeholders: Vec<&str> = manga
+                        .chapters
+                        .iter()
+                        .map(|ch| {
+                            sql_params.push(ch.source_id.clone().into());
+                            "?"
+                        })
+                        .collect();
+                    let sql = format!(
+                        "DELETE FROM chapters WHERE manga_id=? AND source_id NOT IN ({})",
+                        placeholders.join(",")
+                    );
+                    db.execute(&sql, params_from_iter(sql_params))
+                        .map_err(db_err)?;
+                } else {
+                    let wanted: HashSet<&str> =
+                        manga.chapters.iter().map(|c| c.source_id.as_str()).collect();
+                    let mut stmt = db
+                        .prepare("SELECT source_id FROM chapters WHERE manga_id=?")
+                        .map_err(db_err)?;
+                    let stale: Vec<String> = stmt
+                        .query_map([manga_id], |r| r.get::<_, String>(0))
+                        .map_err(db_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(db_err)?
+                        .into_iter()
+                        .filter(|sid| !wanted.contains(sid.as_str()))
+                        .collect();
+                    drop(stmt);
+                    for chunk in stale.chunks(500) {
+                        let ph = vec!["?"; chunk.len()].join(",");
+                        let mut sql_params: Vec<rusqlite::types::Value> = vec![manga_id.into()];
+                        sql_params.extend(chunk.iter().cloned().map(Into::into));
+                        db.execute(
+                            &format!(
+                                "DELETE FROM chapters WHERE manga_id=? AND source_id IN ({ph})"
+                            ),
+                            params_from_iter(sql_params),
+                        )
+                        .map_err(db_err)?;
+                    }
+                }
             }
 
             for ch in &manga.chapters {
@@ -370,14 +399,18 @@ impl Db {
                 .optional()
                 .map_err(db_err)?
                 .flatten();
-            db.execute(
-                "UPDATE tasks SET status=?, error_code=?, error=?, assigned_node_id=NULL, \
-                 lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
-                params![status, error_code, error, now, task_id],
-            )
-            .map_err(db_err)?;
-            if let Some(nid) = assigned {
-                refresh_node_active_count_tx(db, &nid, now)?;
+            let changed = db
+                .execute(
+                    "UPDATE tasks SET status=?, error_code=?, error=?, assigned_node_id=NULL, \
+                     lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                     WHERE id=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED')",
+                    params![status, error_code, error, now, task_id],
+                )
+                .map_err(db_err)?;
+            if changed > 0 {
+                if let Some(nid) = assigned {
+                    refresh_node_active_count_tx(db, &nid, now)?;
+                }
             }
             Ok(())
         })
@@ -429,50 +462,56 @@ impl Db {
         }
         let now = unix_now();
         self.with_tx(|db| {
-            let ph = vec!["?"; clean.len()].join(",");
-            let node_sql = format!(
-                "SELECT DISTINCT assigned_node_id FROM tasks WHERE id IN ({ph}) AND assigned_node_id IS NOT NULL"
-            );
-            let mut stmt = db.prepare(&node_sql).map_err(db_err)?;
-            let node_ids = stmt
-                .query_map(
-                    params_from_iter(clean.iter().cloned().map(rusqlite::types::Value::from)),
-                    |r| r.get::<_, String>(0),
-                )
-                .map_err(db_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            drop(stmt);
+            let mut node_ids = HashSet::new();
+            let mut total_cancelled = 0usize;
+            for chunk in clean.chunks(500) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let node_sql = format!(
+                    "SELECT DISTINCT assigned_node_id FROM tasks WHERE id IN ({ph}) AND assigned_node_id IS NOT NULL"
+                );
+                let mut stmt = db.prepare(&node_sql).map_err(db_err)?;
+                for nid in stmt
+                    .query_map(
+                        params_from_iter(chunk.iter().cloned().map(rusqlite::types::Value::from)),
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(db_err)?
+                {
+                    node_ids.insert(nid.map_err(db_err)?);
+                }
+                drop(stmt);
 
-            let mut p1: Vec<rusqlite::types::Value> = vec![now.into()];
-            p1.extend(clean.iter().cloned().map(Into::into));
-            let c1 = db
-                .execute(
-                    &format!(
-                        "UPDATE tasks SET cancel_requested=1, status='CANCELLED', error_code='CANCELLED', \
-                         error='任务已取消', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? \
-                         WHERE id IN ({ph}) AND status IN ('QUEUED','RETRY_WAIT','PAUSED_DISK','READY_TO_PUBLISH')"
-                    ),
-                    params_from_iter(p1),
-                )
-                .map_err(db_err)?;
+                let mut p1: Vec<rusqlite::types::Value> = vec![now.into()];
+                p1.extend(chunk.iter().cloned().map(Into::into));
+                let c1 = db
+                    .execute(
+                        &format!(
+                            "UPDATE tasks SET cancel_requested=1, status='CANCELLED', error_code='CANCELLED', \
+                             error='任务已取消', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                             WHERE id IN ({ph}) AND status IN ('QUEUED','RETRY_WAIT','PAUSED_DISK','READY_TO_PUBLISH')"
+                        ),
+                        params_from_iter(p1),
+                    )
+                    .map_err(db_err)?;
 
-            let mut p2: Vec<rusqlite::types::Value> = vec![now.into()];
-            p2.extend(clean.iter().cloned().map(Into::into));
-            let c2 = db
-                .execute(
-                    &format!(
-                        "UPDATE tasks SET cancel_requested=1, status='CANCEL_REQUESTED', updated_at=? \
-                         WHERE id IN ({ph}) AND status NOT IN ('COMPLETED','FAILED','CANCELLED','CANCEL_REQUESTED')"
-                    ),
-                    params_from_iter(p2),
-                )
-                .map_err(db_err)?;
+                let mut p2: Vec<rusqlite::types::Value> = vec![now.into()];
+                p2.extend(chunk.iter().cloned().map(Into::into));
+                let c2 = db
+                    .execute(
+                        &format!(
+                            "UPDATE tasks SET cancel_requested=1, status='CANCEL_REQUESTED', updated_at=? \
+                             WHERE id IN ({ph}) AND status NOT IN ('COMPLETED','FAILED','CANCELLED','CANCEL_REQUESTED')"
+                        ),
+                        params_from_iter(p2),
+                    )
+                    .map_err(db_err)?;
+                total_cancelled += c1 + c2;
+            }
 
             for nid in node_ids {
                 refresh_node_active_count_tx(db, &nid, now)?;
             }
-            Ok(c1 + c2)
+            Ok(total_cancelled)
         })
     }
 
@@ -571,6 +610,7 @@ impl Db {
     }
 
     pub fn list_tasks(&self, limit: i64, active_only: bool) -> Result<Vec<TaskRow>, JobError> {
+        let safe_limit = limit.clamp(1, 500);
         let where_sql = if active_only {
             "WHERE t.status NOT IN ('COMPLETED','FAILED','CANCELLED')"
         } else {
@@ -587,7 +627,7 @@ impl Db {
         self.with_conn(|db| {
             let mut stmt = db.prepare(&sql).map_err(db_err)?;
             let rows = stmt
-                .query_map([limit], row_to_task)
+                .query_map([safe_limit], row_to_task)
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
@@ -608,25 +648,31 @@ impl Db {
         if clean.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let ph = vec!["?"; clean.len()].join(",");
-        let sql = format!(
-            "SELECT t.*, m.title, m.source, m.source_id AS jm_id, n.name AS assigned_node_name \
-             FROM tasks t \
-             LEFT JOIN manga m ON m.id = t.manga_id \
-             LEFT JOIN nodes n ON n.id = t.assigned_node_id \
-             WHERE t.id IN ({ph})"
-        );
         self.with_conn(|db| {
-            let mut stmt = db.prepare(&sql).map_err(db_err)?;
-            let rows = stmt
-                .query_map(
-                    params_from_iter(clean.into_iter().map(rusqlite::types::Value::from)),
-                    row_to_task,
-                )
-                .map_err(db_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            Ok(rows.into_iter().map(|t| (t.id.clone(), t)).collect())
+            let mut out = BTreeMap::new();
+            for chunk in clean.chunks(500) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT t.*, m.title, m.source, m.source_id AS jm_id, n.name AS assigned_node_name \
+                     FROM tasks t \
+                     LEFT JOIN manga m ON m.id = t.manga_id \
+                     LEFT JOIN nodes n ON n.id = t.assigned_node_id \
+                     WHERE t.id IN ({ph})"
+                );
+                let mut stmt = db.prepare(&sql).map_err(db_err)?;
+                let rows = stmt
+                    .query_map(
+                        params_from_iter(chunk.iter().cloned().map(rusqlite::types::Value::from)),
+                        row_to_task,
+                    )
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                for t in rows {
+                    out.insert(t.id.clone(), t);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -970,12 +1016,13 @@ impl Db {
     }
 
     pub fn active_batches(&self, limit: i64) -> Result<Vec<BatchRow>, JobError> {
+        let safe_limit = limit.clamp(1, 500);
         self.with_conn(|db| {
             let mut stmt = db
                 .prepare("SELECT * FROM batches WHERE completed=0 ORDER BY created_at ASC, rowid ASC LIMIT ?")
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map([limit], row_to_batch)
+                .query_map([safe_limit], row_to_batch)
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;

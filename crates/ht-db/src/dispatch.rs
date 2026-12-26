@@ -139,37 +139,6 @@ impl Db {
                 return Ok(None);
             }
 
-            let cap_list: Vec<String> = my_caps.iter().cloned().collect();
-            let ph = vec!["?"; cap_list.len()].join(",");
-            let mut sql_params: Vec<rusqlite::types::Value> = vec![now.into()];
-            sql_params.extend(cap_list.iter().cloned().map(Into::into));
-
-            let cand_sql = format!(
-                "SELECT t.id, m.source, t.created_at \
-                 FROM tasks t JOIN manga m ON m.id = t.manga_id \
-                 WHERE (t.status='QUEUED' OR (t.status='RETRY_WAIT' AND t.phase!='publish' AND t.next_at <= ?)) \
-                 AND t.assigned_node_id IS NULL AND t.cancel_requested = 0 \
-                 AND LOWER(m.source) IN ({ph}) \
-                 ORDER BY t.created_at ASC, t.rowid ASC LIMIT 100"
-            );
-            let mut stmt = db.prepare(&cand_sql).map_err(db_err)?;
-            let candidates = stmt
-                .query_map(params_from_iter(sql_params), |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?.to_ascii_lowercase(),
-                        r.get::<_, f64>(2)?,
-                    ))
-                })
-                .map_err(db_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            drop(stmt);
-
-            if candidates.is_empty() {
-                return Ok(None);
-            }
-
             let is_full_node = my_caps.len() >= ALL_SOURCES.len();
             let check_affinity = matches!(policy, "affinity" | "strict") && is_full_node;
             let my_priority = node.priority;
@@ -247,6 +216,46 @@ impl Db {
                         specialized_idle.extend(p_caps.iter().cloned());
                     }
                 }
+            }
+
+            let cap_list: Vec<String> = my_caps
+                .iter()
+                .filter(|src| {
+                    !(policy == "strict" && is_full_node && specialized_online.contains(*src))
+                })
+                .cloned()
+                .collect();
+            if cap_list.is_empty() {
+                return Ok(None);
+            }
+            let ph = vec!["?"; cap_list.len()].join(",");
+            let mut sql_params: Vec<rusqlite::types::Value> = vec![now.into()];
+            sql_params.extend(cap_list.iter().cloned().map(Into::into));
+
+            let cand_sql = format!(
+                "SELECT t.id, m.source, t.created_at \
+                 FROM tasks t JOIN manga m ON m.id = t.manga_id \
+                 WHERE (t.status='QUEUED' OR (t.status='RETRY_WAIT' AND t.phase!='publish' AND t.next_at <= ?)) \
+                 AND t.assigned_node_id IS NULL AND t.cancel_requested = 0 \
+                 AND LOWER(m.source) IN ({ph}) \
+                 ORDER BY t.created_at ASC, t.rowid ASC LIMIT 100"
+            );
+            let mut stmt = db.prepare(&cand_sql).map_err(db_err)?;
+            let candidates = stmt
+                .query_map(params_from_iter(sql_params), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?.to_ascii_lowercase(),
+                        r.get::<_, f64>(2)?,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            drop(stmt);
+
+            if candidates.is_empty() {
+                return Ok(None);
             }
 
             let mut chosen: Option<String> = None;

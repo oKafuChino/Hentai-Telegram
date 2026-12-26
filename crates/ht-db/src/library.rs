@@ -114,10 +114,19 @@ impl Db {
         self.with_tx(|db| {
             for entry in mangas {
                 let Some(e) = entry.as_object() else { continue };
-                let source = e.get("source").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let raw_source = e.get("source").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let source = match normalize_source_alias(raw_source) {
+                    Some(s) => s,
+                    None => continue,
+                };
                 let source_id = e.get("source_id").and_then(|v| v.as_str()).unwrap_or("").trim();
                 let title = e.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if source.is_empty() || source_id.is_empty() || title.is_empty() {
+                if source_id.is_empty()
+                    || title.is_empty()
+                    || source_id.contains('/')
+                    || source_id.contains('\\')
+                    || source_id.contains('\0')
+                {
                     continue;
                 }
 
@@ -178,7 +187,17 @@ impl Db {
                 if let Some(chs) = e.get("chapters").and_then(|v| v.as_array()) {
                     for ch_val in chs {
                         let Some(ch) = ch_val.as_object() else { continue };
-                        let Some(ch_sid) = ch.get("source_id").and_then(|v| v.as_str()) else {
+                        let Some(ch_sid) = ch
+                            .get("source_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && !s.contains('/')
+                                    && !s.contains('\\')
+                                    && !s.contains('\0')
+                            })
+                        else {
                             continue;
                         };
                         let ordinal = ch.get("ordinal").and_then(|v| v.as_i64()).unwrap_or(1);
@@ -186,7 +205,12 @@ impl Db {
                         let opt_json_field = |k: &str| -> Option<String> {
                             match ch.get(k) {
                                 Some(Value::Array(a)) => serde_json::to_string(a).ok(),
-                                Some(Value::String(s)) => Some(s.clone()),
+                                Some(Value::String(s)) => {
+                                    serde_json::from_str::<Value>(s)
+                                        .ok()
+                                        .filter(|v| v.is_array())
+                                        .map(|_| s.clone())
+                                }
                                 _ => None,
                             }
                         };
@@ -423,20 +447,19 @@ impl Db {
                 let ph = vec!["?"; manga_ids.len()].join(",");
                 let mut ch_stmt = db
                     .prepare(&format!(
-                        "SELECT manga_id, pages FROM chapters WHERE manga_id IN ({ph}) AND pages IS NOT NULL"
+                        "SELECT manga_id, SUM(CASE WHEN json_valid(pages) THEN COALESCE(json_array_length(pages), 0) ELSE 0 END) \
+                         FROM chapters WHERE manga_id IN ({ph}) AND pages IS NOT NULL GROUP BY manga_id"
                     ))
                     .map_err(db_err)?;
                 for item in ch_stmt
                     .query_map(
                         params_from_iter(manga_ids.into_iter().map(rusqlite::types::Value::from)),
-                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
                     )
                     .map_err(db_err)?
                 {
-                    let (mid, pages_str) = item.map_err(db_err)?;
-                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&pages_str) {
-                        *pages_by_manga.entry(mid).or_insert(0) += arr.len() as i64;
-                    }
+                    let (mid, cnt) = item.map_err(db_err)?;
+                    pages_by_manga.insert(mid, cnt);
                 }
             }
 
@@ -478,15 +501,15 @@ impl Db {
                 .collect();
 
             let total_pages = if total > 0 {
-                (total + page_size - 1) / page_size
+                (total + safe_size - 1) / safe_size
             } else {
                 1
             };
             Ok(SearchMangaResult {
                 items,
                 total,
-                page,
-                page_size,
+                page: safe_page,
+                page_size: safe_size,
                 total_pages,
             })
         })

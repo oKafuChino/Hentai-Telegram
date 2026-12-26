@@ -183,6 +183,7 @@ impl TgClient {
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -206,12 +207,20 @@ impl TgClient {
             .await
             .map_err(|e| TgError {
                 code: -1,
-                description: e.to_string().replace(&self.base_url, "[TELEGRAM_API]"),
+                description: e
+                    .without_url()
+                    .to_string()
+                    .replace(&self.base_url, "[TELEGRAM_API]"),
                 retry_after: None,
             })?;
         let env: Value = resp.json().await.map_err(|e| TgError {
             code: -1,
-            description: format!("invalid json response: {e}"),
+            description: format!(
+                "invalid json response: {}",
+                e.without_url()
+                    .to_string()
+                    .replace(&self.base_url, "[TELEGRAM_API]")
+            ),
             retry_after: None,
         })?;
         if !env.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -350,12 +359,18 @@ impl TgClient {
             .await
             .map_err(|e| TgError {
                 code: -1,
-                description: e.to_string().replace(&self.base_url, "[TELEGRAM_API]"),
+                description: e
+                    .without_url()
+                    .to_string()
+                    .replace(&self.base_url, "[TELEGRAM_API]"),
                 retry_after: None,
             })?;
         let env: Value = resp.json().await.map_err(|e| TgError {
             code: -1,
-            description: e.to_string(),
+            description: e
+                .without_url()
+                .to_string()
+                .replace(&self.base_url, "[TELEGRAM_API]"),
             retry_after: None,
         })?;
         if !env.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {

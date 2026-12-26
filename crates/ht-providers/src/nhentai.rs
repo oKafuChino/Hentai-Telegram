@@ -197,11 +197,12 @@ impl NHentaiProvider {
                 false,
             ));
         }
-        let count = gallery
+        let count_u64 = gallery
             .get("num_pages")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| JobError::job("PAGE_LIMIT", "nHentai 画廊页数无效", false))?
-            as usize;
+            .ok_or_else(|| JobError::job("PAGE_LIMIT", "nHentai 画廊页数无效", false))?;
+        let count = usize::try_from(count_u64)
+            .map_err(|_| JobError::job("PAGE_LIMIT", "nHentai 画廊页数超出限制", false))?;
         if count == 0 || count > self.max_pages {
             return Err(JobError::job(
                 "PAGE_LIMIT",
@@ -268,11 +269,12 @@ impl NHentaiProvider {
                 false,
             ));
         }
-        let count = gallery
+        let count_u64 = gallery
             .get("num_pages")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| JobError::job("PAGE_LIMIT", "nHentai 画廊页数无效", false))?
-            as usize;
+            .ok_or_else(|| JobError::job("PAGE_LIMIT", "nHentai 画廊页数无效", false))?;
+        let count = usize::try_from(count_u64)
+            .map_err(|_| JobError::job("PAGE_LIMIT", "nHentai 画廊页数超出限制", false))?;
         if count == 0 || count > self.max_pages {
             return Err(JobError::job(
                 "PAGE_LIMIT",
@@ -306,11 +308,12 @@ impl NHentaiProvider {
 
         let mut pages: Vec<Option<Page>> = vec![None; count];
         for entry in entries {
-            let num = entry
+            let num_u64 = entry
                 .get("number")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| JobError::job("NHENTAI_PAGES", "nHentai 图片页码无效", false))?
-                as usize;
+                .ok_or_else(|| JobError::job("NHENTAI_PAGES", "nHentai 图片页码无效", false))?;
+            let num = usize::try_from(num_u64)
+                .map_err(|_| JobError::job("NHENTAI_PAGES", "nHentai 图片页码无效", false))?;
             if num == 0 || num > count || pages[num - 1].is_some() {
                 return Err(JobError::job(
                     "NHENTAI_PAGES",
@@ -351,6 +354,13 @@ impl NHentaiProvider {
     ) -> Result<(), JobError> {
         let parsed = Url::parse(&page.url)
             .map_err(|_| JobError::job("NHENTAI_IMAGE", "nHentai 图片地址无效", false))?;
+        if !matches!(parsed.port(), None | Some(443)) {
+            return Err(JobError::job(
+                "NHENTAI_IMAGE",
+                "nHentai 图片地址端口无效",
+                false,
+            ));
+        }
         let host_origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
         let origin = validate_cdn_origin(&host_origin)
             .ok_or_else(|| JobError::job("NHENTAI_IMAGE", "nHentai 图片地址域名无效", false))?;
@@ -392,7 +402,11 @@ impl NHentaiProvider {
                 false,
             ));
         }
-        stream_response_to_file(resp, destination, max_bytes, "nHentai").await?;
+        let written = stream_response_to_file(resp, destination, max_bytes, "nHentai").await?;
+        if written == 0 {
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(JobError::job("BAD_IMAGE", "nHentai 返回了空图片", true));
+        }
         Ok(())
     }
 }

@@ -28,6 +28,7 @@ export function OverviewPage({
   const [confirmUpdate, setConfirmUpdate] = useState(false);
   const updatePollRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const loadReqIdRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -41,15 +42,20 @@ export function OverviewPage({
   }, []);
 
   const load = async (silent = false) => {
+    const reqId = ++loadReqIdRef.current;
     if (!silent) setLoading(true);
     try {
       const res = await api.getOverview();
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
       setData(res);
       setError(null);
     } catch (err) {
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
       setError(err instanceof Error ? err.message : "加载总览失败");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -67,6 +73,51 @@ export function OverviewPage({
     }, ms);
     return () => window.clearInterval(timer);
   }, [data?.stats.active_tasks, data?.stats.active_batches]);
+
+  const handleQuickSync = async () => {
+    hapticLight();
+    setBusyAction("sync");
+    try {
+      const job = await api.syncLibrary({
+        include_media: true,
+        direction: "primary_to_backup",
+      });
+      onToast(job.progress || "已启动一键同步漫画库...");
+      if (updatePollRef.current !== null) {
+        window.clearInterval(updatePollRef.current);
+      }
+      updatePollRef.current = window.setInterval(async () => {
+        try {
+          const latest = await api.getJob(job.id);
+          if (latest.status !== "RUNNING") {
+            if (updatePollRef.current !== null) {
+              window.clearInterval(updatePollRef.current);
+              updatePollRef.current = null;
+            }
+            if (!mountedRef.current) return;
+            setBusyAction(null);
+            if (latest.status === "COMPLETED") {
+              hapticNotify("success");
+              onToast(latest.progress || "漫画库同步完成");
+            } else {
+              hapticNotify("error");
+              onToast(latest.error || "漫画库同步失败");
+            }
+          }
+        } catch {
+          if (updatePollRef.current !== null) {
+            window.clearInterval(updatePollRef.current);
+            updatePollRef.current = null;
+          }
+          if (mountedRef.current) setBusyAction(null);
+        }
+      }, 1000);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "启动同步失败");
+      setBusyAction(null);
+    }
+  };
 
   const handleBackup = async () => {
     hapticLight();
@@ -136,12 +187,19 @@ export function OverviewPage({
               onToast(latest.error || "更新失败");
             }
           }
-        } catch {
+        } catch (err) {
           if (updatePollRef.current !== null) {
             window.clearInterval(updatePollRef.current);
             updatePollRef.current = null;
           }
-          if (mountedRef.current) setBusyAction(null);
+          if (mountedRef.current) {
+            setBusyAction(null);
+            onToast(
+              err instanceof Error
+                ? `更新状态查询中断（若正在重启请稍后刷新）：${err.message}`
+                : "更新状态查询中断，若正在重启请稍后刷新",
+            );
+          }
         }
       }, 1500);
     } catch (err) {
@@ -323,11 +381,21 @@ export function OverviewPage({
         </div>
         <div class="row wrap">
           <button
+            class="btn btn-primary btn-sm"
+            disabled={(!me.r2_configured && !me.local_storage_enabled) || busyAction !== null}
+            onClick={handleQuickSync}
+          >
+            {busyAction === "sync" ? "同步中..." : "一键同步漫画库"}
+          </button>
+          <button
             class="btn btn-sm"
             disabled={(!me.r2_configured && !me.local_storage_enabled) || busyAction !== null}
             onClick={handleBackup}
           >
-            {busyAction === "backup" ? "备份中..." : "立即备份漫画库"}
+            {busyAction === "backup" ? "备份中..." : "仅备份元数据"}
+          </button>
+          <button class="btn btn-sm" onClick={() => onNavigate("storage")}>
+            存储管理
           </button>
           <button class="btn btn-sm" disabled={busyAction !== null} onClick={handleProbeChannel}>
             {busyAction === "channel" ? "探测中..." : "校验频道权限"}

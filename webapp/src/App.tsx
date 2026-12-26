@@ -5,6 +5,7 @@ import { BatchPage } from "./pages/BatchPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { NodesPage } from "./pages/NodesPage";
 import { OverviewPage } from "./pages/OverviewPage";
+import { StoragePage } from "./pages/StoragePage";
 import { hapticLight, initTelegramApp } from "./telegram";
 import type { MePayload, TabKey } from "./types";
 
@@ -12,12 +13,19 @@ const TAB_TITLES: Record<TabKey, string> = {
   overview: "总览",
   batch: "批量下载",
   nodes: "节点状态",
+  storage: "存储管理",
   library: "漫画管理",
 };
 
 function initialTab(): TabKey {
   const param = new URLSearchParams(window.location.search).get("tab");
-  if (param === "overview" || param === "batch" || param === "nodes" || param === "library") {
+  if (
+    param === "overview" ||
+    param === "batch" ||
+    param === "nodes" ||
+    param === "storage" ||
+    param === "library"
+  ) {
     return param;
   }
   return "overview";
@@ -143,7 +151,15 @@ export function App() {
       <main>
         {tab === "overview" && <OverviewPage me={me} onNavigate={handleSelectTab} onToast={showToast} />}
         {tab === "batch" && <BatchPage me={me} onToast={showToast} />}
-        {tab === "nodes" && <NodesPage onToast={showToast} />}
+        {tab === "nodes" && <NodesPage onNavigate={handleSelectTab} onToast={showToast} />}
+        {tab === "storage" && (
+          <StoragePage
+            onToast={showToast}
+            onRefreshMe={() => {
+              api.getMe().then(setMe).catch(() => {});
+            }}
+          />
+        )}
         {tab === "library" && <LibraryPage onToast={showToast} />}
       </main>
 

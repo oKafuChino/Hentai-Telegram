@@ -22,9 +22,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
-use tracing::{debug, info};
+use tracing::info;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,6 +42,7 @@ pub struct AppState {
     pub updater: Option<SelfUpdater>,
     pub jobs: JobTracker,
     pub static_dir: PathBuf,
+    pub raw_upload_sem: Arc<tokio::sync::Semaphore>,
 }
 
 pub(crate) fn json_ok(data: Value, status: StatusCode) -> Response {
@@ -141,31 +143,35 @@ async fn serve_local_media(state: State<AppState>, Path(key): Path<String>) -> R
     let cfg = storage.config();
     let allow_public = storage.is_local_enabled()
         && (cfg.primary == ht_storage::StorageTarget::Local
-            || storage.local().is_some_and(|l| l.has_public_url()));
+            || !state.settings.local_storage_public_url.trim().is_empty());
     if !allow_public {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(local) = storage.local() else {
+    let Some(local) = storage.local().cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(path) = local.resolve_safe_media_path(&key) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let path = match tokio::task::spawn_blocking(move || local.resolve_safe_media_path(&key)).await
+    {
+        Ok(Some(p)) => p,
+        _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let meta = match tokio::fs::metadata(&path).await {
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let meta = match file.metadata().await {
         Ok(m) if m.is_file() && m.len() <= 64 * 1024 * 1024 => m,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, guess_mime(&path))
-            .header(header::CONTENT_LENGTH, meta.len())
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .header("x-content-type-options", "nosniff")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    let stream = ReaderStream::new(file);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, guess_mime(&path))
+        .header(header::CONTENT_LENGTH, meta.len())
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn guess_mime(path: &std::path::Path) -> &'static str {
@@ -311,6 +317,23 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/storage",
                 get(routes_miniapp::get_storage).patch(routes_miniapp::update_storage),
             )
+            .route("/api/v1/storage/scan", post(routes_miniapp::scan_storage))
+            .route(
+                "/api/v1/storage/sync",
+                post(routes_miniapp::sync_library_job),
+            )
+            .route(
+                "/api/v1/storage/pull-cloud",
+                post(routes_miniapp::pull_cloud_job),
+            )
+            .route(
+                "/api/v1/storage/cleanup-staging",
+                post(routes_miniapp::cleanup_staging),
+            )
+            .route(
+                "/api/v1/system/sync",
+                post(routes_miniapp::sync_library_job),
+            )
             .route(
                 "/api/v1/system/update",
                 post(routes_miniapp::trigger_update),
@@ -358,9 +381,6 @@ pub async fn run_server(
     let hb_task = tokio::spawn(async move {
         while !hb_cancel.is_cancelled() {
             let _ = inspector.collect_local_snapshot().await;
-            if let Err(e) = inspector.db.reclaim_expired_leases() {
-                debug!(error = %e, "web_reclaim_leases_failed");
-            }
             tokio::select! {
                 _ = hb_cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(15)) => {}

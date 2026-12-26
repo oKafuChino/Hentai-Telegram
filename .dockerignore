@@ -1,10 +1,12 @@
 .git
 .env
-.env.agent
-.env.*.tmp
+.env.*
+!.env.example
 data
 .venv
 __pycache__
 tests
 docs
 target
+node_modules
+webapp/node_modules

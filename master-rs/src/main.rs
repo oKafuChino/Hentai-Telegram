@@ -10,7 +10,9 @@ use ht_providers::jmcomic::JmProvider;
 use ht_providers::nhentai::NHentaiProvider;
 use ht_providers::SourceProvider;
 use ht_service::{Diagnostics, NodeInspector, SelfUpdater, TaskService};
-use ht_storage::{LibrarySyncer, LocalStore, MultiStorage, S3Client, StorageConfig, StorageTarget};
+use ht_storage::{
+    LibrarySyncer, LocalStore, MultiStorage, S3Client, StorageConfig, StorageTarget, SyncDirection,
+};
 use ht_telegraph::TelegraphClient;
 use ht_tg_api::{ChannelPublisher, TgClient};
 use ht_web::jobs::JobTracker;
@@ -85,6 +87,22 @@ enum Commands {
         target: String,
         #[arg(long, default_value_t = false)]
         overwrite: bool,
+    },
+    /// One-click sync of library metadata and optionally media files between local and cloud storage
+    SyncLibrary {
+        #[arg(long, default_value = "primary_to_backup")]
+        direction: String,
+        #[arg(long, default_value_t = true)]
+        include_media: bool,
+    },
+    /// Pull all manga files (and optionally library backup / DB import) from cloud storage to local
+    PullCloud {
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+        #[arg(long, default_value_t = false)]
+        skip_backup: bool,
+        #[arg(long, default_value_t = false)]
+        restore_db: bool,
     },
 }
 
@@ -410,7 +428,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         while !hb_cancel.is_cancelled() {
             let now = unix_now();
             hb_atomic.store((now * 1000.0) as i64, Ordering::Relaxed);
-            let _ = std::fs::write(&hb_file, format!("{now:.3}\n"));
+            let _ = tokio::fs::write(&hb_file, format!("{now:.3}\n")).await;
             tokio::select! {
                 _ = hb_cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -467,6 +485,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
             updater: Some(updater),
             jobs: JobTracker::default(),
             static_dir,
+            raw_upload_sem: Arc::new(tokio::sync::Semaphore::new(2)),
         };
         let host = settings.miniapp_host.clone();
         let port = settings.miniapp_port;
@@ -787,6 +806,78 @@ async fn main() {
                                 serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
                             );
                             Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Commands::SyncLibrary {
+            direction,
+            include_media,
+        } => {
+            let dir = match SyncDirection::parse_alias(&direction) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            };
+            let s3 = S3Client::from_settings(&settings);
+            match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
+                Ok(db) => {
+                    let storage = MultiStorage::from_settings_and_db(&settings, &db, s3);
+                    let syncer = LibrarySyncer::with_multi(storage);
+                    match syncer
+                        .sync_library_full(&db, include_media, dir, |msg| {
+                            eprintln!("{msg}");
+                        })
+                        .await
+                    {
+                        Ok(res) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+                            );
+                            if res.ok {
+                                Ok(())
+                            } else {
+                                Err("同步完成，但存在部分失败条目".to_string())
+                            }
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Commands::PullCloud {
+            overwrite,
+            skip_backup,
+            restore_db,
+        } => {
+            let s3 = S3Client::from_settings(&settings);
+            match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
+                Ok(db) => {
+                    let storage = MultiStorage::from_settings_and_db(&settings, &db, s3);
+                    let syncer = LibrarySyncer::with_multi(storage);
+                    match syncer
+                        .pull_all_from_cloud(&db, overwrite, !skip_backup, restore_db, |msg| {
+                            eprintln!("{msg}");
+                        })
+                        .await
+                    {
+                        Ok(res) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&res).unwrap_or_else(|_| "{}".into())
+                            );
+                            if res.ok {
+                                Ok(())
+                            } else {
+                                Err("拉取完成，但存在部分失败条目".to_string())
+                            }
                         }
                         Err(e) => Err(e.to_string()),
                     }

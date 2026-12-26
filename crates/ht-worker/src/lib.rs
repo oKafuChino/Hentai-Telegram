@@ -497,7 +497,15 @@ impl WorkerContext {
                     })?;
                     if segs > 0 {
                         let segs_file = stage.join(format!("{:06}.segs", p_clone.number));
-                        let _ = tokio::fs::write(&segs_file, segs.to_string()).await;
+                        tokio::fs::write(&segs_file, segs.to_string())
+                            .await
+                            .map_err(|e| {
+                                JobError::job(
+                                    "FILESYSTEM",
+                                    format!("写入反混淆元数据失败: {e}"),
+                                    true,
+                                )
+                            })?;
                     }
                     Ok::<(u32, usize), JobError>((p_clone.number, segs))
                 });
@@ -557,6 +565,10 @@ impl WorkerContext {
                 .map_err(|e| {
                     JobError::job("INTERNAL", format!("图片处理线程失败: {e}"), false)
                 })??;
+                // Remove `.segs` immediately after successful descrambling/optimization so a
+                // transient upload failure never double-descrambles the image on retry.
+                let segs_file = ch_stage.join(format!("{:06}.segs", page.number));
+                let _ = tokio::fs::remove_file(&segs_file).await;
 
                 let total_slices = upload_files.len();
                 let storage_id = manga_storage_id(&manga.source, &manga.source_id);
@@ -761,7 +773,13 @@ impl WorkerContext {
             .collect();
 
         let mut manga_out = manga.clone();
-        if ch_refs.len() > 1 {
+        if ch_refs.len() > 1
+            && manga
+                .index_url
+                .as_deref()
+                .filter(|u| ht_telegraph::is_valid_telegraph_url(u).is_some())
+                .is_none()
+        {
             let _ = self.db.update_task(
                 task_id,
                 TaskPatch {

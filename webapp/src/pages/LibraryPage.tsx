@@ -243,7 +243,12 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       hapticNotify("success");
       onToast("已创建强制重新抓取任务");
       const fresh = await api.getMangaDetail(detail.source, detail.source_id);
-      setDetail(fresh);
+      if (
+        mountedRef.current &&
+        currentDetailKeyRef.current === `${detail.source}:${detail.source_id}`
+      ) {
+        setDetail(fresh);
+      }
       loadList(true);
     } catch (err) {
       hapticNotify("error");
@@ -258,7 +263,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       const res = await api.deleteManga(confirmDeleteOne.source, confirmDeleteOne.source_id);
       hapticNotify("success");
       setConfirmDeleteOne(null);
-      setDetail(null);
+      closeDetail();
       onToast(
         `已删除：Telegraph ${res.deleted_telegraph_count ?? 0} 篇 · 频道 ${
           res.deleted_channel_msgs ?? 0
@@ -323,8 +328,11 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
         onToast("已重新入队");
       }
       if (detail) {
+        const key = `${detail.source}:${detail.source_id}`;
         const fresh = await api.getMangaDetail(detail.source, detail.source_id);
-        setDetail(fresh);
+        if (mountedRef.current && currentDetailKeyRef.current === key) {
+          setDetail(fresh);
+        }
       }
       loadList(true);
     } catch (err) {
@@ -531,7 +539,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
                         {detail.display_id}
                       </code>
                     </div>
-                    <button class="btn btn-sm" onClick={() => setDetail(null)}>
+                    <button class="btn btn-sm" onClick={closeDetail}>
                       关闭
                     </button>
                   </div>

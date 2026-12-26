@@ -222,6 +222,30 @@ pub async fn task_progress(
     }
 }
 
+fn validate_pages_field(val: &Value, max_pages: usize) -> Result<Value, &'static str> {
+    let pages: Vec<ht_core::Page> =
+        serde_json::from_value(val.clone()).map_err(|_| "pages 格式无效")?;
+    if pages.len() > max_pages {
+        return Err("pages 数量超出上限");
+    }
+    serde_json::to_value(&pages).map_err(|_| "pages 序列化失败")
+}
+
+fn validate_image_urls_field(val: &Value) -> Result<Value, &'static str> {
+    let urls: Vec<String> =
+        serde_json::from_value(val.clone()).map_err(|_| "image_urls 必须是字符串数组")?;
+    if urls.is_empty() || urls.len() > 5000 {
+        return Err("image_urls 数量无效");
+    }
+    if !urls
+        .iter()
+        .all(|u| u.starts_with("http://") || u.starts_with("https://"))
+    {
+        return Err("image_urls 必须是 HTTP(S) 链接");
+    }
+    serde_json::to_value(&urls).map_err(|_| "image_urls 序列化失败")
+}
+
 pub async fn chapter_checkpoint(
     State(state): State<AppState>,
     Extension(node): Extension<NodeRow>,
@@ -234,45 +258,17 @@ pub async fn chapter_checkpoint(
         .unwrap_or("")
         .trim();
     let pages_json = match body.get("pages").filter(|v| !v.is_null()) {
-        Some(v) => {
-            let pages: Vec<ht_core::Page> = match serde_json::from_value(v.clone()) {
-                Ok(p) => p,
-                Err(_) => return json_err("pages 格式无效", StatusCode::BAD_REQUEST, "BAD_REQUEST"),
-            };
-            if pages.len() > state.settings.max_chapter_pages {
-                return json_err("pages 数量超出上限", StatusCode::BAD_REQUEST, "BAD_REQUEST");
-            }
-            serde_json::to_string(&pages).ok()
-        }
+        Some(v) => match validate_pages_field(v, state.settings.max_chapter_pages) {
+            Ok(norm) => serde_json::to_string(&norm).ok(),
+            Err(msg) => return json_err(msg, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        },
         None => None,
     };
     let urls_json = match body.get("image_urls").filter(|v| !v.is_null()) {
-        Some(v) => {
-            let urls: Vec<String> = match serde_json::from_value(v.clone()) {
-                Ok(u) => u,
-                Err(_) => {
-                    return json_err(
-                        "image_urls 必须是字符串数组",
-                        StatusCode::BAD_REQUEST,
-                        "BAD_REQUEST",
-                    )
-                }
-            };
-            if urls.is_empty() || urls.len() > 5000 {
-                return json_err("image_urls 数量无效", StatusCode::BAD_REQUEST, "BAD_REQUEST");
-            }
-            if !urls
-                .iter()
-                .all(|u| u.starts_with("http://") || u.starts_with("https://"))
-            {
-                return json_err(
-                    "image_urls 必须是 HTTP(S) 链接",
-                    StatusCode::BAD_REQUEST,
-                    "BAD_REQUEST",
-                );
-            }
-            serde_json::to_string(&urls).ok()
-        }
+        Some(v) => match validate_image_urls_field(v) {
+            Ok(norm) => serde_json::to_string(&norm).ok(),
+            Err(msg) => return json_err(msg, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        },
         None => None,
     };
     match state.db.save_chapter_checkpoint(
@@ -304,19 +300,55 @@ pub async fn complete_task(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let chapters: Option<Vec<CompleteChapterInput>> =
-        body.get("chapters").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|e| {
-                    let cid = e.get("chapter_id")?.as_i64()?;
-                    Some(CompleteChapterInput {
-                        chapter_id: cid,
-                        pages: e.get("pages").cloned().filter(|v| !v.is_null()),
-                        image_urls: e.get("image_urls").cloned().filter(|v| !v.is_null()),
-                    })
-                })
-                .collect()
-        });
+    let chapters: Option<Vec<CompleteChapterInput>> = match body.get("chapters") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            if arr.len() > 2000 {
+                return json_err(
+                    "chapters 数量超出上限",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                );
+            }
+            let mut validated = Vec::with_capacity(arr.len());
+            for e in arr {
+                let Some(cid) = e.get("chapter_id").and_then(|v| v.as_i64()) else {
+                    return json_err(
+                        "chapters 缺少有效 chapter_id",
+                        StatusCode::BAD_REQUEST,
+                        "BAD_REQUEST",
+                    );
+                };
+                let pages = match e.get("pages").filter(|v| !v.is_null()) {
+                    Some(v) => match validate_pages_field(v, state.settings.max_chapter_pages) {
+                        Ok(norm) => Some(norm),
+                        Err(msg) => return json_err(msg, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+                    },
+                    None => None,
+                };
+                let image_urls = match e.get("image_urls").filter(|v| !v.is_null()) {
+                    Some(v) => match validate_image_urls_field(v) {
+                        Ok(norm) => Some(norm),
+                        Err(msg) => return json_err(msg, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+                    },
+                    None => None,
+                };
+                validated.push(CompleteChapterInput {
+                    chapter_id: cid,
+                    pages,
+                    image_urls,
+                });
+            }
+            Some(validated)
+        }
+        Some(_) => {
+            return json_err(
+                "chapters 必须是数组",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            );
+        }
+    };
     match state
         .db
         .complete_task_download(&task_id, &node.id, lease_token, chapters.as_deref())
@@ -470,13 +502,18 @@ pub async fn presign_upload(
         vec![&body]
     };
 
+    let valid_ordinals: std::collections::HashSet<i64> = match state.db.chapters(task.manga_id) {
+        Ok(chs) => chs.into_iter().map(|c| c.ordinal).collect(),
+        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    };
+
     let mut results = Vec::with_capacity(entries.len());
     for entry in entries {
         let ordinal = match entry.get("chapter_ordinal").and_then(|v| v.as_i64()) {
-            Some(n) if (0..=100_000).contains(&n) => n,
+            Some(n) if valid_ordinals.contains(&n) => n,
             _ => {
                 return json_err(
-                    "预签名参数无效: chapter_ordinal",
+                    "预签名参数无效: chapter_ordinal 不属于当前任务",
                     StatusCode::BAD_REQUEST,
                     "BAD_REQUEST",
                 )
@@ -532,7 +569,17 @@ struct TempDirGuard(std::path::PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let dir = std::mem::take(&mut self.0);
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        } else {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -546,6 +593,14 @@ pub async fn upload_raw_page(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if !state.settings.worker_compress_on_master {
+        return json_err(
+            "宿主机未启用 WORKER_COMPRESS_ON_MASTER 卸载压缩",
+            StatusCode::FORBIDDEN,
+            "OFFLOAD_DISABLED",
+        );
+    }
+
     let lease_token = headers
         .get("x-lease-token")
         .and_then(|v| v.to_str().ok())
@@ -579,30 +634,6 @@ pub async fn upload_raw_page(
         },
     };
 
-    let is_first_image = headers
-        .get("x-is-first-image")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-
-    let chapter_ordinal: i64 = match headers
-        .get("x-chapter-ordinal")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        None => 1,
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(n) if (0..=100_000).contains(&n) => n,
-            _ => {
-                return json_err(
-                    "X-Chapter-Ordinal 超出有效范围",
-                    StatusCode::BAD_REQUEST,
-                    "BAD_REQUEST",
-                )
-            }
-        },
-    };
-
     let task = match state.db.verify_task_lease(&task_id, &node.id, &lease_token) {
         Ok(t) => t,
         Err(JobError::LeaseConflict(m)) => {
@@ -610,6 +641,9 @@ pub async fn upload_raw_page(
         }
         Err(e) => return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
     };
+    if task.cancel_requested {
+        return json_err("任务已请求取消", StatusCode::CONFLICT, "LEASE_CONFLICT");
+    }
 
     if page_number == 0 || page_number as usize > state.settings.max_chapter_pages {
         return json_err(
@@ -619,18 +653,54 @@ pub async fn upload_raw_page(
         );
     }
 
-    let chapter_ok = state
-        .db
-        .chapters(task.manga_id)
-        .map(|chs| chs.iter().any(|c| c.id == chapter_id))
-        .unwrap_or(false);
-    if !chapter_ok {
-        return json_err(
-            "章节不属于当前任务",
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-        );
+    let chapters = match state.db.chapters(task.manga_id) {
+        Ok(chs) => chs,
+        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    };
+    let min_ordinal = chapters.iter().map(|c| c.ordinal).min();
+    let Some(chapter) = chapters.into_iter().find(|c| c.id == chapter_id) else {
+        return json_err("章节不属于当前任务", StatusCode::BAD_REQUEST, "BAD_REQUEST");
+    };
+    // Always trust Master's DB chapter row instead of client-supplied X-Chapter-Ordinal / X-Is-First-Image.
+    let chapter_ordinal = chapter.ordinal;
+    let is_first_image = min_ordinal == Some(chapter_ordinal) && page_number == 1;
+
+    let max_bytes = state.settings.max_page_bytes;
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if cl == 0 {
+            return json_err("上传的图片为空", StatusCode::BAD_REQUEST, "BAD_IMAGE");
+        }
+        if cl > max_bytes {
+            return json_err(
+                "图片超出大小限制",
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "SIZE_LIMIT",
+            );
+        }
     }
+
+    let _permit = match state.raw_upload_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "2")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "code": "BUSY",
+                        "error": "宿主机图片处理队列繁忙，请稍后重试"
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
+    };
 
     let snap: Value = serde_json::from_str(&task.snapshot).unwrap_or_default();
     let source = snap
@@ -686,7 +756,6 @@ pub async fn upload_raw_page(
     }
     let _cleanup = TempDirGuard(job_dir.clone());
 
-    let max_bytes = state.settings.max_page_bytes;
     let stem = format!("{page_number:06}");
     let part_path = job_dir.join(format!("{stem}.part"));
     let mut file = match tokio::fs::File::create(&part_path).await {
@@ -702,31 +771,43 @@ pub async fn upload_raw_page(
 
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                return json_err(
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                (
                     format!("读取节点上传图片流失败: {e}"),
                     StatusCode::BAD_REQUEST,
                     "NETWORK",
                 )
+            })?;
+            written = written.saturating_add(chunk.len() as u64);
+            if written > max_bytes {
+                return Err((
+                    "图片超出大小限制".to_string(),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "SIZE_LIMIT",
+                ));
             }
-        };
-        written = written.saturating_add(chunk.len() as u64);
-        if written > max_bytes {
-            return json_err(
-                "图片超出大小限制",
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "SIZE_LIMIT",
-            );
+            file.write_all(&chunk).await.map_err(|e| {
+                (
+                    format!("写入宿主机临时图片失败: {e}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "FILESYSTEM",
+                )
+            })?;
         }
-        if let Err(e) = file.write_all(&chunk).await {
+        Ok::<(), (String, StatusCode, &'static str)>(())
+    })
+    .await;
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err((msg, status, code))) => return json_err(msg, status, code),
+        Err(_) => {
             return json_err(
-                format!("写入宿主机临时图片失败: {e}"),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "FILESYSTEM",
-            );
+                "读取节点上传图片超时",
+                StatusCode::REQUEST_TIMEOUT,
+                "TIMEOUT",
+            )
         }
     }
     if written == 0 {
@@ -822,11 +903,12 @@ pub async fn upload_raw_page(
             {
                 Ok(u) => u,
                 Err(e) => {
-                    return json_err(
-                        e.to_string(),
-                        StatusCode::BAD_GATEWAY,
-                        e.code(),
-                    )
+                    let status = if e.retryable() {
+                        StatusCode::BAD_GATEWAY
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    return json_err(e.to_string(), status, e.code());
                 }
             }
         } else {
@@ -854,7 +936,12 @@ pub async fn upload_raw_page(
                     }
                 },
                 Err(e) => {
-                    return json_err(e.to_string(), StatusCode::BAD_GATEWAY, e.code())
+                    let status = if e.retryable() {
+                        StatusCode::BAD_GATEWAY
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    return json_err(e.to_string(), status, e.code());
                 }
             }
         };

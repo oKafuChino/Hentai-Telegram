@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SECRET_ENV_MARKERS: &[&str] = &[
     "TOKEN",
     "PASSWORD",
+    "PASSWD",
     "SECRET",
     "COOKIE",
     "API_KEY",
@@ -13,11 +14,16 @@ const SECRET_ENV_MARKERS: &[&str] = &[
     "KEY_ID",
     "APPLICATION_KEY",
     "USERHASH",
+    "PRIVATE_KEY",
+    "WEBHOOK",
+    "CREDENTIAL",
+    "AUTH",
+    "SESSION",
 ];
 
 fn bot_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?:\bbot|\b)\d{5,}:[A-Za-z0-9_-]{20,}\b").unwrap())
 }
 
 fn url_re() -> &'static Regex {
@@ -25,10 +31,25 @@ fn url_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap())
 }
 
+fn url_userinfo_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)((?:https?|postgres(?:ql)?|mysql|redis|amqps?)://)[^/\s:@]+:[^/\s@]+@")
+            .unwrap()
+    })
+}
+
+fn header_secret_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(cookie|set-cookie|authorization)(["']?\s*[:=]\s*)[^\r\n"']+"#).unwrap()
+    })
+}
+
 fn kv_secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(password|token|secret|cookie|authorization)(["']?\s*[:=]\s*)(?:(?:Bearer|Key|Basic)\s+)?([^\s,}]+)"#).unwrap()
+        Regex::new(r#"(?i)(password|passwd|token|secret|api[-_]?key|access[-_]?key|secret[-_]?key|x-api-key|userhash|pass_hash|igneous|session)(["']?\s*[:=]\s*)(?:(?:Bearer|Key|Basic)\s+)?([^\s,}"';]+)"#).unwrap()
     })
 }
 
@@ -64,7 +85,14 @@ pub fn redact_secrets(
         .into_owned();
     if redact_urls {
         value = url_re().replace_all(&value, "[URL REDACTED]").into_owned();
+    } else {
+        value = url_userinfo_re()
+            .replace_all(&value, "$1[REDACTED]@")
+            .into_owned();
     }
+    value = header_secret_re()
+        .replace_all(&value, "$1$2[REDACTED]")
+        .into_owned();
     value = kv_secret_re()
         .replace_all(&value, "$1$2[REDACTED]")
         .into_owned();
@@ -176,6 +204,58 @@ pub fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Return `true` only for globally routable unicast IP addresses (blocks loopback,
+/// RFC1918 private, link-local/metadata, CGNAT, unspecified, multicast, and reserved ranges).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
+            let is_bench = oct[0] == 198 && (oct[1] & 0xFE) == 18;
+            let is_doc = (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113);
+            let is_reserved = oct[0] >= 240;
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || is_cgnat
+                || is_bench
+                || is_doc
+                || is_reserved)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            let is_ula = (seg[0] & 0xFE00) == 0xFC00;
+            let is_link_local = (seg[0] & 0xFFC0) == 0xFE80;
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0DB8;
+            !(v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || is_ula
+                || is_link_local
+                || is_doc)
+        }
+    }
+}
+
+pub fn is_safe_public_hostname(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    !(lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".arpa")
+        || lower.parse::<std::net::IpAddr>().is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +273,25 @@ mod tests {
         assert!(!out.contains("ABCDEFGHIJKLMNOPQRSTUV"));
         assert!(!out.contains("https://a.b"));
         assert!(out.contains("token=[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_bot_url_headers_and_userinfo() {
+        let out = redact_secrets(
+            "POST https://api.telegram.org/bot123456789:ABCDEFGHIJKLMNOPQRSTUVWX/sendMessage\n\
+             Cookie: ipb_member_id=123; ipb_pass_hash=abc; igneous=xyz\n\
+             Authorization: AWS4-HMAC-SHA256 Credential=AKIA/2026 Signature=deadbeef\n\
+             postgres://admin:superpass@db.internal:5432/app userhash=deadbeef1234",
+            &[],
+            false,
+            None,
+        );
+        assert!(!out.contains("123456789:ABCDEFGHIJKLMNOPQRSTUVWX"));
+        assert!(!out.contains("ipb_pass_hash=abc"));
+        assert!(!out.contains("igneous=xyz"));
+        assert!(!out.contains("Signature=deadbeef"));
+        assert!(!out.contains("superpass"));
+        assert!(!out.contains("deadbeef1234"));
+        assert!(out.contains("postgres://[REDACTED]@db.internal:5432/app"));
     }
 }

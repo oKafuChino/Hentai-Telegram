@@ -12,6 +12,31 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const ALLOWED_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
 const PRIVATE_ENV_PREFIXES: &[&str] = &[
     "TELEGRAM_",
     "TG_",
@@ -33,7 +58,69 @@ const PRIVATE_ENV_PREFIXES: &[&str] = &[
     "REDIS_",
     "SESSION_",
     "JWT_",
+    "MINIAPP_",
+    "LOCAL_STORAGE_",
+    "UPDATE_",
 ];
+const SECRET_ENV_SUBSTRINGS: &[&str] = &[
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "ACCESS_KEY",
+    "PRIVATE_KEY",
+    "COOKIE",
+    "USERHASH",
+    "WEBHOOK",
+];
+
+fn env_allowed(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    if PRIVATE_ENV_PREFIXES.iter().any(|p| up.starts_with(p))
+        || SECRET_ENV_SUBSTRINGS.iter().any(|s| up.contains(s))
+    {
+        return false;
+    }
+    ALLOWED_ENV_EXACT.contains(&up.as_str()) || up.starts_with("JM_")
+}
+
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(p) = self.pid.take() {
+            if let Ok(pgid) = i32::try_from(p) {
+                if pgid > 0 {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.pid = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
 
 fn code_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -83,10 +170,7 @@ impl CommandProvider {
         let mut cmd = Command::new(&self.argv[0]);
         cmd.args(&self.argv[1..])
             .env_clear()
-            .envs(std::env::vars().filter(|(k, _)| {
-                let up = k.to_ascii_uppercase();
-                !PRIVATE_ENV_PREFIXES.iter().any(|p| up.starts_with(p))
-            }))
+            .envs(std::env::vars().filter(|(k, _)| env_allowed(k)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -108,7 +192,7 @@ impl CommandProvider {
             )
         })?;
 
-        let pid = child.id();
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
         let line = format!("{}\n", serde_json::to_string(&payload).unwrap_or_default());
         let mut stdin = child.stdin.take();
         let mut stdout = child.stdout.take();
@@ -147,13 +231,20 @@ impl CommandProvider {
 
         let result = tokio::time::timeout(self.timeout, run_future).await;
         let (status, out) = match result {
-            Ok(Ok(pair)) => pair,
+            Ok(Ok(pair)) => {
+                pg_guard.disarm();
+                pair
+            }
             Ok(Err(e)) => {
-                kill_process_group(pid, &mut child).await;
+                pg_guard.kill_now();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 return Err(e);
             }
             Err(_) => {
-                kill_process_group(pid, &mut child).await;
+                pg_guard.kill_now();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 return Err(JobError::job("TIMEOUT", "数据源请求超时", true));
             }
         };
@@ -161,12 +252,15 @@ impl CommandProvider {
         if !status.success() {
             let code = status.code().unwrap_or(-1);
             #[cfg(unix)]
-            if code == 137 {
-                return Err(JobError::job(
-                    "PROVIDER_KILLED",
-                    error_message("PROVIDER_KILLED"),
-                    true,
-                ));
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if status.signal() == Some(libc::SIGKILL) || code == 137 {
+                    return Err(JobError::job(
+                        "PROVIDER_KILLED",
+                        error_message("PROVIDER_KILLED"),
+                        true,
+                    ));
+                }
             }
             return Err(JobError::job("PROVIDER_FAILED", "数据源进程执行失败", true));
         }
@@ -323,7 +417,13 @@ impl CommandProvider {
         destination: &Path,
         max_bytes: u64,
     ) -> Result<(), JobError> {
-        let abs = std::fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+        let abs = if destination.is_absolute() {
+            destination.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(destination))
+                .unwrap_or_else(|_| destination.to_path_buf())
+        };
         let _ = self
             .request(json!({
                 "operation": "download",
@@ -334,17 +434,4 @@ impl CommandProvider {
             .await?;
         Ok(())
     }
-}
-
-async fn kill_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(p) = pid {
-        unsafe {
-            libc::kill(-(p as i32), libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
 }

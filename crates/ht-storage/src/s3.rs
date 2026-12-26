@@ -22,6 +22,50 @@ use tracing::warn;
 use uuid::Uuid;
 
 const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_XML_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String, JobError> {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes =
+            chunk.map_err(|e| JobError::job("S3_ERROR", format!("读取响应体失败: {e}"), true))?;
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = bytes.len().min(remaining);
+        buf.extend_from_slice(&bytes[..take]);
+        if take < bytes.len() {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn validate_object_key(key: &str) -> Result<String, JobError> {
+    let trimmed = key.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(JobError::validation("Invalid S3 object key"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn encode_s3_key(key: &str) -> String {
+    key.trim_start_matches('/')
+        .split('/')
+        .map(encode_s3_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
 fn content_type_for_ext(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
@@ -54,6 +98,12 @@ pub struct BucketInfo {
     pub bucket: String,
     pub region: String,
     pub public_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct S3ObjectEntry {
+    pub key: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +144,20 @@ impl S3Client {
             pub_url = format!("https://{pub_url}");
         }
         let mut prefix = key_prefix.trim().trim_start_matches('/').to_string();
+        if prefix.contains('\\')
+            || prefix.chars().any(char::is_control)
+            || prefix
+                .split('/')
+                .any(|seg| !seg.is_empty() && (seg == "." || seg == ".."))
+        {
+            warn!(prefix = %prefix, "invalid_s3_key_prefix_sanitized");
+            prefix = prefix
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+                .map(|seg| seg.replace('\\', "_"))
+                .collect::<Vec<_>>()
+                .join("/");
+        }
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/');
         }
@@ -145,12 +209,20 @@ impl S3Client {
             && !self.secret_access_key.is_empty()
     }
 
+    pub fn endpoint_url(&self) -> &str {
+        &self.endpoint_url
+    }
+
     pub fn bucket_name(&self) -> &str {
         &self.bucket_name
     }
 
     pub fn region_name(&self) -> &str {
         &self.region_name
+    }
+
+    pub fn key_prefix(&self) -> &str {
+        &self.key_prefix
     }
 
     pub fn public_base_url(&self) -> String {
@@ -173,16 +245,7 @@ impl S3Client {
         ext: &str,
         version: &str,
     ) -> Result<String, JobError> {
-        let clean_id = source_id.trim();
-        if clean_id.is_empty()
-            || clean_id.contains('/')
-            || clean_id.contains('\\')
-            || clean_id.contains('*')
-            || clean_id.contains('?')
-            || clean_id.contains("..")
-        {
-            return Err(JobError::validation("Invalid source_id for S3 key"));
-        }
+        let clean_id = crate::local::validate_storage_id(source_id)?;
         let token = page_token.trim();
         if !page_token_re().is_match(token) {
             return Err(JobError::validation("Invalid page_number for S3 key"));
@@ -214,12 +277,16 @@ impl S3Client {
     }
 
     fn object_url(&self, key: &str) -> String {
-        let encoded_key: String = key
-            .split('/')
-            .map(encode_s3_segment)
-            .collect::<Vec<_>>()
-            .join("/");
-        format!("{}/{}/{}", self.endpoint_url, self.bucket_name, encoded_key)
+        format!(
+            "{}/{}/{}",
+            self.endpoint_url,
+            self.bucket_name,
+            encode_s3_key(key)
+        )
+    }
+
+    fn public_object_url(&self, key: &str) -> String {
+        format!("{}/{}", self.public_base_url(), encode_s3_key(key))
     }
 
     fn credentials(&self) -> Credentials {
@@ -318,7 +385,8 @@ impl S3Client {
         content_type: &str,
         cache_control: &str,
     ) -> Result<String, JobError> {
-        let url = self.object_url(object_key);
+        let clean_key = validate_object_key(object_key)?;
+        let url = self.object_url(&clean_key);
         let hdrs = [
             ("Content-Type", content_type),
             ("Cache-Control", cache_control),
@@ -334,7 +402,9 @@ impl S3Client {
             .map_err(|e| JobError::job("S3_ERROR", format!("上传数据至存储桶失败: {e}"), true))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_text_bounded(resp, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(JobError::job(
                 "S3_ERROR",
                 format!(
@@ -344,11 +414,7 @@ impl S3Client {
                 true,
             ));
         }
-        Ok(format!(
-            "{}/{}",
-            self.public_base_url(),
-            object_key.trim_start_matches('/')
-        ))
+        Ok(self.public_object_url(&clean_key))
     }
 
     pub async fn upload_file(
@@ -370,6 +436,13 @@ impl S3Client {
                 false,
             ));
         }
+        if meta.len() > MAX_MEDIA_BYTES {
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                "待上传文件体积超出上限 (64 MiB)",
+                false,
+            ));
+        }
         let ext = local_path
             .extension()
             .and_then(|e| e.to_str())
@@ -377,17 +450,33 @@ impl S3Client {
             .unwrap_or_default();
         let content_type = content_type_for_ext(&ext);
         let key = match object_key {
-            Some(k) if !k.trim().is_empty() => k.to_string(),
+            Some(k) if !k.trim().is_empty() => validate_object_key(k)?,
             _ => {
                 let name = local_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file.jpg");
+                let safe_name: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let safe_name = safe_name.trim_matches('.').to_string();
+                let safe_name = if safe_name.is_empty() {
+                    "file.jpg".to_string()
+                } else {
+                    safe_name
+                };
                 format!(
                     "{}{}_{}",
                     self.key_prefix,
                     &Uuid::new_v4().simple().to_string()[..16],
-                    name
+                    safe_name
                 )
             }
         };
@@ -415,7 +504,11 @@ impl S3Client {
         .await
     }
 
-    pub async fn download_json(&self, object_key: &str) -> Result<Option<Value>, JobError> {
+    pub async fn download_bytes(
+        &self,
+        object_key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, JobError> {
         let url = self.object_url(object_key);
         let signed = self.sign_request("GET", &url, &[], &[])?;
         let resp = self
@@ -424,19 +517,16 @@ impl S3Client {
             .headers(signed)
             .send()
             .await
-            .map_err(|e| JobError::job("S3_ERROR", format!("从存储桶读取备份失败: {e}"), true))?;
+            .map_err(|e| JobError::job("S3_ERROR", format!("从存储桶读取对象失败: {e}"), true))?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if text.contains("NoSuchKey") || text.contains("NotFound") {
-                return Ok(None);
-            }
+            let _ = read_text_bounded(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(JobError::job(
                 "S3_ERROR",
-                format!("从存储桶读取备份失败 HTTP {status}"),
+                format!("从存储桶读取对象失败 HTTP {status}"),
                 true,
             ));
         }
@@ -445,17 +535,107 @@ impl S3Client {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let bytes = chunk
-                .map_err(|e| JobError::job("S3_ERROR", format!("读取备份流失败: {e}"), true))?;
-            if buf.len() + bytes.len() > MAX_BACKUP_BYTES {
+                .map_err(|e| JobError::job("S3_ERROR", format!("读取对象流失败: {e}"), true))?;
+            if buf.len() + bytes.len() > max_bytes {
                 return Err(JobError::job(
                     "S3_ERROR",
-                    "R2 备份文件体积超出上限 (64 MiB)",
+                    format!("对象体积超出上限 ({} MiB)", max_bytes / (1024 * 1024)),
                     false,
                 ));
             }
             buf.extend_from_slice(&bytes);
         }
+        Ok(Some(buf))
+    }
 
+    pub async fn head_object_size(&self, object_key: &str) -> Result<Option<u64>, JobError> {
+        let url = self.object_url(object_key);
+        let signed = self.sign_request("HEAD", &url, &[], &[])?;
+        let resp = self
+            .http
+            .request(Method::HEAD, &url)
+            .headers(signed)
+            .send()
+            .await
+            .map_err(|e| JobError::job("S3_ERROR", format!("检查对象元数据失败: {e}"), true))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(JobError::job(
+                "S3_ERROR",
+                format!("检查对象元数据失败 HTTP {}", resp.status()),
+                true,
+            ));
+        }
+        let len = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(Some(len))
+    }
+
+    pub async fn list_objects(
+        &self,
+        prefix: &str,
+        max_objects: usize,
+    ) -> Result<Vec<S3ObjectEntry>, JobError> {
+        if !self.is_configured() {
+            return Err(JobError::job(
+                "S3_CONFIG",
+                "S3/R2/B2 对象存储未配置完整",
+                false,
+            ));
+        }
+        let mut all = Vec::new();
+        let mut continuation: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
+        loop {
+            let mut query = format!("list-type=2&prefix={}", encode_s3_segment(prefix));
+            if let Some(ref token) = continuation {
+                query.push_str(&format!("&continuation-token={}", encode_s3_segment(token)));
+            }
+            let url = format!("{}/{}?{query}", self.endpoint_url, self.bucket_name);
+            let signed = self.sign_request("GET", &url, &[], &[])?;
+            let resp = self
+                .http
+                .get(&url)
+                .headers(signed)
+                .send()
+                .await
+                .map_err(|e| JobError::job("S3_ERROR", format!("列出对象失败: {e}"), true))?;
+            if !resp.status().is_success() {
+                let _ = read_text_bounded(resp, MAX_ERROR_BODY_BYTES).await;
+                return Err(JobError::job(
+                    "S3_ERROR",
+                    format!("列出对象失败 HTTP {}", resp.status()),
+                    true,
+                ));
+            }
+            let xml = read_text_bounded(resp, MAX_XML_BODY_BYTES).await?;
+            let (entries, next_token) = parse_list_objects_with_size_xml(&xml)?;
+            for entry in entries {
+                all.push(entry);
+                if all.len() >= max_objects {
+                    return Ok(all);
+                }
+            }
+            match next_token {
+                Some(t) if !t.is_empty() && seen_tokens.insert(t.clone()) => {
+                    continuation = Some(t);
+                }
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn download_json(&self, object_key: &str) -> Result<Option<Value>, JobError> {
+        let Some(buf) = self.download_bytes(object_key, MAX_BACKUP_BYTES).await? else {
+            return Ok(None);
+        };
         let parsed: Value = serde_json::from_slice(&buf).map_err(|e| {
             JobError::job("S3_ERROR", format!("R2 备份文件 JSON 格式无效: {e}"), false)
         })?;
@@ -482,6 +662,7 @@ impl S3Client {
                 false,
             ));
         }
+        let clean_key = validate_object_key(object_key)?;
         let normalized_ext = if ext.starts_with('.') {
             ext.to_ascii_lowercase()
         } else {
@@ -489,7 +670,7 @@ impl S3Client {
         };
         let content_type = content_type_for_ext(&normalized_ext);
         let ttl = expires_in.clamp(60, 3600);
-        let url = self.object_url(object_key);
+        let url = self.object_url(&clean_key);
 
         let identity = self.credentials().into();
         let mut settings = SigningSettings::default();
@@ -530,12 +711,8 @@ impl S3Client {
         headers.insert("Content-Type".to_string(), content_type.to_string());
         Ok(PresignedPutOutput {
             upload_url,
-            public_url: format!(
-                "{}/{}",
-                self.public_base_url(),
-                object_key.trim_start_matches('/')
-            ),
-            object_key: object_key.to_string(),
+            public_url: self.public_object_url(&clean_key),
+            object_key: clean_key,
             headers,
             expires_in: ttl,
         })
@@ -545,21 +722,11 @@ impl S3Client {
         if !self.is_configured() {
             return Ok(0);
         }
-        let clean_id = source_id.trim();
-        if clean_id.is_empty()
-            || clean_id.contains('/')
-            || clean_id.contains('\\')
-            || clean_id.contains('*')
-            || clean_id.contains('?')
-            || clean_id.contains("..")
-        {
+        let Ok(clean_id) = crate::local::validate_storage_id(source_id) else {
             return Ok(0);
-        }
+        };
 
-        let prefixes = [
-            format!("{}{clean_id}/", self.key_prefix),
-            format!("manga_{clean_id}/"),
-        ];
+        let prefixes = [format!("{}{clean_id}/", self.key_prefix)];
         let mut deleted_total = 0usize;
 
         for prefix in prefixes {
@@ -584,8 +751,20 @@ impl S3Client {
                     warn!(prefix = %prefix, status = %resp.status(), "delete_manga_objects_list_status");
                     break;
                 }
-                let xml = resp.text().await.unwrap_or_default();
-                let (keys, next_token) = parse_list_objects_xml(&xml);
+                let xml = match read_text_bounded(resp, MAX_XML_BODY_BYTES).await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        warn!(prefix = %prefix, error = %e, "delete_manga_objects_list_body_failed");
+                        break;
+                    }
+                };
+                let (keys, next_token) = match parse_list_objects_xml(&xml) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        warn!(prefix = %prefix, error = %e, "delete_manga_objects_xml_failed");
+                        break;
+                    }
+                };
                 for chunk in keys.chunks(1000) {
                     match self.delete_batch(chunk).await {
                         Ok(n) => deleted_total += n,
@@ -639,7 +818,9 @@ impl S3Client {
                 true,
             ));
         }
-        let resp_xml = resp.text().await.unwrap_or_default();
+        let resp_xml = read_text_bounded(resp, MAX_XML_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         if resp_xml.contains("<Error>") {
             warn!(
                 bucket = %self.bucket_name,
@@ -678,13 +859,23 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-pub(crate) fn parse_list_objects_xml(xml: &str) -> (Vec<String>, Option<String>) {
+pub(crate) fn parse_list_objects_xml(xml: &str) -> Result<(Vec<String>, Option<String>), JobError> {
+    let (entries, next) = parse_list_objects_with_size_xml(xml)?;
+    Ok((entries.into_iter().map(|e| e.key).collect(), next))
+}
+
+pub(crate) fn parse_list_objects_with_size_xml(
+    xml: &str,
+) -> Result<(Vec<S3ObjectEntry>, Option<String>), JobError> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut keys = Vec::new();
+    reader.config_mut().trim_text(false);
+    let mut entries = Vec::new();
     let mut next_token = None;
+    let mut is_truncated: Option<bool> = None;
     let mut in_contents = false;
-    let mut current_tag = String::new();
+    let mut cur_key = String::new();
+    let mut cur_size = 0u64;
+    let mut text_buf = String::new();
     let mut buf = Vec::new();
 
     loop {
@@ -693,30 +884,66 @@ pub(crate) fn parse_list_objects_xml(xml: &str) -> (Vec<String>, Option<String>)
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if name == "Contents" {
                     in_contents = true;
+                    cur_key.clear();
+                    cur_size = 0;
                 }
-                current_tag = name;
+                text_buf.clear();
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().map_err(|err| {
+                    JobError::job("S3_ERROR", format!("解析 S3 XML 转义失败: {err}"), true)
+                })?;
+                text_buf.push_str(&text);
+            }
+            Ok(Event::CData(e)) => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                if name == "Contents" {
+                if in_contents && name == "Key" {
+                    let trimmed = text_buf.trim();
+                    if !trimmed.is_empty() {
+                        cur_key = trimmed.to_string();
+                    }
+                } else if in_contents && name == "Size" {
+                    cur_size = text_buf.trim().parse::<u64>().unwrap_or(0);
+                } else if name == "NextContinuationToken" {
+                    let trimmed = text_buf.trim();
+                    if !trimmed.is_empty() {
+                        next_token = Some(trimmed.to_string());
+                    }
+                } else if name == "IsTruncated" {
+                    let trimmed = text_buf.trim();
+                    is_truncated = Some(trimmed.eq_ignore_ascii_case("true"));
+                } else if name == "Contents" {
+                    if !cur_key.is_empty() {
+                        entries.push(S3ObjectEntry {
+                            key: std::mem::take(&mut cur_key),
+                            size: cur_size,
+                        });
+                    }
                     in_contents = false;
                 }
-                current_tag.clear();
+                text_buf.clear();
             }
-            Ok(Event::Text(e)) => {
-                let text = e.unescape().unwrap_or_default().to_string();
-                if in_contents && current_tag == "Key" && !text.is_empty() {
-                    keys.push(text);
-                } else if current_tag == "NextContinuationToken" && !text.is_empty() {
-                    next_token = Some(text);
-                }
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(JobError::job(
+                    "S3_ERROR",
+                    format!("解析 S3 ListObjectsV2 XML 失败: {err}"),
+                    true,
+                ));
             }
-            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
     }
-    (keys, next_token)
+    let next = if is_truncated == Some(false) {
+        None
+    } else {
+        next_token
+    };
+    Ok((entries, next))
 }
 
 fn count_deleted_tags(xml: &str) -> usize {
@@ -740,10 +967,17 @@ mod tests {
 
     #[test]
     fn parses_list_objects_v2_xml() {
-        let xml = r#"<ListBucketResult><Contents><Key>manga/123/0001/0001.jpg</Key></Contents><Contents><Key>manga/123/0001/0002.jpg</Key></Contents><NextContinuationToken>tok-2</NextContinuationToken></ListBucketResult>"#;
-        let (keys, next) = parse_list_objects_xml(xml);
+        let xml = r#"<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>manga/123/0001/0001.jpg</Key><Size>1234</Size></Contents><Contents><Key>manga/123/0001/0002.jpg</Key><Size>5678</Size></Contents><NextContinuationToken>tok-2</NextContinuationToken></ListBucketResult>"#;
+        let (keys, next) = parse_list_objects_xml(xml).unwrap();
         assert_eq!(keys.len(), 2);
         assert_eq!(next.as_deref(), Some("tok-2"));
+        let (entries, _) = parse_list_objects_with_size_xml(xml).unwrap();
+        assert_eq!(entries[0].size, 1234);
+        assert_eq!(entries[1].size, 5678);
+        let xml_done = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key><![CDATA[manga/123/a&b.jpg]]></Key></Contents><NextContinuationToken>ignored</NextContinuationToken></ListBucketResult>"#;
+        let (keys_done, next_done) = parse_list_objects_xml(xml_done).unwrap();
+        assert_eq!(keys_done, vec!["manga/123/a&b.jpg"]);
+        assert!(next_done.is_none());
     }
 
     #[test]

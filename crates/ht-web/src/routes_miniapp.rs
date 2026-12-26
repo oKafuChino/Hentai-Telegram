@@ -15,7 +15,8 @@ use ht_core::{
     manga_display_id, normalize_source_alias, normalize_tags, JobError, GALLERY_SOURCES,
 };
 use ht_db::{BatchRow, MangaPatch, NodeConfigPatch, TaskRow};
-use ht_storage::{StorageConfigPatch, StorageTarget};
+use ht_service::diagnostics::read_disk_usage;
+use ht_storage::{StorageConfigPatch, StorageTarget, SyncDirection};
 use ht_tg_api::channel_post_link;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -307,17 +308,38 @@ pub async fn create_batch(
     Extension(sess): Extension<TgSession>,
     Json(body): Json<Value>,
 ) -> Response {
-    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-    let notify_bot = body
-        .get("notify_bot")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(state.settings.miniapp_send_bot_notifications);
-    let raw_src = body
-        .get("gallery_source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+    let text = match body.get("text") {
+        Some(Value::String(s)) => s.as_str(),
+        None | Some(Value::Null) => "",
+        Some(_) => return json_err("text 必须是字符串", StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    };
+    let force = match body.get("force") {
+        Some(Value::Bool(b)) => *b,
+        None | Some(Value::Null) => false,
+        Some(_) => return json_err("force 必须是布尔值", StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    };
+    let notify_bot = match body.get("notify_bot") {
+        Some(Value::Bool(b)) => *b,
+        None | Some(Value::Null) => state.settings.miniapp_send_bot_notifications,
+        Some(_) => {
+            return json_err(
+                "notify_bot 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let raw_src = match body.get("gallery_source") {
+        Some(Value::String(s)) => s.trim(),
+        None | Some(Value::Null) => "",
+        Some(_) => {
+            return json_err(
+                "gallery_source 必须是字符串",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
     let gallery_source = if raw_src.is_empty() {
         None
     } else {
@@ -407,6 +429,7 @@ pub async fn create_batch(
         let mut working = initial;
         let mut seen = HashSet::new();
         let mut queued = HashSet::new();
+        let mut last_flush = std::time::Instant::now();
         for (idx, (raw_ref, line_force)) in items.iter().enumerate() {
             let eff_force = eff_global || *line_force;
             match resolve_submission_reference(
@@ -470,15 +493,20 @@ pub async fn create_batch(
                     }
                 }
             }
-            let w_json = serde_json::to_string(&working).unwrap_or_else(|_| "[]".to_string());
-            let _ = st.db.update_batch(
-                &bid,
-                None,
-                Some(&w_json),
-                None,
-                None,
-                Some(&format!("{}/{total}", idx + 1)),
-            );
+            if (idx + 1) % 5 == 0 || last_flush.elapsed() >= std::time::Duration::from_secs(1) {
+                let w_json = serde_json::to_string(&working).unwrap_or_else(|_| "[]".to_string());
+                if let Err(e) = st.db.update_batch(
+                    &bid,
+                    None,
+                    Some(&w_json),
+                    None,
+                    None,
+                    Some(&format!("{}/{total}", idx + 1)),
+                ) {
+                    tracing::warn!(batch = %bid, error = %e, "batch_progress_update_failed");
+                }
+                last_flush = std::time::Instant::now();
+            }
         }
 
         let qids: Vec<String> = working
@@ -489,14 +517,16 @@ pub async fn create_batch(
         let (text_html, has_active) =
             describe_batch(&working, &tmap, &st.settings.telegram_channel_id);
         let w_json = serde_json::to_string(&working).unwrap_or_else(|_| "[]".to_string());
-        let _ = st.db.update_batch(
+        if let Err(e) = st.db.update_batch(
             &bid,
             None,
             Some(&w_json),
             Some(!has_active),
             Some("READY"),
             Some(&format!("{total}/{total}")),
-        );
+        ) {
+            tracing::error!(batch = %bid, error = %e, "batch_final_update_failed");
+        }
         if let (Some(mid), Some(tg)) = (bot_mid, st.tg.as_ref()) {
             let markup = if has_active {
                 Some(batch_cancel_markup(&bid))
@@ -574,7 +604,15 @@ pub async fn cancel_batch(
             json!({ "batch_id": batch_id, "cancelled_count": cnt }),
             StatusCode::OK,
         ),
-        Err(e) => json_err(e.to_string(), StatusCode::NOT_FOUND, "NOT_FOUND"),
+        Err(e) => {
+            if matches!(e.code(), "DB_ERROR" | "DB_LOCK") {
+                json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, e.code())
+            } else if e.to_string().contains("不存在") {
+                json_err(e.to_string(), StatusCode::NOT_FOUND, "NOT_FOUND")
+            } else {
+                json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST")
+            }
+        }
     }
 }
 
@@ -691,7 +729,11 @@ pub async fn create_node(State(state): State<AppState>, Json(body): Json<Value>)
         Some(v) => match v.as_i64() {
             Some(p) => p,
             None => {
-                return json_err("priority 必须是整数", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+                return json_err(
+                    "priority 必须是整数",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
             }
         },
     };
@@ -730,7 +772,11 @@ pub async fn update_node(
         Some(v) => match v.as_bool() {
             Some(b) => Some(b),
             None => {
-                return json_err("enabled 必须是布尔值", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+                return json_err(
+                    "enabled 必须是布尔值",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
             }
         },
     };
@@ -739,7 +785,11 @@ pub async fn update_node(
         Some(v) => match v.as_i64() {
             Some(p) => Some(p),
             None => {
-                return json_err("priority 必须是整数", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+                return json_err(
+                    "priority 必须是整数",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
             }
         },
     };
@@ -782,20 +832,15 @@ pub async fn update_node(
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("不存在") {
-                StatusCode::NOT_FOUND
+            if matches!(e.code(), "DB_ERROR" | "DB_LOCK") {
+                return json_err(msg, StatusCode::INTERNAL_SERVER_ERROR, e.code());
+            }
+            let (status, code) = if msg.contains("不存在") {
+                (StatusCode::NOT_FOUND, "NOT_FOUND")
             } else {
-                StatusCode::BAD_REQUEST
+                (StatusCode::BAD_REQUEST, "BAD_REQUEST")
             };
-            return json_err(
-                msg,
-                status,
-                if status == StatusCode::NOT_FOUND {
-                    "NOT_FOUND"
-                } else {
-                    "BAD_REQUEST"
-                },
-            );
+            return json_err(msg, status, code);
         }
     };
     let payload = if node_id == "local" {
@@ -821,12 +866,15 @@ pub async fn rotate_node_token(
         }
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("不存在") {
-                StatusCode::NOT_FOUND
+            if matches!(e.code(), "DB_ERROR" | "DB_LOCK") {
+                return json_err(msg, StatusCode::INTERNAL_SERVER_ERROR, e.code());
+            }
+            let (status, code) = if msg.contains("不存在") {
+                (StatusCode::NOT_FOUND, "NOT_FOUND")
             } else {
-                StatusCode::BAD_REQUEST
+                (StatusCode::BAD_REQUEST, "BAD_REQUEST")
             };
-            json_err(msg, status, "BAD_REQUEST")
+            json_err(msg, status, code)
         }
     }
 }
@@ -839,12 +887,18 @@ pub async fn delete_node(State(state): State<AppState>, Path(node_id): Path<Stri
         ),
         Err(e) => {
             let msg = e.to_string();
-            let status = if msg.contains("不存在") {
-                StatusCode::NOT_FOUND
+            if matches!(e.code(), "DB_ERROR" | "DB_LOCK") {
+                return json_err(msg, StatusCode::INTERNAL_SERVER_ERROR, e.code());
+            }
+            let (status, code) = if msg.contains("不存在") {
+                (StatusCode::NOT_FOUND, "NOT_FOUND")
+            } else if msg.contains("进行中") || msg.contains("未结束") || msg.contains("活动")
+            {
+                (StatusCode::CONFLICT, "CONFLICT")
             } else {
-                StatusCode::BAD_REQUEST
+                (StatusCode::BAD_REQUEST, "BAD_REQUEST")
             };
-            json_err(msg, status, "BAD_REQUEST")
+            json_err(msg, status, code)
         }
     }
 }
@@ -1371,33 +1425,276 @@ pub async fn restore_library(
     }
 }
 
-pub async fn get_storage(State(state): State<AppState>) -> Response {
+fn storage_status_payload(state: &AppState) -> Value {
     let status = state.syncer.storage().status();
+    let mut val = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
+    let disk = match read_disk_usage(&state.service.storage_root) {
+        Some((free, total)) if total > 0 => {
+            let used = total.saturating_sub(free);
+            json!({
+                "free_bytes": free,
+                "total_bytes": total,
+                "used_bytes": used,
+                "free_gb": ((free as f64 / 1_073_741_824.0) * 100.0).round() / 100.0,
+                "total_gb": ((total as f64 / 1_073_741_824.0) * 100.0).round() / 100.0,
+                "used_percent": ((used as f64 / total as f64) * 1000.0).round() / 10.0,
+            })
+        }
+        _ => json!({
+            "free_bytes": Value::Null,
+            "total_bytes": Value::Null,
+            "used_bytes": Value::Null,
+            "free_gb": Value::Null,
+            "total_gb": Value::Null,
+            "used_percent": Value::Null,
+        }),
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("disk".to_string(), disk);
+    }
+    val
+}
+
+pub async fn get_storage(State(state): State<AppState>) -> Response {
+    json_ok(storage_status_payload(&state), StatusCode::OK)
+}
+
+pub async fn scan_storage(State(state): State<AppState>, body: Option<Json<Value>>) -> Response {
+    let include_cloud = body
+        .and_then(|b| b.0.get("include_cloud").and_then(|v| v.as_bool()))
+        .unwrap_or(true);
+    let report = state.syncer.storage().scan_inventory(include_cloud).await;
     json_ok(
-        serde_json::to_value(status).unwrap_or_else(|_| json!({})),
+        serde_json::to_value(report).unwrap_or_else(|_| json!({})),
         StatusCode::OK,
     )
 }
 
+pub async fn sync_library_job(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let val = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let include_media = val
+        .get("include_media")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let raw_dir = val
+        .get("direction")
+        .and_then(|v| v.as_str())
+        .unwrap_or("primary_to_backup");
+    let direction = match SyncDirection::parse_alias(raw_dir) {
+        Ok(d) => d,
+        Err(e) => return json_err(e, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    };
+
+    let job = state
+        .jobs
+        .create("sync_library", sess.user_id, "正在准备同步漫画库...");
+    let jid = job.id.clone();
+    let st = state.clone();
+    let uid = sess.user_id;
+    tokio::spawn(async move {
+        let jobs = st.jobs.clone();
+        let jid2 = jid.clone();
+        let res = st
+            .service
+            .sync_library_full(uid, include_media, direction, move |msg| {
+                jobs.update_progress(&jid2, msg);
+            })
+            .await;
+        match res {
+            Ok(v) => {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let msg = if ok {
+                    "漫画库同步完成"
+                } else {
+                    "漫画库同步完成（部分条目失败）"
+                };
+                st.jobs.finish_ok(&jid, msg, v);
+            }
+            Err(e) => st.jobs.finish_err(&jid, "同步失败", &e.to_string()),
+        }
+    });
+    json_ok(
+        serde_json::to_value(job).unwrap_or(json!({})),
+        StatusCode::ACCEPTED,
+    )
+}
+
+pub async fn pull_cloud_job(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !state.syncer.storage().is_cloud_available() {
+        return json_err(
+            "未配置 S3/R2/B2 云端对象存储，无法拉取",
+            StatusCode::BAD_REQUEST,
+            "S3_NOT_CONFIGURED",
+        );
+    }
+    let val = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let opt_bool = |key: &str, default: bool| -> Result<bool, &'static str> {
+        match val.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err("布尔参数类型无效"),
+        }
+    };
+    let overwrite = match opt_bool("overwrite", false) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_err(
+                "overwrite 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let include_backup = match opt_bool("include_backup", true) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_err(
+                "include_backup 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let restore_db = match opt_bool("restore_db", false) {
+        Ok(v) => v,
+        Err(_) => {
+            return json_err(
+                "restore_db 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+
+    let job = state.jobs.create(
+        "pull_cloud",
+        sess.user_id,
+        "正在准备从云端拉取全部漫画文件...",
+    );
+    let jid = job.id.clone();
+    let st = state.clone();
+    let uid = sess.user_id;
+    tokio::spawn(async move {
+        let jobs = st.jobs.clone();
+        let jid2 = jid.clone();
+        let res = st
+            .service
+            .pull_all_from_cloud(uid, overwrite, include_backup, restore_db, move |msg| {
+                jobs.update_progress(&jid2, msg);
+            })
+            .await;
+        match res {
+            Ok(v) => {
+                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                let msg = if ok {
+                    "云端全部漫画文件拉取完成"
+                } else {
+                    "云端拉取完成（部分文件失败）"
+                };
+                st.jobs.finish_ok(&jid, msg, v);
+            }
+            Err(e) => st.jobs.finish_err(&jid, "拉取失败", &e.to_string()),
+        }
+    });
+    json_ok(
+        serde_json::to_value(job).unwrap_or(json!({})),
+        StatusCode::ACCEPTED,
+    )
+}
+
+pub async fn cleanup_staging(
+    State(state): State<AppState>,
+    Extension(sess): Extension<TgSession>,
+) -> Response {
+    match state.service.cleanup_orphaned_staging(sess.user_id) {
+        Ok(v) => json_ok(v, StatusCode::OK),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
 pub async fn update_storage(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let opt_bool = |key: &str| -> Result<Option<bool>, &'static str> {
+        match body.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err("布尔配置项类型无效"),
+        }
+    };
+    let local_enabled = match opt_bool("local_enabled") {
+        Ok(v) => v,
+        Err(_) => {
+            return json_err(
+                "local_enabled 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let cloud_enabled = match opt_bool("cloud_enabled") {
+        Ok(v) => v,
+        Err(_) => {
+            return json_err(
+                "cloud_enabled 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let backup_enabled = match opt_bool("backup_enabled") {
+        Ok(v) => v,
+        Err(_) => {
+            return json_err(
+                "backup_enabled 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let backup_media = match opt_bool("backup_media") {
+        Ok(v) => v,
+        Err(_) => {
+            return json_err(
+                "backup_media 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let primary = match body.get("primary") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return json_err(
+                "primary 必须是字符串",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
     let patch = StorageConfigPatch {
-        local_enabled: body.get("local_enabled").and_then(|v| v.as_bool()),
-        cloud_enabled: body.get("cloud_enabled").and_then(|v| v.as_bool()),
-        primary: body
-            .get("primary")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        backup_enabled: body.get("backup_enabled").and_then(|v| v.as_bool()),
-        backup_media: body.get("backup_media").and_then(|v| v.as_bool()),
+        local_enabled,
+        cloud_enabled,
+        primary,
+        backup_enabled,
+        backup_media,
     };
     if let Err(e) = state.syncer.storage().update_config(patch, Some(&state.db)) {
-        return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST");
+        let status = if matches!(e.code(), "DB_ERROR" | "DB_LOCK") {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return json_err(e.to_string(), status, e.code());
     }
-    let status = state.syncer.storage().status();
-    json_ok(
-        serde_json::to_value(status).unwrap_or_else(|_| json!({})),
-        StatusCode::OK,
-    )
+    json_ok(storage_status_payload(&state), StatusCode::OK)
 }
 
 pub async fn trigger_update(

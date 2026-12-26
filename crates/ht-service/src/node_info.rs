@@ -373,8 +373,8 @@ impl NodeInspector {
     }
 
     pub async fn run_probes(&self, force: bool) -> Value {
-        let mut cache = self.probe_cache.lock().await;
         if !force {
+            let cache = self.probe_cache.lock().await;
             if let Some((at, ref val)) = *cache {
                 if at.elapsed().as_secs_f64() < PROBE_CACHE_TTL_SECONDS {
                     let mut cloned = val.clone();
@@ -398,6 +398,7 @@ impl NodeInspector {
             "storage": st,
             "telegraph": tg,
         });
+        let mut cache = self.probe_cache.lock().await;
         *cache = Some((Instant::now(), result.clone()));
         result
     }
@@ -410,15 +411,19 @@ impl NodeInspector {
             return json!({ "configured": false, "ok": false, "error": "未配置 TELEGRAM_CHANNEL_ID" });
         }
         let t0 = Instant::now();
-        match pub_client.verify_channel().await {
-            Ok(info) => json!({
+        match tokio::time::timeout(Duration::from_secs(10), pub_client.verify_channel()).await {
+            Ok(Ok(info)) => json!({
                 "configured": true, "ok": true, "latency_ms": t0.elapsed().as_millis() as u64,
                 "title": info.title, "id": info.id, "username": info.username,
                 "can_delete_messages": info.can_delete_messages,
             }),
-            Err(e) => json!({
+            Ok(Err(e)) => json!({
                 "configured": true, "ok": false, "latency_ms": t0.elapsed().as_millis() as u64,
                 "error": redact_secrets(&e.to_string(), &self.secrets, false, Some(300)),
+            }),
+            Err(_) => json!({
+                "configured": true, "ok": false, "latency_ms": t0.elapsed().as_millis() as u64,
+                "error": "频道探测超时 (10s)",
             }),
         }
     }
@@ -429,6 +434,10 @@ impl NodeInspector {
             .as_ref()
             .map(|s| s.config.local_enabled)
             .unwrap_or(false);
+        let cloud_enabled = storage_status
+            .as_ref()
+            .map(|s| s.config.cloud_enabled)
+            .unwrap_or(true);
         let local_probe = match self
             .storage
             .as_ref()
@@ -437,8 +446,8 @@ impl NodeInspector {
         {
             Some(local) => {
                 let t0 = Instant::now();
-                match local.verify().await {
-                    Ok(info) => Some(json!({
+                match tokio::time::timeout(Duration::from_secs(10), local.verify()).await {
+                    Ok(Ok(info)) => Some(json!({
                         "configured": true,
                         "ok": true,
                         "latency_ms": t0.elapsed().as_millis() as u64,
@@ -448,22 +457,32 @@ impl NodeInspector {
                         "backup_updated_at": info.backup_updated_at,
                         "public_url": info.public_url,
                     })),
-                    Err(e) => Some(json!({
+                    Ok(Err(e)) => Some(json!({
                         "configured": true,
                         "ok": false,
                         "latency_ms": t0.elapsed().as_millis() as u64,
                         "error": redact_secrets(&e.to_string(), &self.secrets, false, Some(300)),
+                    })),
+                    Err(_) => Some(json!({
+                        "configured": true,
+                        "ok": false,
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                        "error": "本地存储探测超时 (10s)",
                     })),
                 }
             }
             None => None,
         };
 
-        let cloud_probe = match self.s3.as_ref().filter(|s| s.is_configured()) {
+        let cloud_probe = match self
+            .s3
+            .as_ref()
+            .filter(|s| cloud_enabled && s.is_configured())
+        {
             Some(s3) => {
                 let t0 = Instant::now();
-                match s3.verify_bucket().await {
-                    Ok(info) => Some(json!({
+                match tokio::time::timeout(Duration::from_secs(10), s3.verify_bucket()).await {
+                    Ok(Ok(info)) => Some(json!({
                         "configured": true,
                         "ok": true,
                         "latency_ms": t0.elapsed().as_millis() as u64,
@@ -471,11 +490,17 @@ impl NodeInspector {
                         "region": info.region,
                         "public_url": info.public_url,
                     })),
-                    Err(e) => Some(json!({
+                    Ok(Err(e)) => Some(json!({
                         "configured": true,
                         "ok": false,
                         "latency_ms": t0.elapsed().as_millis() as u64,
                         "error": redact_secrets(&e.to_string(), &self.secrets, false, Some(300)),
+                    })),
+                    Err(_) => Some(json!({
+                        "configured": true,
+                        "ok": false,
+                        "latency_ms": t0.elapsed().as_millis() as u64,
+                        "error": "云端存储探测超时 (10s)",
                     })),
                 }
             }
@@ -512,18 +537,24 @@ impl NodeInspector {
                 "local": local_probe,
                 "cloud": cloud_probe,
             });
-            if let Some(ref cp) = cloud_probe {
-                for key in ["latency_ms", "bucket", "region", "public_url", "error"] {
-                    if let Some(val) = cp.get(key) {
-                        out[key] = val.clone();
+            match status.effective_primary {
+                ht_storage::StorageTarget::Cloud => {
+                    if let Some(ref cp) = cloud_probe {
+                        for key in ["latency_ms", "bucket", "region", "public_url", "error"] {
+                            if let Some(val) = cp.get(key) {
+                                out[key] = val.clone();
+                            }
+                        }
                     }
                 }
-            } else if let Some(ref lp) = local_probe {
-                if let Some(ms) = lp.get("latency_ms") {
-                    out["latency_ms"] = ms.clone();
-                }
-                if let Some(err) = lp.get("error") {
-                    out["error"] = err.clone();
+                ht_storage::StorageTarget::Local => {
+                    if let Some(ref lp) = local_probe {
+                        for key in ["latency_ms", "public_url", "error"] {
+                            if let Some(val) = lp.get(key) {
+                                out[key] = val.clone();
+                            }
+                        }
+                    }
                 }
             }
             return out;
