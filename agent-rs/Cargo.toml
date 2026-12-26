@@ -9,6 +9,10 @@ license.workspace = true
 name = "hentai-telegram-agent"
 path = "src/main.rs"
 
+[features]
+default = []
+webp-lossy = ["ht-media/webp-lossy"]
+
 [dependencies]
 ht-core = { path = "../crates/ht-core" }
 ht-media = { path = "../crates/ht-media" }

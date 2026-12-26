@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
-use tracing::warn;
+use tracing::{info, warn};
 
 const MAX_TELEGRAPH_IMAGE_BYTES: u64 = 4_500_000;
 const MIN_TAIL_SLICE_HEIGHT: u32 = 300;
@@ -253,17 +253,49 @@ fn encode_jpeg(
         .map_err(|e| format!("stat failed: {e}"))
 }
 
-fn encode_bounded_jpeg(
+#[cfg(feature = "webp-lossy")]
+fn encode_webp_lossy(img: &DynamicImage, quality: u8, dest: &Path) -> Result<u64, String> {
+    let rgb_owned;
+    let rgb_ref = match img.as_rgb8() {
+        Some(r) => r,
+        None => {
+            rgb_owned = img.to_rgb8();
+            &rgb_owned
+        }
+    };
+    let encoder = webp::Encoder::from_rgb(rgb_ref.as_raw(), rgb_ref.width(), rgb_ref.height());
+    let mem = encoder.encode(quality as f32);
+    let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
+    file.write_all(&mem)
+        .map_err(|e| format!("webp write failed: {e}"))?;
+    file.flush().map_err(|e| format!("flush failed: {e}"))?;
+    Ok(mem.len() as u64)
+}
+
+#[cfg(not(feature = "webp-lossy"))]
+fn encode_webp_lossy(_img: &DynamicImage, _quality: u8, _dest: &Path) -> Result<u64, String> {
+    Err("webp-lossy feature not enabled".to_string())
+}
+
+fn encode_bounded_image(
     img: &DynamicImage,
     grayscale: bool,
     base_q: u8,
+    want_webp: bool,
     dest: &Path,
 ) -> Result<u64, String> {
+    let encode_once = |target: &DynamicImage, q: u8| -> Result<u64, String> {
+        if want_webp {
+            encode_webp_lossy(target, q, dest)
+        } else {
+            encode_jpeg(target, grayscale, q, dest)
+        }
+    };
     let mut q = base_q.clamp(50, 95);
-    let mut size = encode_jpeg(img, grayscale, q, dest)?;
+    let mut size = encode_once(img, q)?;
     while size > MAX_TELEGRAPH_IMAGE_BYTES && q > 55 {
         q = q.saturating_sub(10).max(55);
-        size = encode_jpeg(img, grayscale, q, dest)?;
+        size = encode_once(img, q)?;
     }
     if size <= MAX_TELEGRAPH_IMAGE_BYTES {
         return Ok(size);
@@ -276,7 +308,7 @@ fn encode_bounded_jpeg(
             break;
         }
         work = work.resize_exact(nw, nh, FilterType::Triangle);
-        size = encode_jpeg(&work, grayscale, q, dest)?;
+        size = encode_once(&work, q)?;
     }
     Ok(size)
 }
@@ -314,9 +346,13 @@ pub fn optimize_and_slice_page(
         .map(|s| format!(".{}", s.to_ascii_lowercase()))
         .unwrap_or_else(|| ".jpg".to_string());
 
-    if policy.image_format.eq_ignore_ascii_case("WEBP") {
+    let requested_webp = policy.image_format.eq_ignore_ascii_case("WEBP");
+    let cover_force_jpeg = is_cover && policy.telegraph_cover_jpeg;
+    let want_webp = requested_webp && !cover_force_jpeg && cfg!(feature = "webp-lossy");
+    if requested_webp && !cover_force_jpeg && !cfg!(feature = "webp-lossy") {
         warn_webp_fallback_once();
     }
+    let out_ext = if want_webp { ".webp" } else { ".jpg" };
 
     if orig_ext == ".gif" && descramble_segments == 0 {
         let out = output_dir.join(format!("{stem}.gif"));
@@ -330,16 +366,21 @@ pub fn optimize_and_slice_page(
     let orig_size = fs::metadata(input_path).map(|m| m.len()).unwrap_or(0);
     if !policy.image_optimize_enabled
         && descramble_segments == 0
-        && !(is_cover && policy.telegraph_cover_jpeg && orig_ext == ".webp")
+        && !(cover_force_jpeg && orig_ext == ".webp")
     {
         return Ok(vec![input_path.to_path_buf()]);
     }
 
+    let same_format = if want_webp {
+        orig_ext == ".webp"
+    } else {
+        matches!(orig_ext.as_str(), ".jpg" | ".jpeg")
+    };
     if policy.image_optimize_enabled
         && descramble_segments == 0
         && policy.image_min_compress_bytes > 0
         && orig_size < policy.image_min_compress_bytes
-        && matches!(orig_ext.as_str(), ".jpg" | ".jpeg")
+        && same_format
     {
         if let Ok((w, h)) = read_dimensions_by_content(input_path) {
             let needs_slice = (policy.max_slice_height > 0 && h > policy.max_slice_height)
@@ -410,25 +451,43 @@ pub fn optimize_and_slice_page(
     };
 
     let mut outputs = Vec::with_capacity(ranges.len());
+    let mut total_out_bytes: u64 = 0;
     for (idx, (y, slice_h)) in ranges.iter().enumerate() {
         let part_name = if ranges.len() == 1 {
-            format!("{stem}.jpg")
+            format!("{stem}{out_ext}")
         } else {
-            format!("{stem}_{:02}.jpg", idx + 1)
+            format!("{stem}_{:02}{out_ext}", idx + 1)
         };
         let dest = output_dir.join(part_name);
-        let tmp = output_dir.join(format!("{stem}_tmp_{idx}.jpg"));
+        let tmp = output_dir.join(format!("{stem}_tmp_{idx}{out_ext}"));
         let slice_img = if ranges.len() == 1 {
             img.clone()
         } else {
             img.crop_imm(0, *y, w, *slice_h)
         };
-        encode_bounded_jpeg(&slice_img, grayscale, target_q, &tmp)
+        let out_bytes = encode_bounded_image(&slice_img, grayscale, target_q, want_webp, &tmp)
             .map_err(|e| JobError::job("BAD_IMAGE", format!("图片编码失败: {e}"), false))?;
+        total_out_bytes = total_out_bytes.saturating_add(out_bytes);
         fs::rename(&tmp, &dest)
             .map_err(|e| JobError::job("FILESYSTEM", format!("保存优化图片失败: {e}"), false))?;
         outputs.push(dest);
     }
+
+    let saved_pct = if orig_size > 0 {
+        (1.0 - (total_out_bytes as f64 / orig_size as f64)) * 100.0
+    } else {
+        0.0
+    };
+    info!(
+        file = %input_path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        format = if want_webp { "WEBP" } else { "JPEG" },
+        mode = if grayscale { "BW" } else { "Color" },
+        slices = outputs.len(),
+        orig_kb = orig_size / 1024,
+        out_kb = total_out_bytes / 1024,
+        saved_pct = format!("{saved_pct:.1}"),
+        "image_optimized"
+    );
 
     if !outputs.iter().any(|p| p == input_path) {
         let _ = fs::remove_file(input_path);
@@ -458,5 +517,19 @@ mod tests {
         assert!(is_grayscale(&bw, 3.5));
         let color = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(64, 64, Rgb([220, 40, 40])));
         assert!(!is_grayscale(&color, 3.5));
+    }
+
+    #[cfg(feature = "webp-lossy")]
+    #[test]
+    fn encodes_lossy_webp() {
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_fn(256, 256, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        let tmp = std::env::temp_dir().join("ht_media_test_lossy.webp");
+        let sz = encode_bounded_image(&img, false, 75, true, &tmp).expect("webp encode");
+        assert!(sz > 0);
+        let head = fs::read(&tmp).unwrap();
+        assert!(head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP");
+        let _ = fs::remove_file(&tmp);
     }
 }

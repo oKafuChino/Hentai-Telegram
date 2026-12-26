@@ -6,7 +6,7 @@ COPY webapp ./webapp
 RUN cd webapp && npm run build
 
 FROM rust:1-alpine AS rust-builder
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev libwebp-dev libwebp-static pkgconf
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates

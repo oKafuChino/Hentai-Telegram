@@ -54,6 +54,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+webp = "0.3"
 
 [profile.release]
 opt-level = "z"

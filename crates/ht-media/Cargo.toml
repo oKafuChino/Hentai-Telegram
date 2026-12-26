@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+webp-lossy = ["dep:webp"]
+
 [dependencies]
 ht-core = { path = "../ht-core" }
 image.workspace = true
 tracing.workspace = true
+webp = { workspace = true, optional = true }

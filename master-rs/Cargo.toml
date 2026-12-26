@@ -9,9 +9,14 @@ license.workspace = true
 name = "master-rs"
 path = "src/main.rs"
 
+[features]
+default = ["webp-lossy"]
+webp-lossy = ["ht-media/webp-lossy"]
+
 [dependencies]
 ht-core = { path = "../crates/ht-core" }
 ht-db = { path = "../crates/ht-db" }
+ht-media = { path = "../crates/ht-media" }
 ht-storage = { path = "../crates/ht-storage" }
 ht-providers = { path = "../crates/ht-providers" }
 ht-telegraph = { path = "../crates/ht-telegraph" }
