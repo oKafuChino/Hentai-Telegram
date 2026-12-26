@@ -890,6 +890,7 @@ impl Db {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_batch(
         &self,
         user_id: i64,

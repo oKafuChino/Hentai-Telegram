@@ -387,6 +387,7 @@ impl Db {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn save_chapter_checkpoint(
         &self,
         task_id: &str,
