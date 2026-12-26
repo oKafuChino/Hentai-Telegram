@@ -107,9 +107,10 @@ impl SelfUpdater {
                         .run_host_trigger(chat_id, message_id, force, on_progress)
                         .await;
                 }
-                return Err(format!(
+                return Err(
                     "UPDATE_COMMAND 指向的宿主机脚本在当前容器内不存在。请删除 .env 中的 UPDATE_COMMAND，并在宿主机运行: bash /opt/Hentai-Telegram/scripts/setup_host_updater.sh"
-                ));
+                        .to_string(),
+                );
             }
             self.syncer.sync_to_r2(&self.db).await;
             on_progress("⏳ 正在执行自定义更新命令...");

@@ -826,10 +826,12 @@ dependencies = [
  "ht-media",
  "ht-providers",
  "ht-storage",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -882,9 +884,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
- "tracing",
- "tracing-subscriber",
  "url",
 ]
 
@@ -903,7 +902,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
- "tokio",
  "uuid",
 ]
 

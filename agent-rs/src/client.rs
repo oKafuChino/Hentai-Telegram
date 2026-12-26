@@ -163,6 +163,7 @@ impl MasterClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fail_task(
         &self,
         task_id: &str,

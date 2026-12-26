@@ -19,11 +19,19 @@ fn flood_wait_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)FLOOD_WAIT_?(\d+)?").unwrap())
 }
 
-fn og_image_re() -> &'static Regex {
+fn meta_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta\b(?=[^>]*\bproperty=["']og:image["'])(?=[^>]*\bcontent=["']([^"']+)["'])[^>]*>"#).unwrap()
-    })
+    RE.get_or_init(|| Regex::new(r"(?i)<meta\b[^>]*>").unwrap())
+}
+
+fn og_image_prop_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bproperty=["']og:image["']"#).unwrap())
+}
+
+fn meta_content_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\bcontent=["']([^"']+)["']"#).unwrap())
 }
 
 fn img_src_re() -> &'static Regex {
@@ -145,7 +153,7 @@ pub fn trim_to_slug_budget(
         let mut lo = 0usize;
         let mut hi = head_chars.len().min(max_len - suffix.chars().count());
         while lo < hi {
-            let mid = (lo + hi + 1) / 2;
+            let mid = (lo + hi).div_ceil(2);
             let prefix: String = head_chars[..mid].iter().collect();
             let trial = format!("{}{suffix}", prefix.trim_end());
             if trial.chars().count() <= max_len && percent_encoded_len(&trial) <= max_slug_bytes {
@@ -166,7 +174,7 @@ pub fn trim_to_slug_budget(
     let mut lo = 0usize;
     let mut hi = combined.len().min(max_len);
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let trial: String = combined[..mid].iter().collect();
         let trial_trimmed = trial.trim_end();
         if trial_trimmed.chars().count() <= max_len
@@ -226,13 +234,19 @@ pub fn format_chapter_page_title(manga_title: &str, chapter_title: &str, ordinal
 }
 
 pub fn extract_og_image(page_html: &str) -> Option<String> {
-    let caps = og_image_re().captures(page_html)?;
-    let url = unescape_basic(&caps[1]).trim().to_string();
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Some(url)
-    } else {
-        None
+    for m in meta_tag_re().find_iter(page_html) {
+        let tag = m.as_str();
+        if !og_image_prop_re().is_match(tag) {
+            continue;
+        }
+        if let Some(caps) = meta_content_re().captures(tag) {
+            let url = unescape_basic(&caps[1]).trim().to_string();
+            if url.starts_with("http://") || url.starts_with("https://") {
+                return Some(url);
+            }
+        }
     }
+    None
 }
 
 pub fn extract_img_srcs(page_html: &str) -> Vec<String> {
@@ -903,7 +917,7 @@ impl TelegraphClient {
             });
         }
 
-        let num_pages = (image_urls.len() + limit - 1) / limit;
+        let num_pages = image_urls.len().div_ceil(limit);
         let suffixes: Vec<String> = if num_pages == 2 {
             vec![" (上)".into(), " (下)".into()]
         } else if num_pages == 3 {

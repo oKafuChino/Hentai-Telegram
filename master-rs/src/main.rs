@@ -166,18 +166,14 @@ fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
-fn build_providers(
-    settings: &Settings,
-    http: &Client,
-) -> Result<
-    (
-        Arc<SourceProvider>,
-        Option<Arc<SourceProvider>>,
-        Option<Arc<SourceProvider>>,
-        Option<Arc<SourceProvider>>,
-    ),
-    String,
-> {
+type ProviderSet = (
+    Arc<SourceProvider>,
+    Option<Arc<SourceProvider>>,
+    Option<Arc<SourceProvider>>,
+    Option<Arc<SourceProvider>>,
+);
+
+fn build_providers(settings: &Settings, http: &Client) -> Result<ProviderSet, String> {
     let jm_provider = if !settings.provider_command.trim().is_empty() {
         Arc::new(SourceProvider::Command(CommandProvider::from_command_str(
             &settings.provider_command,
@@ -330,7 +326,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     );
 
     // Notify pending restart/update completion if recorded before exit.
-    if let Ok(Some(raw)) = db.get_setting("pending_update_notify") {
+    if let Ok(raw) = db.get_setting("pending_update_notify") {
         if !raw.trim().is_empty() {
             let _ = db.set_setting("pending_update_notify", "");
             if let Ok(info_val) = serde_json::from_str::<Value>(&raw) {

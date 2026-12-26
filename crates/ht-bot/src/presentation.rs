@@ -125,7 +125,7 @@ pub fn describe_task(task: &TaskRow, channel_id: &str) -> String {
         format!("🆔 漫画 ID：<code>{}</code>", html_escape(&disp_id)),
         format!("📊 状态：{status_str}"),
     ];
-    if let Some(ref node) = task
+    if let Some(node) = task
         .assigned_node_name
         .as_ref()
         .or(task.assigned_node_id.as_ref())

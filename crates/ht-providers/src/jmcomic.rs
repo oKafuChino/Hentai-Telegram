@@ -234,7 +234,7 @@ pub fn make_token_headers(ts: u64, secret: &str) -> (String, String) {
 
 /// Decrypt AES-256-ECB ciphertext with PKCS7 padding.
 pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, JobError> {
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return Err(JobError::job("JM_DECRYPT", "JMComic 密文长度无效", false));
     }
     let cipher = Aes256::new(GenericArray::from_slice(key));
@@ -1400,7 +1400,7 @@ mod tests {
             writer.flush().unwrap();
         }
 
-        let ext = crate::providers::detect_image_ext(&part_path, 1024 * 1024, 1000).unwrap();
+        let ext = crate::detect_image_ext(&part_path, 1024 * 1024, 1000).unwrap();
         assert_eq!(ext, ".jpg");
 
         let gray = GrayImage::from_fn(2, 6, |_x, y| image::Luma([y as u8]));
