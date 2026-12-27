@@ -30,8 +30,9 @@ _maybe_wrap_main() {
 
 if [ "$(id -u)" = "0" ]; then
     mkdir -p /app-data /storage
-    chown -R "${PUID}:${PGID}" /app-data /storage 2>/dev/null || true
-    chmod -R u+rwX /app-data /storage 2>/dev/null || true
+    find -P /app-data /storage ! -type l \( ! -user "$PUID" -o ! -group "$PGID" \) -exec chown -h "${PUID}:${PGID}" -- {} +
+    find -P /app-data /storage ! -type l -type d ! -perm -u=rwx -exec chmod u+rwx -- {} +
+    find -P /app-data /storage ! -type l -type f ! -perm -u=rw -exec chmod u+rw -- {} +
 
     if _maybe_wrap_main "$1"; then
         set -- master-rs "$@"

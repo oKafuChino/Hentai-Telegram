@@ -109,6 +109,31 @@ impl WorkerContext {
                     continue;
                 }
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == "worker_raw" {
+                    // Preserve active raw offload staging; only prune entries older than 1 hour.
+                    if let Ok(raw_entries) = std::fs::read_dir(&p) {
+                        let now = std::time::SystemTime::now();
+                        for sub in raw_entries.flatten() {
+                            let sp = sub.path();
+                            if let Ok(sm) = std::fs::symlink_metadata(&sp) {
+                                if !sm.file_type().is_symlink()
+                                    && sm
+                                        .modified()
+                                        .ok()
+                                        .and_then(|m| now.duration_since(m).ok())
+                                        .is_some_and(|age| age.as_secs() > 3600)
+                                {
+                                    if sm.is_dir() {
+                                        let _ = std::fs::remove_dir_all(&sp);
+                                    } else if sm.is_file() {
+                                        let _ = std::fs::remove_file(&sp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let status = self.db.get_task(name).ok().flatten().map(|t| t.status);
                 if status.is_none()
                     || matches!(
@@ -483,23 +508,34 @@ impl WorkerContext {
                 join_set.spawn(async move {
                     let _permit = sem.acquire().await.map_err(|_| JobError::cancelled())?;
                     let part = stage.join(format!("{:06}.part", p_clone.number));
-                    let segs = prov.download_page(&p_clone, &part, max_b).await?;
+                    let segs = match prov.download_page(&p_clone, &part, max_b).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&part).await;
+                            return Err(e);
+                        }
+                    };
                     let part_for_sniff = part.clone();
-                    let ext = tokio::task::spawn_blocking(move || {
+                    let ext = match tokio::task::spawn_blocking(move || {
                         detect_image_ext(&part_for_sniff, max_b, max_px)
                     })
                     .await
-                    .map_err(|e| JobError::job("INTERNAL", format!("图片检测任务异常: {e}"), true))??;
-                    let final_path = stage.join(format!("{:06}{ext}", p_clone.number));
-                    tokio::fs::rename(&part, &final_path).await.map_err(|e| {
-                        let _ = std::fs::remove_file(&part);
-                        JobError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
-                    })?;
+                    .map_err(|e| JobError::job("INTERNAL", format!("图片检测任务异常: {e}"), true))?
+                    {
+                        Ok(e) => e,
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&part).await;
+                            return Err(e);
+                        }
+                    };
+                    // Persist `.segs` BEFORE committing the image filename so a crash or ENOSPC
+                    // can never leave a raw scrambled image staged without descramble metadata.
+                    let segs_file = stage.join(format!("{:06}.segs", p_clone.number));
                     if segs > 0 {
-                        let segs_file = stage.join(format!("{:06}.segs", p_clone.number));
                         tokio::fs::write(&segs_file, segs.to_string())
                             .await
                             .map_err(|e| {
+                                let _ = std::fs::remove_file(&part);
                                 JobError::job(
                                     "FILESYSTEM",
                                     format!("写入反混淆元数据失败: {e}"),
@@ -507,6 +543,14 @@ impl WorkerContext {
                                 )
                             })?;
                     }
+                    let final_path = stage.join(format!("{:06}{ext}", p_clone.number));
+                    tokio::fs::rename(&part, &final_path).await.map_err(|e| {
+                        let _ = std::fs::remove_file(&part);
+                        if segs > 0 {
+                            let _ = std::fs::remove_file(&segs_file);
+                        }
+                        JobError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
+                    })?;
                     Ok::<(u32, usize), JobError>((p_clone.number, segs))
                 });
             }
@@ -773,13 +817,19 @@ impl WorkerContext {
             .collect();
 
         let mut manga_out = manga.clone();
-        if ch_refs.len() > 1
-            && manga
-                .index_url
+        let db_index_url = self
+            .db
+            .get_manga_with_details(&manga.source, &manga.source_id)
+            .ok()
+            .flatten()
+            .and_then(|d| d.manga.index_url);
+        if ch_refs.len() > 1 {
+            if let Some(existing_idx) = db_index_url
                 .as_deref()
                 .filter(|u| ht_telegraph::is_valid_telegraph_url(u).is_some())
-                .is_none()
-        {
+            {
+                manga_out.index_url = Some(existing_idx.to_string());
+            } else {
             let _ = self.db.update_task(
                 task_id,
                 TaskPatch {
@@ -814,6 +864,7 @@ impl WorkerContext {
                 },
             )?;
             manga_out.index_url = Some(index_url);
+            }
         }
 
         let delay = self.settings.telegraph_publish_delay.max(0.0);

@@ -306,15 +306,10 @@ async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
-        let rem = max_bytes.saturating_sub(out.len());
-        if rem == 0 {
-            break;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("SIZE_LIMIT: response body exceeds limit".to_string());
         }
-        let take = chunk.len().min(rem);
-        out.extend_from_slice(&chunk[..take]);
-        if out.len() >= max_bytes {
-            break;
-        }
+        out.extend_from_slice(&chunk);
     }
     Ok(out)
 }
@@ -423,9 +418,6 @@ async fn get_safe_with_redirects(
 }
 
 pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
-    if !is_safe_warm_url(page_url).await {
-        return false;
-    }
     let mut page_ok = false;
     let mut og_image: Option<String> = None;
     let mut html_text = String::new();
@@ -454,9 +446,6 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
     }
 
     async fn fetch_img(http: &Client, url: &str, retries: usize) -> bool {
-        if !is_safe_warm_url(url).await {
-            return false;
-        }
         for attempt in 0..=retries {
             if let Some(resp) = get_safe_with_redirects(http, url, 4).await {
                 let status = resp.status().as_u16();
@@ -466,11 +455,10 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let drained = drain_bounded(resp, 8 * 1024 * 1024).await;
-                if status == 200 && drained && (ct.is_empty() || ct.starts_with("image/")) {
-                    return true;
+                if status != 200 || !(ct.is_empty() || ct.starts_with("image/")) {
+                    return false;
                 }
-                return false;
+                return drain_bounded(resp, 8 * 1024 * 1024).await;
             }
             if attempt < retries {
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -751,10 +739,19 @@ impl TelegraphClient {
         version: Option<&str>,
         s3_key: Option<&str>,
     ) -> Result<String, JobError> {
-        if !image_path.is_file() {
+        let img_meta = tokio::fs::symlink_metadata(image_path)
+            .await
+            .map_err(|_| {
+                JobError::job(
+                    "TELEGRAPH_ERROR",
+                    format!("图片不存在: {}", image_path.display()),
+                    false,
+                )
+            })?;
+        if img_meta.file_type().is_symlink() || !img_meta.is_file() {
             return Err(JobError::job(
                 "TELEGRAPH_ERROR",
-                format!("图片不存在: {}", image_path.display()),
+                format!("拒绝上传非法图片路径: {}", image_path.display()),
                 false,
             ));
         }
@@ -992,7 +989,7 @@ impl TelegraphClient {
             Ok(true) => Ok(page_url),
             Ok(false) => {
                 warn!(url = %page_url, title = %final_title, "telegraph_title_replace_failed");
-                let _ = self.delete_pages(&[page_url]).await;
+                let _ = self.delete_pages(&[page_path]).await;
                 Err(JobError::job(
                     "TELEGRAPH_ERROR",
                     "Telegraph 更新页面内容失败",
@@ -1001,7 +998,9 @@ impl TelegraphClient {
             }
             Err(e) => {
                 warn!(url = %page_url, error = %e, "telegraph_edit_after_create_failed");
-                let _ = self.delete_pages(&[page_url]).await;
+                if !e.to_string().to_ascii_uppercase().contains("FLOOD_WAIT") {
+                    let _ = self.delete_pages(&[page_path]).await;
+                }
                 Err(e)
             }
         }
@@ -1094,7 +1093,7 @@ impl TelegraphClient {
         for u in urls {
             match self.delete_page(u).await {
                 Ok(true) => count += 1,
-                Ok(false) => {}
+                Ok(false) => warn!(url = %u, "delete_telegraph_page_skipped_or_failed"),
                 Err(e) => warn!(url = %u, error = %e, "delete_telegraph_page_failed"),
             }
         }
@@ -1169,8 +1168,10 @@ impl TelegraphClient {
                     page_paths.push(path);
                 }
                 Err(e) => {
-                    if !page_urls.is_empty() {
-                        let _ = self.delete_pages(&page_urls).await;
+                    if !page_paths.is_empty()
+                        && !e.to_string().to_ascii_uppercase().contains("FLOOD_WAIT")
+                    {
+                        let _ = self.delete_pages(&page_paths).await;
                     }
                     return Err(e);
                 }
@@ -1226,7 +1227,7 @@ impl TelegraphClient {
             {
                 Ok(true) => {}
                 Ok(false) => {
-                    let _ = self.delete_pages(&page_urls).await;
+                    let _ = self.delete_pages(&page_paths).await;
                     return Err(JobError::job(
                         "TELEGRAPH_ERROR",
                         format!("Telegraph 写入第 {} 卷内容失败", idx + 1),
@@ -1234,7 +1235,9 @@ impl TelegraphClient {
                     ));
                 }
                 Err(e) => {
-                    let _ = self.delete_pages(&page_urls).await;
+                    if !e.to_string().to_ascii_uppercase().contains("FLOOD_WAIT") {
+                        let _ = self.delete_pages(&page_paths).await;
+                    }
                     return Err(e);
                 }
             }
@@ -1288,6 +1291,13 @@ impl TelegraphClient {
                 })
             })
             .collect();
+        if items.is_empty() {
+            return Err(JobError::job(
+                "TELEGRAPH_ERROR",
+                "没有有效的 HTTP(S) 章节链接可生成目录",
+                false,
+            ));
+        }
 
         let nodes = json!([
             { "tag": "h3", "children": [manga_title] },

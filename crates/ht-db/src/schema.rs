@@ -264,5 +264,21 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit();
     }
+
+    if version < 26 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS tasks_created_desc ON tasks(created_at DESC);
+             CREATE INDEX IF NOT EXISTS tasks_active_created_desc ON tasks(created_at DESC)
+                 WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED');
+             CREATE INDEX IF NOT EXISTS batches_created_desc ON batches(created_at DESC);
+             CREATE INDEX IF NOT EXISTS nodes_token_hash_idx ON nodes(token_hash)
+                 WHERE role='worker' AND token_hash IS NOT NULL;
+             PRAGMA user_version = 26;
+             COMMIT;",
+        )?;
+        tx.commit();
+    }
     Ok(())
 }

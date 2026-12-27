@@ -80,18 +80,35 @@ async fn serve_spa_path(state: State<AppState>, rel: String) -> Response {
     if rel.starts_with("api/") {
         return json_err("接口不存在", StatusCode::NOT_FOUND, "NOT_FOUND");
     }
-    if rel.contains('\0') {
+    if rel.contains('\0')
+        || std::path::Path::new(&rel).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let root =
-        std::fs::canonicalize(&state.static_dir).unwrap_or_else(|_| state.static_dir.clone());
+    let root = tokio::fs::canonicalize(&state.static_dir)
+        .await
+        .unwrap_or_else(|_| state.static_dir.clone());
     if !rel.is_empty() {
         let candidate = root.join(&rel);
-        if let Ok(canon) = std::fs::canonicalize(&candidate) {
-            if canon.starts_with(&root) && canon.is_file() {
+        if let Ok(canon) = tokio::fs::canonicalize(&candidate).await {
+            if canon.starts_with(&root)
+                && tokio::fs::metadata(&canon)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+            {
                 if let Ok(bytes) = tokio::fs::read(&canon).await {
                     let mime = guess_mime(&canon);
-                    let cache = if rel.starts_with("assets/") {
+                    let is_asset = canon
+                        .strip_prefix(&root)
+                        .is_ok_and(|p| p.starts_with("assets"));
+                    let cache = if is_asset {
                         "public, max-age=31536000, immutable"
                     } else {
                         "no-cache"
@@ -143,7 +160,7 @@ async fn serve_local_media(state: State<AppState>, Path(key): Path<String>) -> R
     let cfg = storage.config();
     let allow_public = storage.is_local_enabled()
         && (cfg.primary == ht_storage::StorageTarget::Local
-            || !state.settings.local_storage_public_url.trim().is_empty());
+            || storage.local().is_some_and(|l| l.has_public_url()));
     if !allow_public {
         return StatusCode::NOT_FOUND.into_response();
     }

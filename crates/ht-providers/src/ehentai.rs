@@ -180,7 +180,7 @@ pub fn extract_exhentai_cookie(raw_header: &str) -> Option<String> {
             && !v.is_empty()
             && !v
                 .bytes()
-                .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == b';')
+                .any(|b| b.is_ascii_whitespace() || !(0x20..0x7f).contains(&b) || b == b';')
         {
             map.entry(k).or_insert_with(|| v.to_string());
         }
@@ -210,7 +210,8 @@ fn validate_media_url(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(port) = parsed.port() {
-        if port != 443 && !host.ends_with(".hath.network") {
+        let hath_ok = host.ends_with(".hath.network") && port >= 1024;
+        if port != 443 && !hath_ok {
             return None;
         }
     }

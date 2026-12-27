@@ -276,7 +276,7 @@ impl MasterClient {
             self.base_url
         );
 
-        for attempt in 0..3 {
+        for attempt in 0..5 {
             if cancel.load(Ordering::SeqCst) {
                 return Err(AgentError::Cancelled);
             }
@@ -306,6 +306,11 @@ impl MasterClient {
             match resp {
                 Ok(r) => {
                     let status = r.status();
+                    let retry_after_secs = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok());
                     let text = read_text_bounded(r, MAX_API_RESP_BYTES)
                         .await
                         .unwrap_or_default();
@@ -346,8 +351,11 @@ impl MasterClient {
                         .and_then(|e| e.error)
                         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
                     let retryable = status.is_server_error() || status.as_u16() == 429;
-                    if retryable && attempt < 2 {
-                        tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                    if retryable && attempt < 4 {
+                        let wait = retry_after_secs
+                            .unwrap_or(1 + attempt as u64)
+                            .clamp(1, 30);
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
                         continue;
                     }
                     return Err(AgentError::job(
@@ -357,7 +365,7 @@ impl MasterClient {
                     ));
                 }
                 Err(e) => {
-                    if attempt < 2 {
+                    if attempt < 4 {
                         tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
                         continue;
                     }

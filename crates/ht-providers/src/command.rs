@@ -82,7 +82,19 @@ fn env_allowed(key: &str) -> bool {
     {
         return false;
     }
-    ALLOWED_ENV_EXACT.contains(&up.as_str()) || up.starts_with("JM_")
+    ALLOWED_ENV_EXACT.contains(&up.as_str())
+        || up.starts_with("JM_")
+        || (cfg!(windows)
+            && matches!(
+                up.as_str(),
+                "SYSTEMROOT"
+                    | "WINDIR"
+                    | "COMSPEC"
+                    | "PATHEXT"
+                    | "USERPROFILE"
+                    | "APPDATA"
+                    | "LOCALAPPDATA"
+            ))
 }
 
 struct ProcessGroupGuard {

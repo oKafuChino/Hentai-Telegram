@@ -26,6 +26,16 @@ pub async fn install_script() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn worker_err(e: JobError) -> Response {
+    match e {
+        JobError::LeaseConflict(m) => json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT"),
+        other if matches!(other.code(), "DB_ERROR" | "DB_LOCK") => {
+            json_err(other.to_string(), StatusCode::INTERNAL_SERVER_ERROR, other.code())
+        }
+        other => json_err(other.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
+}
+
 pub async fn heartbeat(
     State(state): State<AppState>,
     Extension(node): Extension<NodeRow>,
@@ -73,7 +83,7 @@ pub async fn heartbeat(
             }),
             StatusCode::OK,
         ),
-        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        Err(e) => worker_err(e),
     }
 }
 
@@ -94,7 +104,11 @@ pub async fn claim_task(
     if caps.is_some() || val.get("meta").map(|m| m.is_object()).unwrap_or(false) {
         let _ = state.db.record_node_heartbeat(
             &node.id,
-            "ONLINE",
+            if node.status == "DEGRADED" {
+                "DEGRADED"
+            } else {
+                "ONLINE"
+            },
             caps.as_deref(),
             val.get("meta").filter(|m| m.is_object()),
             None,
@@ -217,8 +231,7 @@ pub async fn task_progress(
             serde_json::to_value(res).unwrap_or(json!({})),
             StatusCode::OK,
         ),
-        Err(JobError::LeaseConflict(m)) => json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT"),
-        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        Err(e) => worker_err(e),
     }
 }
 
@@ -237,11 +250,19 @@ fn validate_image_urls_field(val: &Value) -> Result<Value, &'static str> {
     if urls.is_empty() || urls.len() > 5000 {
         return Err("image_urls 数量无效");
     }
-    if !urls
-        .iter()
-        .all(|u| u.starts_with("http://") || u.starts_with("https://"))
-    {
-        return Err("image_urls 必须是 HTTP(S) 链接");
+    let all_ok = urls.iter().all(|u| {
+        if u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return false;
+        }
+        url::Url::parse(u).is_ok_and(|p| {
+            matches!(p.scheme(), "http" | "https")
+                && p.host_str().is_some()
+                && p.username().is_empty()
+                && p.password().is_none()
+        })
+    });
+    if !all_ok {
+        return Err("image_urls 必须是有效的 HTTP(S) 链接");
     }
     serde_json::to_value(&urls).map_err(|_| "image_urls 序列化失败")
 }
@@ -284,8 +305,7 @@ pub async fn chapter_checkpoint(
             serde_json::to_value(res).unwrap_or(json!({})),
             StatusCode::OK,
         ),
-        Err(JobError::LeaseConflict(m)) => json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT"),
-        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        Err(e) => worker_err(e),
     }
 }
 
@@ -357,8 +377,7 @@ pub async fn complete_task(
             json!({ "task_id": task.id, "status": task.status }),
             StatusCode::OK,
         ),
-        Err(JobError::LeaseConflict(m)) => json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT"),
-        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        Err(e) => worker_err(e),
     }
 }
 
@@ -411,8 +430,7 @@ pub async fn fail_task(
             json!({ "task_id": task.id, "status": task.status }),
             StatusCode::OK,
         ),
-        Err(JobError::LeaseConflict(m)) => json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT"),
-        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        Err(e) => worker_err(e),
     }
 }
 
@@ -455,11 +473,11 @@ pub async fn presign_upload(
         .trim();
     let task = match state.db.verify_task_lease(task_id, &node.id, lease_token) {
         Ok(t) => t,
-        Err(JobError::LeaseConflict(m)) => {
-            return json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT")
-        }
-        Err(e) => return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        Err(e) => return worker_err(e),
     };
+    if task.cancel_requested {
+        return json_err("任务已请求取消", StatusCode::CONFLICT, "LEASE_CONFLICT");
+    }
 
     let snap: Value = serde_json::from_str(&task.snapshot).unwrap_or_default();
     let source = snap
@@ -636,10 +654,7 @@ pub async fn upload_raw_page(
 
     let task = match state.db.verify_task_lease(&task_id, &node.id, &lease_token) {
         Ok(t) => t,
-        Err(JobError::LeaseConflict(m)) => {
-            return json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT")
-        }
-        Err(e) => return json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+        Err(e) => return worker_err(e),
     };
     if task.cancel_requested {
         return json_err("任务已请求取消", StatusCode::CONFLICT, "LEASE_CONFLICT");
@@ -682,25 +697,6 @@ pub async fn upload_raw_page(
             );
         }
     }
-
-    let _permit = match state.raw_upload_sem.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::TOO_MANY_REQUESTS)
-                .header(header::RETRY_AFTER, "2")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_string(&json!({
-                        "ok": false,
-                        "code": "BUSY",
-                        "error": "宿主机图片处理队列繁忙，请稍后重试"
-                    }))
-                    .unwrap_or_default(),
-                ))
-                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
-        }
-    };
 
     let snap: Value = serde_json::from_str(&task.snapshot).unwrap_or_default();
     let source = snap
@@ -754,8 +750,9 @@ pub async fn upload_raw_page(
             "FILESYSTEM",
         );
     }
-    let _cleanup = TempDirGuard(job_dir.clone());
+    let cleanup = TempDirGuard(job_dir.clone());
 
+    let max_bytes = state.settings.max_page_bytes;
     let stem = format!("{page_number:06}");
     let part_path = job_dir.join(format!("{stem}.part"));
     let mut file = match tokio::fs::File::create(&part_path).await {
@@ -822,18 +819,42 @@ pub async fn upload_raw_page(
     }
     drop(file);
 
+    // Narrow the CPU/RAM semaphore strictly to image decode/encode, and move both
+    // the permit and TempDirGuard into spawn_blocking so a client disconnect cannot
+    // delete job_dir or release the permit while image processing is still running.
+    let permit = match state.raw_upload_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "2")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "code": "BUSY",
+                        "error": "宿主机图片处理队列繁忙，请稍后重试"
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
+    };
+
     let policy = state.settings.image_policy();
     let max_pixels = policy.max_pixels;
     let dir_for_proc = job_dir.clone();
     let stem_for_proc = stem.clone();
-    let processed = match tokio::task::spawn_blocking(move || {
+    let (processed, _cleanup) = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let guard = cleanup;
         let ext = detect_image_ext(&part_path, max_bytes, max_pixels)?;
         let img_path = dir_for_proc.join(format!("{stem_for_proc}{ext}"));
         std::fs::rename(&part_path, &img_path).map_err(|e| {
             let _ = std::fs::remove_file(&part_path);
             JobError::job("FILESYSTEM", format!("保存原始图片失败: {e}"), false)
         })?;
-        optimize_and_slice_page(
+        let files = optimize_and_slice_page(
             &img_path,
             &dir_for_proc,
             &stem_for_proc,
@@ -845,7 +866,8 @@ pub async fn upload_raw_page(
             } else {
                 None
             },
-        )
+        )?;
+        Ok::<_, JobError>((files, guard))
     })
     .await
     {

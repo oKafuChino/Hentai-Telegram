@@ -71,7 +71,16 @@ fn serialize_batch(batch: &BatchRow, state: &AppState) -> Value {
         .filter_map(|it| it.get("task_id").and_then(|v| v.as_str()).map(String::from))
         .collect();
     let tasks = state.db.get_tasks_by_ids(&task_ids).unwrap_or_default();
-    let ch_id = state.settings.telegram_channel_id.trim();
+    serialize_batch_with_tasks(batch, &items, &tasks, &state.settings.telegram_channel_id)
+}
+
+fn serialize_batch_with_tasks(
+    batch: &BatchRow,
+    items: &[Value],
+    tasks: &std::collections::BTreeMap<String, ht_db::TaskRow>,
+    ch_id_raw: &str,
+) -> Value {
+    let ch_id = ch_id_raw.trim();
 
     let (mut pending, mut queued, mut skipped, mut sub_failed) = (0usize, 0, 0, 0);
     let (mut completed, mut active, mut failed, mut cancelled) = (0usize, 0, 0, 0);
@@ -217,12 +226,31 @@ pub async fn get_overview(State(state): State<AppState>) -> Response {
 }
 
 pub async fn preview_batch(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let raw_src = body
-        .get("gallery_source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+    let text = match body.get("text") {
+        Some(Value::String(s)) => s.as_str(),
+        None | Some(Value::Null) => "",
+        Some(_) => {
+            return json_err("text 必须是字符串", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+        }
+    };
+    let force_opt = match body.get("force") {
+        Some(Value::Bool(b)) => *b,
+        None | Some(Value::Null) => false,
+        Some(_) => {
+            return json_err("force 必须是布尔值", StatusCode::BAD_REQUEST, "BAD_REQUEST")
+        }
+    };
+    let raw_src = match body.get("gallery_source") {
+        Some(Value::String(s)) => s.trim(),
+        None | Some(Value::Null) => "",
+        Some(_) => {
+            return json_err(
+                "gallery_source 必须是字符串",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
     let gallery_source = if raw_src.is_empty() {
         None
     } else {
@@ -239,13 +267,38 @@ pub async fn preview_batch(State(state): State<AppState>, Json(body): Json<Value
         }
     };
     let (items, global_force) = parse_batch_lines(text);
+    let eff_global = force_opt || global_force;
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    let (mut valid_cnt, mut dup_cnt, mut inv_cnt) = (0usize, 0, 0);
+    let mut resolved = Vec::with_capacity(items.len().min(MAX_BATCH_ITEMS));
+    let mut lookup_pairs: Vec<(String, String)> = Vec::new();
+    let mut lookup_seen = HashSet::new();
 
-    for (idx, (raw_ref, line_force)) in items.iter().take(MAX_BATCH_ITEMS).enumerate() {
-        let eff_force = global_force || *line_force;
+    for (raw_ref, line_force) in items.iter().take(MAX_BATCH_ITEMS) {
+        let eff_force = eff_global || *line_force;
         match resolve_submission_reference(raw_ref, gallery_source, &state.service.domains) {
+            Err(e) => {
+                resolved.push((raw_ref.as_str(), eff_force, Err(e), false));
+            }
+            Ok((src, sid, canon)) => {
+                let key = (src.clone(), sid.clone());
+                let is_dup = !seen.insert(key.clone());
+                if !is_dup && lookup_seen.insert(key.clone()) {
+                    lookup_pairs.push(key);
+                }
+                resolved.push((raw_ref.as_str(), eff_force, Ok((src, sid, canon)), is_dup));
+            }
+        }
+    }
+
+    let status_map = state
+        .db
+        .latest_task_statuses(&lookup_pairs)
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(resolved.len());
+    let (mut valid_cnt, mut dup_cnt, mut inv_cnt) = (0usize, 0, 0);
+    for (idx, (raw_ref, eff_force, res, is_dup)) in resolved.into_iter().enumerate() {
+        match res {
             Err(e) => {
                 inv_cnt += 1;
                 out.push(json!({
@@ -257,22 +310,19 @@ pub async fn preview_batch(State(state): State<AppState>, Json(body): Json<Value
                 }));
             }
             Ok((src, sid, canon)) => {
-                let key = (src.clone(), sid.clone());
-                let is_dup = seen.contains(&key);
-                if is_dup && !eff_force {
+                if is_dup {
                     dup_cnt += 1;
                 } else {
                     valid_cnt += 1;
-                    seen.insert(key);
                 }
-                let existing_status = state
-                    .db
-                    .get_manga_with_details(&src, &sid)
-                    .ok()
-                    .flatten()
-                    .and_then(|m| m.tasks.first().map(|t| t.status.clone()));
-                let reason = if is_dup && !eff_force {
-                    "批内重复（未启用 force 将跳过）"
+                let existing_status = status_map.get(&(src.clone(), sid.clone())).cloned();
+                let is_active = existing_status.as_deref().is_some_and(|s| {
+                    !matches!(s, "COMPLETED" | "FAILED" | "CANCELLED")
+                });
+                let reason = if is_dup {
+                    "批内重复，将跳过"
+                } else if is_active {
+                    "已有进行中任务，将跳过"
                 } else if existing_status.as_deref() == Some("COMPLETED") && !eff_force {
                     "已在库中（未启用 force 将跳过）"
                 } else {
@@ -293,7 +343,7 @@ pub async fn preview_batch(State(state): State<AppState>, Json(body): Json<Value
             "total": items.len(),
             "exceeds_limit": items.len() > MAX_BATCH_ITEMS,
             "max_items": MAX_BATCH_ITEMS,
-            "global_force": global_force,
+            "global_force": eff_global,
             "valid_count": valid_cnt,
             "duplicate_count": dup_cnt,
             "invalid_count": inv_cnt,
@@ -571,7 +621,31 @@ pub async fn list_batches(
         .list_batches(active_only, page_size, (page - 1) * page_size)
     {
         Ok((rows, total)) => {
-            let items: Vec<Value> = rows.iter().map(|b| serialize_batch(b, &state)).collect();
+            let parsed_rows: Vec<Vec<Value>> = rows
+                .iter()
+                .map(|b| serde_json::from_str(&b.items).unwrap_or_default())
+                .collect();
+            let all_task_ids: Vec<String> = parsed_rows
+                .iter()
+                .flat_map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|it| it.get("task_id").and_then(|v| v.as_str()).map(String::from))
+                })
+                .collect();
+            let tasks = state.db.get_tasks_by_ids(&all_task_ids).unwrap_or_default();
+            let items: Vec<Value> = rows
+                .iter()
+                .zip(parsed_rows.iter())
+                .map(|(b, parsed)| {
+                    serialize_batch_with_tasks(
+                        b,
+                        parsed,
+                        &tasks,
+                        &state.settings.telegram_channel_id,
+                    )
+                })
+                .collect();
             let total_pages = if total > 0 {
                 (total + page_size - 1) / page_size
             } else {
@@ -927,10 +1001,18 @@ pub async fn get_logs(State(state): State<AppState>, Query(q): Query<LogsQuery>)
     let filtered: Vec<String> = all
         .into_iter()
         .filter(|line| {
-            level.is_empty()
-                || level == "ALL"
-                || line.contains(&format!("\"level\":\"{level}\""))
-                || line.contains(&format!(" {level} "))
+            if level.is_empty() || level == "ALL" {
+                return true;
+            }
+            if level == "WARNING" || level == "WARN" {
+                line.contains("\"level\":\"WARN\"")
+                    || line.contains("\"level\":\"WARNING\"")
+                    || line.contains(" WARN ")
+                    || line.contains(" WARNING ")
+            } else {
+                line.contains(&format!("\"level\":\"{level}\""))
+                    || line.contains(&format!(" {level} "))
+            }
         })
         .filter(|line| keyword.is_empty() || line.to_ascii_lowercase().contains(&keyword))
         .collect();
@@ -1456,7 +1538,11 @@ fn storage_status_payload(state: &AppState) -> Value {
 }
 
 pub async fn get_storage(State(state): State<AppState>) -> Response {
-    json_ok(storage_status_payload(&state), StatusCode::OK)
+    let st = state.clone();
+    let payload = tokio::task::spawn_blocking(move || storage_status_payload(&st))
+        .await
+        .unwrap_or_else(|_| json!({}));
+    json_ok(payload, StatusCode::OK)
 }
 
 pub async fn scan_storage(State(state): State<AppState>, body: Option<Json<Value>>) -> Response {

@@ -113,7 +113,7 @@ pub async fn upload_presigned_s3(
                 if attempt == 2 {
                     return Err(JobError::job(
                         "UPLOAD_ERROR",
-                        format!("预签名直传连接失败: {e}"),
+                        format!("预签名直传连接失败: {}", e.without_url()),
                         true,
                     ));
                 }

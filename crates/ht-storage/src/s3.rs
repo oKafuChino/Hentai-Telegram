@@ -362,7 +362,13 @@ impl S3Client {
             .headers(headers)
             .send()
             .await
-            .map_err(|e| JobError::job("S3_ERROR", format!("连接存储桶失败: {e}"), true))?;
+            .map_err(|e| {
+                JobError::job(
+                    "S3_ERROR",
+                    format!("连接存储桶失败: {}", e.without_url()),
+                    true,
+                )
+            })?;
         if !resp.status().is_success() {
             return Err(JobError::job(
                 "S3_ERROR",
@@ -607,10 +613,11 @@ impl S3Client {
                 .await
                 .map_err(|e| JobError::job("S3_ERROR", format!("列出对象失败: {e}"), true))?;
             if !resp.status().is_success() {
+                let status = resp.status();
                 let _ = read_text_bounded(resp, MAX_ERROR_BODY_BYTES).await;
                 return Err(JobError::job(
                     "S3_ERROR",
-                    format!("列出对象失败 HTTP {}", resp.status()),
+                    format!("列出对象失败 HTTP {status}"),
                     true,
                 ));
             }

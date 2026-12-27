@@ -396,10 +396,10 @@ impl Db {
         let candidate_bytes = candidate_hash.as_bytes();
         self.with_conn(|db| {
             let mut stmt = db
-                .prepare("SELECT * FROM nodes WHERE role='worker' AND token_hash IS NOT NULL")
+                .prepare("SELECT * FROM nodes WHERE role='worker' AND token_hash=?")
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map([], row_to_node)
+                .query_map([&candidate_hash], row_to_node)
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;

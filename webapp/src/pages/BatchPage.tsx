@@ -25,6 +25,15 @@ export function BatchPage({
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [loadingList, setLoadingList] = useState(true);
   const reqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hasRunning =
     subTab === "tasks"
@@ -37,19 +46,19 @@ export function BatchPage({
     try {
       if (subTab === "tasks") {
         const res = await api.listTasks(false, 50);
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         setTasks(res);
       } else {
         const res = await api.listBatches(subTab, 1, 20);
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         setBatches(res.items);
       }
     } catch (err) {
-      if (reqId === reqIdRef.current && !silent) {
+      if (mountedRef.current && reqId === reqIdRef.current && !silent) {
         onToast(err instanceof Error ? err.message : "加载任务列表失败");
       }
     } finally {
-      if (reqId === reqIdRef.current) setLoadingList(false);
+      if (mountedRef.current && reqId === reqIdRef.current) setLoadingList(false);
     }
   };
 
@@ -67,6 +76,7 @@ export function BatchPage({
   }, [subTab, hasRunning]);
 
   const handlePreview = async () => {
+    const reqId = ++previewReqIdRef.current;
     if (!rawText.trim()) {
       setPreview(null);
       return;
@@ -75,11 +85,16 @@ export function BatchPage({
     setPreviewing(true);
     try {
       const res = await api.previewBatch(rawText, gallerySource);
+      if (!mountedRef.current || reqId !== previewReqIdRef.current) return;
       setPreview(res);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "预检解析失败");
+      if (mountedRef.current && reqId === previewReqIdRef.current) {
+        onToast(err instanceof Error ? err.message : "预检解析失败");
+      }
     } finally {
-      setPreviewing(false);
+      if (mountedRef.current && reqId === previewReqIdRef.current) {
+        setPreviewing(false);
+      }
     }
   };
 

@@ -81,18 +81,51 @@ if [[ -L "$REQ_FILE" || ! -f "$REQ_FILE" ]]; then
 fi
 
 FORCE_FLAG=""
-if python3 - "$REQ_FILE" <<'PY' 2>/dev/null
-import json, os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-with os.fdopen(fd, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
-sys.exit(0 if isinstance(data, dict) and data.get("force") else 1)
+REQ_STATUS="$(python3 - "$REQ_FILE" "$RUN_FILE" <<'PY'
+import json, os, stat, sys
+
+req_path, run_path = sys.argv[1], sys.argv[2]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(req_path, flags)
+except OSError:
+    print("skip")
+    raise SystemExit(0)
+
+force = False
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print("skip")
+        raise SystemExit(0)
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        fd = -1
+        raw = fh.read(4096)
+    data = json.loads(raw)
+    if isinstance(data, dict) and data.get("force") is True:
+        force = True
+except Exception:
+    force = False
+finally:
+    if fd >= 0:
+        os.close(fd)
+
+if os.path.isdir(run_path) and not os.path.islink(run_path):
+    print("dir_conflict")
+    raise SystemExit(1)
+
+os.replace(req_path, run_path)
+print("force" if force else "normal")
 PY
-then
+)" || exit 1
+
+if [[ "$REQ_STATUS" == "skip" ]]; then
+  exit 0
+fi
+if [[ "$REQ_STATUS" == "force" ]]; then
   FORCE_FLAG="--force"
 fi
 
-mv -f "$REQ_FILE" "$RUN_FILE"
 write_file_atomic "$READY_FILE" "" 0644
 
 LOG_FILE="$(mktemp)"

@@ -228,8 +228,8 @@ impl NHentaiProvider {
         let tags_arr = gallery
             .get("tags")
             .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let artists: Vec<String> = tags_arr
             .iter()
             .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("artist"))

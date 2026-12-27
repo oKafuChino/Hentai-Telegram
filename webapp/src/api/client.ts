@@ -41,7 +41,20 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set("Content-Type", "application/json");
   }
 
-  const resp = await fetch(path, { ...init, headers });
+  const controller = new AbortController();
+  const timeoutMs = init.method === "POST" || init.method === "PATCH" ? 45000 : 25000;
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let resp: Response;
+  try {
+    resp = await fetch(path, { ...init, headers, signal: init.signal ?? controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError("请求超时，请稍后重试", 408, "TIMEOUT");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
   let payload: { ok?: boolean; data?: T; error?: string; code?: string } | null = null;
   try {
     payload = await resp.json();

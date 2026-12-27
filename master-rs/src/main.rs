@@ -294,10 +294,10 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     let syncer = LibrarySyncer::with_multi(storage.clone());
     let _ = syncer.restore_if_empty(&db).await;
 
-    // Clean up stale host updater trigger/status files on startup.
-    for name in ["update.request", "update.running", "update.status"] {
+    // Clean up stale host updater trigger/status files on startup (leave active update.running alone).
+    for name in ["update.request", "update.status"] {
         let p = data_dir.join(name);
-        if p.exists() {
+        if p.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -361,10 +361,21 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
             let _ = db.set_setting("pending_update_notify", "");
             if let Ok(info_val) = serde_json::from_str::<Value>(&raw) {
                 if let Some(chat_id) = info_val.get("chat_id").and_then(|v| v.as_i64()) {
-                    let msg = "✅ 主控已重启并恢复运行（master-rs）。";
-                    let _ = tg
-                        .send_message(&json!(chat_id), msg, None, None, None, false)
-                        .await;
+                    let old_c = info_val
+                        .get("old_commit")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let msg = if old_c.is_empty() {
+                        "✅ 主控已重启并恢复运行（master-rs）。".to_string()
+                    } else {
+                        format!("✅ 主控已重启并恢复运行（master-rs，更新前提交: {old_c}）。")
+                    };
+                    if let Err(e) = tg
+                        .send_message(&json!(chat_id), &msg, None, None, None, false)
+                        .await
+                    {
+                        warn!(error = %e, "pending_update_notify_send_failed");
+                    }
                 }
             }
         }
@@ -428,7 +439,10 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         while !hb_cancel.is_cancelled() {
             let now = unix_now();
             hb_atomic.store((now * 1000.0) as i64, Ordering::Relaxed);
-            let _ = tokio::fs::write(&hb_file, format!("{now:.3}\n")).await;
+            let tmp = hb_file.with_extension("tmp");
+            if tokio::fs::write(&tmp, format!("{now:.3}\n")).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp, &hb_file).await;
+            }
             tokio::select! {
                 _ = hb_cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -553,6 +567,9 @@ fn check_health(settings: &Settings) -> Result<(), String> {
         .trim()
         .parse()
         .map_err(|_| "心跳文件时间戳无效".to_string())?;
+    if !ts.is_finite() || ts <= 0.0 {
+        return Err("心跳文件时间戳无效".to_string());
+    }
     let age = (unix_now() - ts).max(0.0);
     if age > 30.0 {
         return Err(format!("心跳已超时 ({age:.1}s > 30s)"));
@@ -635,31 +652,48 @@ async fn main() {
             }
         }
         Commands::CheckStorage => {
-            let local = LocalStore::from_settings(&settings);
-            let local_res = local.verify().await;
-            let cloud_res = match S3Client::from_settings(&settings) {
-                Some(s3) => Some(s3.verify_bucket().await),
+            let local_enabled = settings.storage_local_enabled;
+            let cloud_enabled = settings.storage_cloud_enabled;
+            let local_res = if local_enabled {
+                let local = LocalStore::from_settings(&settings);
+                Some(local.verify().await)
+            } else {
+                None
+            };
+            let cloud_res = if cloud_enabled {
+                S3Client::from_settings(&settings)
+                    .map(|s3| async move { s3.verify_bucket().await })
+            } else {
+                None
+            };
+            let cloud_res = match cloud_res {
+                Some(fut) => Some(fut.await),
                 None => None,
             };
-            let local_ok = local_res.is_ok();
+            let local_ok = local_res.as_ref().map(|r| r.is_ok()).unwrap_or(false);
             let cloud_ok = cloud_res.as_ref().map(|r| r.is_ok()).unwrap_or(false);
+            let overall_ok = match settings.storage_primary.as_str() {
+                "cloud" => cloud_ok,
+                _ => local_ok,
+            };
             let payload = json!({
-                "ok": local_ok || cloud_ok,
+                "ok": overall_ok,
                 "local": match &local_res {
-                    Ok(info) => json!({ "ok": true, "info": info }),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    Some(Ok(info)) => json!({ "ok": true, "info": info }),
+                    Some(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                    None => json!({ "enabled": false }),
                 },
                 "cloud": match &cloud_res {
                     Some(Ok(info)) => json!({ "ok": true, "info": info }),
                     Some(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                    None => json!({ "configured": false }),
+                    None => json!({ "enabled": cloud_enabled, "configured": false }),
                 },
             });
             println!("{}", payload);
-            if local_ok || cloud_ok {
+            if overall_ok {
                 Ok(())
             } else {
-                Err("所有存储后端校验失败".to_string())
+                Err("主存储后端校验失败".to_string())
             }
         }
         Commands::CheckSource { manga_id } => {

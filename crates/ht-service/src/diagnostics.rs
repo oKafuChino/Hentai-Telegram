@@ -39,12 +39,18 @@ impl Diagnostics {
 
         let channel_status = match &self.publisher {
             Some(pub_client) if !pub_client.channel_id.is_empty() => {
-                match pub_client.verify_channel().await {
-                    Ok(info) => html_escape(&format!("正常 ({})", info.title)),
-                    Err(e) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    pub_client.verify_channel(),
+                )
+                .await
+                {
+                    Ok(Ok(info)) => html_escape(&format!("正常 ({})", info.title)),
+                    Ok(Err(e)) => {
                         let safe = redact_secrets(&e.to_string(), &self.secrets, false, Some(300));
                         html_escape(&format!("异常 ({safe})"))
                     }
+                    Err(_) => "异常 (探测超时)".to_string(),
                 }
             }
             _ => "未配置".to_string(),

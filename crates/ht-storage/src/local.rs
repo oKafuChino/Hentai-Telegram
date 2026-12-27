@@ -457,6 +457,47 @@ impl LocalStore {
                 continue;
             }
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name == "worker_raw" {
+                if meta.is_dir() {
+                    if let Ok(raw_entries) = fs::read_dir(&p) {
+                        let now = std::time::SystemTime::now();
+                        for sub in raw_entries.flatten() {
+                            let sp = sub.path();
+                            let Ok(sm) = fs::symlink_metadata(&sp) else {
+                                continue;
+                            };
+                            if sm.file_type().is_symlink() {
+                                continue;
+                            }
+                            let stale = sm
+                                .modified()
+                                .ok()
+                                .and_then(|m| now.duration_since(m).ok())
+                                .is_some_and(|age| age.as_secs() > 3600);
+                            if !stale {
+                                continue;
+                            }
+                            let bytes = if sm.is_dir() {
+                                walk_file_count_and_bytes(&sp).1
+                            } else {
+                                sm.len()
+                            };
+                            let ok = if sm.is_dir() {
+                                fs::remove_dir_all(&sp).is_ok()
+                            } else if sm.is_file() {
+                                fs::remove_file(&sp).is_ok()
+                            } else {
+                                false
+                            };
+                            if ok {
+                                removed_entries += 1;
+                                freed_bytes += bytes;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if active_task_ids.iter().any(|id| id == name) {
                 continue;
             }

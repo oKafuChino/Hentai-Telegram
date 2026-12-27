@@ -50,8 +50,14 @@ pub(crate) fn reclaim_expired_leases_tx(db: &Connection, now: f64) -> Result<usi
             .map_err(db_err)?;
         } else {
             db.execute(
-                "UPDATE tasks SET status='QUEUED', phase='queued', \
-                 progress='节点租约超时，已重新排队', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                "UPDATE tasks SET \
+                 attempts = attempts + 1, \
+                 status = CASE WHEN attempts + 1 >= 5 THEN 'FAILED' ELSE 'QUEUED' END, \
+                 phase = CASE WHEN attempts + 1 >= 5 THEN phase ELSE 'queued' END, \
+                 error_code = CASE WHEN attempts + 1 >= 5 THEN 'LEASE_TIMEOUT' ELSE error_code END, \
+                 error = CASE WHEN attempts + 1 >= 5 THEN '节点租约多次超时，任务已失败' ELSE error END, \
+                 progress = CASE WHEN attempts + 1 >= 5 THEN '节点租约多次超时，任务失败' ELSE '节点租约超时，已重新排队' END, \
+                 assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
                 params![now, tid],
             )
             .map_err(db_err)?;
@@ -190,7 +196,8 @@ impl Db {
                 if p_caps.is_empty() {
                     continue;
                 }
-                let p_idle = peer_active.get(&peer.id).copied().unwrap_or(0) == 0;
+                let p_idle =
+                    peer_active.get(&peer.id).copied().unwrap_or(0) < peer.concurrency_limit;
                 if p_caps.len() < ALL_SOURCES.len() {
                     all_specialized_online.extend(p_caps.iter().cloned());
                 }

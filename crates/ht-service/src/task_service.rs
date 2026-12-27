@@ -637,25 +637,35 @@ impl TaskService {
             delete_channel_messages(tg, channel_id, &msg_ids).await;
 
         let mut deleted_r2 = 0usize;
-        if let Some(ref s3) = self.s3 {
-            if s3.is_configured() {
-                deleted_r2 = s3
-                    .delete_manga_objects(&manga_storage_id(source, source_id))
-                    .await
-                    .unwrap_or(0);
+        if self.syncer.storage().is_cloud_enabled() {
+            if let Some(ref s3) = self.s3 {
+                if s3.is_configured() {
+                    deleted_r2 = s3
+                        .delete_manga_objects(&manga_storage_id(source, source_id))
+                        .await
+                        .unwrap_or(0);
+                }
             }
         }
 
         let task_ids: Vec<String> = info
             .map(|m| m.tasks.iter().map(|t| t.id.clone()).collect())
             .unwrap_or_default();
-        let mut deleted_local =
-            delete_local_cache(&self.storage_root, source, source_id, &task_ids);
-        if let Some(local) = self.syncer.storage().local() {
-            deleted_local += local
-                .delete_manga_objects(&manga_storage_id(source, source_id))
-                .await
-                .unwrap_or(0);
+        let storage_root = self.storage_root.clone();
+        let src_c = source.to_string();
+        let sid_c = source_id.to_string();
+        let mut deleted_local = tokio::task::spawn_blocking(move || {
+            delete_local_cache(&storage_root, &src_c, &sid_c, &task_ids)
+        })
+        .await
+        .unwrap_or(0);
+        if self.syncer.storage().is_local_enabled() {
+            if let Some(local) = self.syncer.storage().local() {
+                deleted_local += local
+                    .delete_manga_objects(&manga_storage_id(source, source_id))
+                    .await
+                    .unwrap_or(0);
+            }
         }
         let (del_chs, del_tasks) = info
             .map(|m| (m.chapters.len(), m.tasks.len()))
@@ -972,7 +982,7 @@ impl TaskService {
             } else {
                 None
             };
-            let _ = self.db.update_chapter(
+            self.db.update_chapter(
                 cid,
                 ChapterPatch {
                     telegraph_url: Some(Some(primary)),
@@ -980,23 +990,23 @@ impl TaskService {
                     status: Some("COMPLETED".to_string()),
                     ..Default::default()
                 },
-            );
+            )?;
         }
-        let _ = self.db.update_manga(
+        self.db.update_manga(
             info.manga.id,
             MangaPatch {
                 index_url: Some(new_index.clone()),
                 ..Default::default()
             },
-        );
+        )?;
         if let Some(latest) = info.tasks.first() {
-            let _ = self.db.update_task(
+            self.db.update_task(
                 &latest.id,
                 TaskPatch {
                     channel_message_id: Some(Some(new_msg_id)),
                     ..Default::default()
                 },
-            );
+            )?;
         }
 
         let old_msg_ids: Vec<i64> = {

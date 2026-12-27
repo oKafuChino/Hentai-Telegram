@@ -984,6 +984,42 @@ impl JmProvider {
         Ok(detail)
     }
 
+    async fn verify_public_image_url(&self, url: &Url) -> Result<(), JobError> {
+        let port_ok = matches!(
+            (url.scheme(), url.port()),
+            ("https", None | Some(443)) | ("http", None | Some(80))
+        );
+        let Some(host_str) = url.host_str().and_then(normalize_domain) else {
+            return Err(JobError::job("NETWORK", "JMComic 图片域名不安全", true));
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || !port_ok
+        {
+            return Err(JobError::job("NETWORK", "JMComic 图片地址不安全", true));
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let addrs = tokio::net::lookup_host((host_str.as_str(), port))
+            .await
+            .map_err(|_| JobError::job("NETWORK", "JMComic 图片域名解析失败", true))?;
+        let mut saw_any = false;
+        for addr in addrs {
+            saw_any = true;
+            if !ht_core::security::is_public_ip(addr.ip()) {
+                return Err(JobError::job(
+                    "NETWORK",
+                    "JMComic 图片目标为非公网地址",
+                    false,
+                ));
+            }
+        }
+        if !saw_any {
+            return Err(JobError::job("NETWORK", "JMComic 图片域名无法解析", true));
+        }
+        Ok(())
+    }
+
     async fn fetch_image_with_redirects(
         &self,
         initial_url: &str,
@@ -991,6 +1027,7 @@ impl JmProvider {
         let mut current = Url::parse(initial_url)
             .map_err(|_| JobError::job("JM_IMAGE", "JMComic 图片地址无效", false))?;
         for redirects in 0..=MAX_REDIRECTS {
+            self.verify_public_image_url(&current).await?;
             let resp = self
                 .http
                 .get(current.clone())
@@ -1021,33 +1058,8 @@ impl JmProvider {
                 let next = current
                     .join(loc)
                     .map_err(|_| JobError::job("NETWORK", "JMComic 图片重定向地址无效", true))?;
-                let port_ok = matches!(
-                    (next.scheme(), next.port()),
-                    ("https", None | Some(443)) | ("http", None | Some(80))
-                );
-                let next_host = next.host_str().and_then(normalize_domain);
-                if !matches!(next.scheme(), "http" | "https")
-                    || (current.scheme() == "https" && next.scheme() != "https")
-                    || !next.username().is_empty()
-                    || next.password().is_some()
-                    || !port_ok
-                    || next_host.is_none()
-                {
+                if current.scheme() == "https" && next.scheme() != "https" {
                     return Err(JobError::job("NETWORK", "JMComic 图片重定向不安全", true));
-                }
-                let host_str = next_host.unwrap();
-                let port = next.port_or_known_default().unwrap_or(443);
-                if let Ok(addrs) = tokio::net::lookup_host((host_str.as_str(), port)).await {
-                    let mut saw_any = false;
-                    for addr in addrs {
-                        saw_any = true;
-                        if !ht_core::security::is_public_ip(addr.ip()) {
-                            return Err(JobError::job("NETWORK", "JMComic 图片重定向目标为内网地址", false));
-                        }
-                    }
-                    if !saw_any {
-                        return Err(JobError::job("NETWORK", "JMComic 图片重定向域名无法解析", true));
-                    }
                 }
                 current = next;
                 continue;

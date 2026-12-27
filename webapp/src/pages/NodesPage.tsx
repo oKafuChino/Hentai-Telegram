@@ -80,23 +80,25 @@ export function NodesPage({
     }
   };
 
+  const probesReqIdRef = useRef(0);
   const loadProbes = async (force = false) => {
+    const reqId = ++probesReqIdRef.current;
     if (force) hapticLight();
     setProbing(true);
     try {
       const res = await api.runNodeProbes(force);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqId !== probesReqIdRef.current) return;
       setProbes(res);
       if (force) {
         hapticNotify("success");
         onToast("依赖探测已完成");
       }
     } catch (err) {
-      if (mountedRef.current && force) {
+      if (mountedRef.current && reqId === probesReqIdRef.current && force) {
         onToast(err instanceof Error ? err.message : "依赖探测失败");
       }
     } finally {
-      if (mountedRef.current) setProbing(false);
+      if (mountedRef.current && reqId === probesReqIdRef.current) setProbing(false);
     }
   };
 
@@ -847,8 +849,8 @@ export function NodesPage({
       )}
 
       {issuedTokenInfo && (
-        <div class="modal-backdrop" onClick={() => setIssuedTokenInfo(null)}>
-          <div class="sheet" style={{ maxWidth: "560px" }} onClick={(e) => e.stopPropagation()}>
+        <div class="modal-backdrop">
+          <div class="sheet" style={{ maxWidth: "560px" }}>
             <h3 style={{ margin: "0 0 6px", fontSize: "16px" }}>
               {issuedTokenInfo.rotated ? "节点令牌已轮换" : "工作节点创建成功"}
             </h3>

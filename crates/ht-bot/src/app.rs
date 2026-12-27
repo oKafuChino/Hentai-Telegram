@@ -333,7 +333,7 @@ impl BotRunner {
             "/rp" => self.cmd_rp(chat_id, user_id, &arg).await,
             "/del" | "/delete" | "/rm" => self.cmd_del(chat_id, user_id, &arg).await,
             "/list" => self.cmd_list(chat_id, user_id).await,
-            "/delall" => self.cmd_delall(chat_id, user_id).await,
+            "/delall" => self.cmd_delall(chat_id, user_id, &arg).await,
             "/batch" => self.cmd_batch(chat_id, user_id, &arg).await,
             "/jm" | "/download" => self.cmd_download(chat_id, user_id, &arg, None, "/jm").await,
             "/ex" => {
@@ -1334,7 +1334,17 @@ impl BotRunner {
         }
     }
 
-    async fn cmd_delall(&self, chat_id: i64, user_id: i64) {
+    async fn cmd_delall(&self, chat_id: i64, user_id: i64, arg: &str) {
+        let token = arg.trim().to_ascii_lowercase();
+        if token != "confirm" && arg.trim() != "确认" {
+            self.send_html(
+                chat_id,
+                "⚠️ <b>危险操作：清空漫画库</b>\n该操作将删除全部漫画记录、Telegraph 页面、频道消息及存储文件且无法恢复。\n如确认执行，请发送：<code>/delall confirm</code>",
+                None,
+            )
+            .await;
+            return;
+        }
         let Some(mid) = self
             .send_html(
                 chat_id,
@@ -1685,15 +1695,16 @@ impl BotRunner {
     pub async fn run_progress_updater(&self, cancel: CancellationToken) {
         let mut last_text: HashMap<String, String> = HashMap::new();
         let mut last_batch_text: HashMap<String, String> = HashMap::new();
-        let mut finished: HashMap<String, ()> = HashMap::new();
+        let mut finished_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut finished_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
-        while !cancel.is_cancelled() {
+        'outer: while !cancel.is_cancelled() {
             if let Ok(active) = self.db.list_tasks(30, true) {
                 let ids: std::collections::HashSet<&str> =
                     active.iter().map(|t| t.id.as_str()).collect();
                 last_text.retain(|k, _| ids.contains(k.as_str()));
                 for t in active {
-                    finished.remove(&t.id);
+                    finished_set.remove(&t.id);
                     let Some(mid) = t.message_id else { continue };
                     let text = describe_task(&t, &self.channel_id);
                     if last_text.get(&t.id) == Some(&text) {
@@ -1717,9 +1728,12 @@ impl BotRunner {
                             last_text.insert(t.id, text);
                         }
                         Err(e) if e.retry_after.is_some() => {
-                            tokio::time::sleep(Duration::from_secs(e.retry_after.unwrap().min(30)))
-                                .await;
-                            break;
+                            let wait = e.retry_after.unwrap().min(30);
+                            tokio::select! {
+                                _ = cancel.cancelled() => break 'outer,
+                                _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                            }
+                            continue 'outer;
                         }
                         Err(e) => debug!(task = %t.id, error = %e, "task_progress_edit_failed"),
                     }
@@ -1727,38 +1741,72 @@ impl BotRunner {
             }
 
             if let Ok(recent) = self.db.list_tasks(20, false) {
+                // `recent` is ordered newest-first; track seen (chat_id, message_id) so an older
+                // FAILED task sharing a retried message_id never overwrites the newer COMPLETED card.
+                let mut seen_msg_cards: std::collections::HashSet<(i64, i64)> =
+                    std::collections::HashSet::new();
                 for t in recent {
-                    if finished.contains_key(&t.id) {
+                    let card_key = t.message_id.map(|mid| (t.chat_id, mid));
+                    let is_latest_for_card = card_key
+                        .map(|k| seen_msg_cards.insert(k))
+                        .unwrap_or(true);
+                    if finished_set.contains(&t.id) {
                         continue;
                     }
                     if matches!(t.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") {
-                        if let Some(mid) = t.message_id {
-                            let text = describe_task(&t, &self.channel_id);
-                            let markup = if t.status == "FAILED" {
-                                Some(InlineKeyboardMarkup {
-                                    inline_keyboard: vec![vec![InlineKeyboardButton::callback(
-                                        "🔄 重试任务",
-                                        format!("retry:{}", t.id),
-                                    )]],
-                                })
-                            } else {
-                                None
-                            };
-                            let _ = self
-                                .tg
-                                .edit_message_text(
-                                    t.chat_id,
-                                    mid,
-                                    &text,
-                                    Some("HTML"),
-                                    markup.as_ref(),
-                                )
-                                .await;
+                        let mut mark_done = true;
+                        if is_latest_for_card {
+                            if let Some(mid) = t.message_id {
+                                let text = describe_task(&t, &self.channel_id);
+                                let markup = if t.status == "FAILED" {
+                                    Some(InlineKeyboardMarkup {
+                                        inline_keyboard: vec![vec![InlineKeyboardButton::callback(
+                                            "🔄 重试任务",
+                                            format!("retry:{}", t.id),
+                                        )]],
+                                    })
+                                } else {
+                                    None
+                                };
+                                match self
+                                    .tg
+                                    .edit_message_text(
+                                        t.chat_id,
+                                        mid,
+                                        &text,
+                                        Some("HTML"),
+                                        markup.as_ref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => {}
+                                    Err(e)
+                                        if e.is_not_modified()
+                                            || e.is_not_found()
+                                            || e.is_cant_edit() => {}
+                                    Err(e) if e.retry_after.is_some() => {
+                                        let wait = e.retry_after.unwrap().min(30);
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => break 'outer,
+                                            _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                                        }
+                                        continue 'outer;
+                                    }
+                                    Err(e) => {
+                                        mark_done = false;
+                                        debug!(task = %t.id, error = %e, "task_final_edit_failed");
+                                    }
+                                }
+                            }
                         }
-                        if finished.len() > 200 {
-                            finished.clear();
+                        if mark_done && finished_set.insert(t.id.clone()) {
+                            finished_order.push_back(t.id);
+                            while finished_order.len() > 200 {
+                                if let Some(old) = finished_order.pop_front() {
+                                    finished_set.remove(&old);
+                                }
+                            }
                         }
-                        finished.insert(t.id, ());
                     }
                 }
             }
@@ -1806,16 +1854,12 @@ impl BotRunner {
                                 last_batch_text.insert(b.id.clone(), key.clone());
                             }
                             Err(e) if e.retry_after.is_some() => {
-                                tokio::time::sleep(Duration::from_secs(
-                                    e.retry_after.unwrap().min(30),
-                                ))
-                                .await;
-                                break;
-                            }
-                            Err(e) if !has_active && (e.is_not_found() || e.is_cant_edit()) => {
-                                let _ = self.db.mark_batch_completed(&b.id);
-                                last_batch_text.remove(&b.id);
-                                continue;
+                                let wait = e.retry_after.unwrap().min(30);
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break 'outer,
+                                    _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                                }
+                                continue 'outer;
                             }
                             Err(e) if e.is_not_found() || e.is_cant_edit() => {
                                 let _ = self.db.mark_batch_completed(&b.id);

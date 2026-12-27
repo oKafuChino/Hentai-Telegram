@@ -194,16 +194,23 @@ impl SelfUpdater {
         let status_file = self.data_dir.join("update.status");
         let commit_file = self.data_dir.join(".app_commit");
 
-        let old_commit: String = std::fs::read_to_string(&commit_file)
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(12)
-            .collect();
-        if run_file.is_file() {
+        let commit_file_read = commit_file.clone();
+        let old_commit: String = tokio::task::spawn_blocking(move || {
+            read_regular_file_bounded(&commit_file_read, 128).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(12)
+        .collect();
+        if tokio::fs::symlink_metadata(&run_file)
+            .await
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
             return Err("已有宿主机更新任务正在执行，请稍后再试".to_string());
         }
-        let _ = std::fs::remove_file(&status_file);
+        let _ = tokio::fs::remove_file(&status_file).await;
         self.syncer.sync_to_r2(&self.db).await;
 
         let notify_payload = json!({
@@ -220,24 +227,41 @@ impl SelfUpdater {
             .data_dir
             .join(format!(".update_req.{}", uuid::Uuid::new_v4().simple()));
         let req_json = json!({ "force": force, "requested_at": unix_now() }).to_string();
-        if let Err(e) =
-            std::fs::write(&tmp, req_json).and_then(|_| std::fs::rename(&tmp, &req_file))
-        {
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = tokio::fs::write(&tmp, req_json).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
             let _ = self.db.set_setting("pending_update_notify", "");
             return Err(format!("写入更新请求文件失败: {e}"));
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &req_file).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            let _ = self.db.set_setting("pending_update_notify", "");
+            return Err(format!("提交更新请求文件失败: {e}"));
         }
 
         on_progress("⏳ 已通知宿主机执行更新（检查代码并重建容器），请稍候...");
         let start = Instant::now();
         let mut picked_up = false;
 
-        while start.elapsed() < Duration::from_secs(300) {
-            if status_file.is_file() {
-                let raw = std::fs::read_to_string(&status_file).unwrap_or_default();
-                let _ = std::fs::remove_file(&status_file);
-                let status: Value = serde_json::from_str(&raw)
-                    .map_err(|e| format!("读取宿主机更新结果失败：{e}"))?;
+        // Match host_update_runner.sh (60s fetch + 480s update.sh) with margin below systemd TimeoutStartSec=600.
+        while start.elapsed() < Duration::from_secs(580) {
+            if tokio::fs::symlink_metadata(&status_file)
+                .await
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            {
+                let sf = status_file.clone();
+                let raw = tokio::task::spawn_blocking(move || read_regular_file_bounded(&sf, 65_536))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                let _ = tokio::fs::remove_file(&status_file).await;
+                let status: Value = match serde_json::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.db.set_setting("pending_update_notify", "");
+                        return Err(format!("读取宿主机更新结果失败：{e}"));
+                    }
+                };
                 if !status.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let msg = status
                         .get("message")
@@ -271,11 +295,16 @@ impl SelfUpdater {
                     "old_commit": old_commit, "new_commit": commit, "commits": [],
                 }));
             }
-            if !picked_up && (run_file.is_file() || !req_file.is_file()) {
+            if !picked_up
+                && (tokio::fs::symlink_metadata(&run_file)
+                    .await
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                    || tokio::fs::symlink_metadata(&req_file).await.is_err())
+            {
                 picked_up = true;
             }
             if !picked_up && start.elapsed() >= Duration::from_secs(10) {
-                let _ = std::fs::remove_file(&req_file);
+                let _ = tokio::fs::remove_file(&req_file).await;
                 let _ = self.db.set_setting("pending_update_notify", "");
                 return Err(
                     "宿主机自动更新监听器未响应，请检查 `systemctl status hentai-telegram-updater.path` 或直接在宿主机运行 `bash /opt/Hentai-Telegram/update.sh`"
@@ -285,12 +314,27 @@ impl SelfUpdater {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         if !picked_up {
-            let _ = std::fs::remove_file(&req_file);
+            let _ = tokio::fs::remove_file(&req_file).await;
+            let _ = self.db.set_setting("pending_update_notify", "");
         }
-        let _ = self.db.set_setting("pending_update_notify", "");
         Err(
             "等待宿主机更新超时，请检查宿主机 docker compose 日志或手动执行 bash update.sh"
                 .to_string(),
         )
     }
+}
+
+fn read_regular_file_bounded(path: &std::path::Path, max_bytes: usize) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let f = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }

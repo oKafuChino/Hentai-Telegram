@@ -12,13 +12,15 @@ if [[ $EUID == 0 ]]; then SUDO=(); else SUDO=(sudo); command -v sudo >/dev/null;
 
 read -r APP_UID APP_GID < <(python3 "$REPO_DIR/scripts/configure.py" ids)
 "${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" "$REPO_DIR/data" "$REPO_DIR/data/app"
-chmod +x "$REPO_DIR/scripts/host_update_runner.sh"
+"${SUDO[@]}" chmod +x "$REPO_DIR/scripts/host_update_runner.sh"
 
 SERVICE_FILE="/etc/systemd/system/hentai-telegram-updater.service"
 PATH_FILE="/etc/systemd/system/hentai-telegram-updater.path"
 
-ESCAPED_REPO_DIR="${REPO_DIR//%/%%}"
-QUOTED_RUNNER="/usr/bin/env bash \"${ESCAPED_REPO_DIR//\"/\\\"}/scripts/host_update_runner.sh\""
+ESCAPED_REPO_DIR="${REPO_DIR//\\/\\\\}"
+ESCAPED_REPO_DIR="${ESCAPED_REPO_DIR//%/%%}"
+ESCAPED_REPO_DIR="${ESCAPED_REPO_DIR//$/$$}"
+QUOTED_RUNNER="/usr/bin/bash \"${ESCAPED_REPO_DIR//\"/\\\"}/scripts/host_update_runner.sh\""
 
 "${SUDO[@]}" tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
@@ -66,7 +68,7 @@ PY
 "${SUDO[@]}" systemctl daemon-reload
 "${SUDO[@]}" systemctl enable --now hentai-telegram-updater.path
 
-if grep -qE '^[[:space:]]*UPDATE_COMMAND=[^[:space:]]' "$REPO_DIR/.env"; then
+if grep -qE '^[[:space:]]*UPDATE_COMMAND=[^[:space:]"'"'"']|^[[:space:]]*UPDATE_COMMAND=("[^"]+"|'"'"'[^'"'"']+'"'"')' "$REPO_DIR/.env"; then
   echo '⚠️ 检测到 .env 中仍配置了 UPDATE_COMMAND，在 Docker 容器模式下建议删除该行以启用宿主机监听更新。'
 fi
 

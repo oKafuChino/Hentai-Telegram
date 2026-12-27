@@ -43,13 +43,34 @@ fn env_i64(name: &str, default: i64) -> Result<i64, String> {
     }
 }
 
-fn env_bool(name: &str, default: bool) -> bool {
+fn env_bool(name: &str, default: bool) -> Result<bool, String> {
     match env::var(name) {
-        Ok(v) if !v.trim().is_empty() => {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-        }
-        _ => default,
+        Ok(v) if !v.trim().is_empty() => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!("{name} 必须是布尔值 (true/false/1/0/yes/no/on/off)")),
+        },
+        _ => Ok(default),
     }
+}
+
+fn validate_http_url(name: &str, raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{name} 不能包含空白或控制字符"));
+    }
+    let parsed = Url::parse(raw)
+        .map_err(|_| format!("{name} 必须是合法的 http:// 或 https:// 地址"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(format!("{name} 必须是合法的 http:// 或 https:// 地址"));
+    }
+    Ok(())
 }
 
 fn env_f64(name: &str, default: f64, low: Option<f64>, high: Option<f64>) -> f64 {
@@ -190,8 +211,15 @@ impl fmt::Debug for Settings {
 impl Settings {
     pub fn from_env() -> Result<Self, String> {
         let token = env_str("TELEGRAM_BOT_TOKEN");
-        if token.is_empty() || token == "replace-me" {
-            return Err("TELEGRAM_BOT_TOKEN 必须配置".to_string());
+        if token.is_empty()
+            || token == "replace-me"
+            || token.contains("...")
+            || token.starts_with("123456789:ABCDEF")
+            || token
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+        {
+            return Err("TELEGRAM_BOT_TOKEN 必须配置为有效的 Bot Token".to_string());
         }
         let users_raw = env_str("TELEGRAM_ALLOWED_USER_IDS");
         if users_raw.is_empty() {
@@ -227,10 +255,18 @@ impl Settings {
         {
             DEFAULT_UPLOAD_URL.to_string()
         } else {
+            validate_http_url("TELEGRAPH_UPLOAD_URL", &raw_upload)?;
             raw_upload
         };
 
         let r2_acc = env_str("R2_ACCOUNT_ID");
+        if !r2_acc.is_empty()
+            && !r2_acc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("R2_ACCOUNT_ID 只能包含字母、数字和连字符".to_string());
+        }
         let r2_default_ep = if r2_acc.is_empty() {
             String::new()
         } else {
@@ -240,7 +276,15 @@ impl Settings {
         if s3_endpoint.is_empty() {
             s3_endpoint = r2_default_ep;
         }
+        validate_http_url("S3_ENDPOINT_URL", &s3_endpoint)?;
         let s3_bucket = env_opt(&["S3_BUCKET_NAME", "R2_BUCKET_NAME", "B2_BUCKET_NAME"]);
+        if !s3_bucket.is_empty()
+            && s3_bucket
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+        {
+            return Err("S3_BUCKET_NAME 包含非法字符".to_string());
+        }
         let s3_key_id = env_opt(&["S3_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "B2_KEY_ID"]);
         let s3_secret = env_opt(&[
             "S3_SECRET_ACCESS_KEY",
@@ -253,6 +297,14 @@ impl Settings {
             "R2_CUSTOM_DOMAIN",
             "B2_PUBLIC_URL",
         ]);
+        if !s3_public.is_empty() {
+            let check_pub = if s3_public.contains("://") {
+                s3_public.clone()
+            } else {
+                format!("https://{s3_public}")
+            };
+            validate_http_url("S3_PUBLIC_URL", &check_pub)?;
+        }
         let s3_region = {
             let r = env_opt(&["S3_REGION_NAME", "R2_REGION_NAME", "B2_REGION_NAME"]);
             if r.is_empty() {
@@ -274,8 +326,8 @@ impl Settings {
             && !s3_bucket.is_empty()
             && !s3_key_id.is_empty()
             && !s3_secret.is_empty();
-        let storage_local_enabled = env_bool("STORAGE_LOCAL_ENABLED", true);
-        let storage_cloud_enabled = env_bool("STORAGE_CLOUD_ENABLED", s3_is_configured);
+        let storage_local_enabled = env_bool("STORAGE_LOCAL_ENABLED", true)?;
+        let storage_cloud_enabled = env_bool("STORAGE_CLOUD_ENABLED", s3_is_configured)?;
         if !storage_local_enabled && !storage_cloud_enabled {
             return Err(
                 "STORAGE_LOCAL_ENABLED 和 STORAGE_CLOUD_ENABLED 不能同时为 false".to_string(),
@@ -291,8 +343,8 @@ impl Settings {
         } else {
             normalize_storage_target(&raw_primary)?
         };
-        let storage_backup_enabled = env_bool("STORAGE_BACKUP_ENABLED", true);
-        let storage_backup_media = env_bool("STORAGE_BACKUP_MEDIA", false);
+        let storage_backup_enabled = env_bool("STORAGE_BACKUP_ENABLED", true)?;
+        let storage_backup_media = env_bool("STORAGE_BACKUP_MEDIA", false)?;
         let local_storage_public_url = env_str("LOCAL_STORAGE_PUBLIC_URL")
             .trim_end_matches('/')
             .to_string();
@@ -325,7 +377,7 @@ impl Settings {
             img_format = "JPEG".to_string();
         }
 
-        let miniapp_enabled = env_bool("MINIAPP_ENABLED", false);
+        let miniapp_enabled = env_bool("MINIAPP_ENABLED", false)?;
         let miniapp_host = {
             let h = env_str("MINIAPP_HOST");
             if h.is_empty() {
@@ -363,10 +415,10 @@ impl Settings {
             );
         }
 
-        let multi_node_enabled = env_bool("MULTI_NODE_ENABLED", false);
-        let local_worker_enabled = env_bool("LOCAL_WORKER_ENABLED", true);
-        let worker_api_enabled = env_bool("WORKER_API_ENABLED", multi_node_enabled);
-        let worker_compress_on_master = env_bool("WORKER_COMPRESS_ON_MASTER", true);
+        let multi_node_enabled = env_bool("MULTI_NODE_ENABLED", false)?;
+        let local_worker_enabled = env_bool("LOCAL_WORKER_ENABLED", true)?;
+        let worker_api_enabled = env_bool("WORKER_API_ENABLED", multi_node_enabled)?;
+        let worker_compress_on_master = env_bool("WORKER_COMPRESS_ON_MASTER", true)?;
         let node_lease_seconds = env_i64("NODE_LEASE_SECONDS", 120)?;
         let node_heartbeat_interval = env_i64("NODE_HEARTBEAT_INTERVAL", 20)?;
         if node_lease_seconds < 30 {
@@ -411,7 +463,7 @@ impl Settings {
             retry_max_attempts: env_i64("RETRY_MAX_ATTEMPTS", 3)?.max(0) as u32,
             min_free_space_gb: minimum as u64,
             resume_free_space_gb: resume as u64,
-            disk_space_check_enabled: env_bool("DISK_SPACE_CHECK_ENABLED", false),
+            disk_space_check_enabled: env_bool("DISK_SPACE_CHECK_ENABLED", false)?,
             provider_command: env_str("PROVIDER_COMMAND"),
             provider_domains: env_str("PROVIDER_DOMAINS")
                 .split(',')
@@ -436,7 +488,9 @@ impl Settings {
                 if u.is_empty() {
                     "https://api.telegra.ph".to_string()
                 } else {
-                    u.trim_end_matches('/').to_string()
+                    let clean = u.trim_end_matches('/').to_string();
+                    validate_http_url("TELEGRAPH_API_URL", &clean)?;
+                    clean
                 }
             },
             telegraph_upload_url: upload_url,
@@ -449,10 +503,14 @@ impl Settings {
                     n
                 }
             },
-            telegraph_author_url: env_str("TELEGRAPH_AUTHOR_URL"),
+            telegraph_author_url: {
+                let u = env_str("TELEGRAPH_AUTHOR_URL");
+                validate_http_url("TELEGRAPH_AUTHOR_URL", &u)?;
+                u
+            },
             telegraph_max_images_per_page: env_i64("TELEGRAPH_MAX_IMAGES_PER_PAGE", 100)?.max(0)
                 as usize,
-            telegraph_cover_jpeg: env_bool("TELEGRAPH_COVER_JPEG", true),
+            telegraph_cover_jpeg: env_bool("TELEGRAPH_COVER_JPEG", true)?,
             telegraph_publish_delay: env_f64(
                 "TELEGRAPH_PUBLISH_DELAY",
                 15.0,
@@ -481,7 +539,7 @@ impl Settings {
             storage_backup_media,
             local_storage_public_url,
             image_format: img_format,
-            image_optimize_enabled: env_bool("IMAGE_OPTIMIZE_ENABLED", true),
+            image_optimize_enabled: env_bool("IMAGE_OPTIMIZE_ENABLED", true)?,
             image_jpeg_quality: env_i64("IMAGE_JPEG_QUALITY", 85)?.clamp(50, 95) as u8,
             image_max_width: env_i64("IMAGE_MAX_WIDTH", 1600)?.max(0) as u32,
             image_min_compress_bytes: env_i64("IMAGE_MIN_COMPRESS_BYTES", 100 * 1024)?.max(0)
@@ -497,7 +555,7 @@ impl Settings {
             miniapp_port: miniapp_port_i64 as u16,
             miniapp_public_url,
             miniapp_init_data_ttl: env_i64("MINIAPP_INIT_DATA_TTL", 86400)?,
-            miniapp_send_bot_notifications: env_bool("MINIAPP_SEND_BOT_NOTIFICATIONS", true),
+            miniapp_send_bot_notifications: env_bool("MINIAPP_SEND_BOT_NOTIFICATIONS", true)?,
             multi_node_enabled,
             local_worker_enabled,
             worker_api_enabled,

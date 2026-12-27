@@ -278,7 +278,7 @@ fn default_max_task_bytes() -> u64 {
     10 * 1024 * 1024 * 1024
 }
 fn default_image_format() -> String {
-    "JPEG".to_string()
+    "WEBP".to_string()
 }
 fn default_true() -> bool {
     true

@@ -8,12 +8,12 @@ RUN cd webapp && npm run build
 FROM rust:1-alpine AS rust-builder
 RUN apk add --no-cache musl-dev libwebp-dev libwebp-static pkgconf
 WORKDIR /build
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY agent-rs ./agent-rs
 COPY master-rs ./master-rs
 COPY src/hentai_telegram/web/install_agent.sh ./src/hentai_telegram/web/install_agent.sh
-RUN cargo build --release --bin master-rs
+RUN cargo build --release --locked --bin master-rs
 
 FROM alpine:3.20
 ARG APP_UID=1000

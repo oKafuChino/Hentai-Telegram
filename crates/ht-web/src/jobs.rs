@@ -1,7 +1,7 @@
 use ht_core::security::unix_now;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -18,10 +18,14 @@ pub struct AdminJob {
     pub updated_at: f64,
 }
 
+struct JobStore {
+    jobs: HashMap<String, AdminJob>,
+    order: VecDeque<String>,
+}
+
 #[derive(Clone)]
 pub struct JobTracker {
-    jobs: Arc<Mutex<HashMap<String, AdminJob>>>,
-    order: Arc<Mutex<Vec<String>>>,
+    store: Arc<Mutex<JobStore>>,
     max_jobs: usize,
 }
 
@@ -34,9 +38,11 @@ impl Default for JobTracker {
 impl JobTracker {
     pub fn new(max_jobs: usize) -> Self {
         Self {
-            jobs: Arc::new(Mutex::new(HashMap::new())),
-            order: Arc::new(Mutex::new(Vec::new())),
-            max_jobs,
+            store: Arc::new(Mutex::new(JobStore {
+                jobs: HashMap::new(),
+                order: VecDeque::new(),
+            })),
+            max_jobs: max_jobs.max(1),
         }
     }
 
@@ -47,53 +53,66 @@ impl JobTracker {
             kind: kind.to_string(),
             user_id,
             status: "RUNNING".to_string(),
-            progress: progress.to_string(),
+            progress: progress.chars().take(300).collect(),
             result: None,
             error: None,
             created_at: now,
             updated_at: now,
         };
-        let mut jobs = self.jobs.lock().unwrap();
-        let mut order = self.order.lock().unwrap();
-        jobs.insert(job.id.clone(), job.clone());
-        order.push(job.id.clone());
-        while jobs.len() > self.max_jobs {
-            let remove_idx = order
-                .iter()
-                .position(|id| jobs.get(id).map(|j| j.status != "RUNNING").unwrap_or(true))
-                .unwrap_or(0);
-            let removed = order.remove(remove_idx);
-            jobs.remove(&removed);
+        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        st.jobs.insert(job.id.clone(), job.clone());
+        st.order.push_back(job.id.clone());
+        while st.jobs.len() > self.max_jobs {
+            let Some(remove_idx) = st.order.iter().position(|id| {
+                st.jobs
+                    .get(id)
+                    .map(|j| j.status != "RUNNING")
+                    .unwrap_or(true)
+            }) else {
+                // Keep all active jobs rather than evicting a running one.
+                break;
+            };
+            if let Some(removed) = st.order.remove(remove_idx) {
+                st.jobs.remove(&removed);
+            }
         }
         job
     }
 
     pub fn update_progress(&self, job_id: &str, progress: &str) {
-        if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = st.jobs.get_mut(job_id) {
             j.progress = progress.chars().take(300).collect();
             j.updated_at = unix_now();
         }
     }
 
     pub fn finish_ok(&self, job_id: &str, progress: &str, result: Value) {
-        if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = st.jobs.get_mut(job_id) {
             j.status = "COMPLETED".to_string();
-            j.progress = progress.to_string();
+            j.progress = progress.chars().take(300).collect();
             j.result = Some(result);
             j.updated_at = unix_now();
         }
     }
 
     pub fn finish_err(&self, job_id: &str, progress: &str, error: &str) {
-        if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = st.jobs.get_mut(job_id) {
             j.status = "FAILED".to_string();
-            j.progress = progress.to_string();
-            j.error = Some(error.to_string());
+            j.progress = progress.chars().take(300).collect();
+            j.error = Some(error.chars().take(1000).collect());
             j.updated_at = unix_now();
         }
     }
 
     pub fn get(&self, job_id: &str) -> Option<AdminJob> {
-        self.jobs.lock().unwrap().get(job_id).cloned()
+        self.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jobs
+            .get(job_id)
+            .cloned()
     }
 }

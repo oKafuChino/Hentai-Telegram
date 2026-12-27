@@ -276,6 +276,9 @@ fn encode_jpeg(
 
 #[cfg(feature = "webp-lossy")]
 fn encode_webp_lossy(img: &DynamicImage, quality: u8, dest: &Path) -> Result<u64, String> {
+    if img.width() > 16_383 || img.height() > 16_383 {
+        return Err("image dimensions exceed libwebp limit (16383px)".to_string());
+    }
     let rgb_owned;
     let rgb_ref = match img.as_rgb8() {
         Some(r) => r,
@@ -285,7 +288,9 @@ fn encode_webp_lossy(img: &DynamicImage, quality: u8, dest: &Path) -> Result<u64
         }
     };
     let encoder = webp::Encoder::from_rgb(rgb_ref.as_raw(), rgb_ref.width(), rgb_ref.height());
-    let mem = encoder.encode(quality as f32);
+    let mem = encoder
+        .encode_simple(false, quality as f32)
+        .map_err(|e| format!("webp encode failed: {e:?}"))?;
     let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
     file.write_all(&mem)
         .map_err(|e| format!("webp write failed: {e}"))?;
@@ -321,24 +326,28 @@ fn encode_bounded_image(
     if size <= MAX_TELEGRAPH_IMAGE_BYTES {
         return Ok(size);
     }
-    if img.width().min(img.height()) <= 400 {
-        return Ok(size);
-    }
-    let mut work = img.resize_exact(
-        ((img.width() as f64) * 0.85).round().max(400.0) as u32,
-        ((img.height() as f64) * 0.85).round().max(400.0) as u32,
-        FilterType::Triangle,
-    );
-    size = encode_once(&work, q)?;
-    while size > MAX_TELEGRAPH_IMAGE_BYTES && work.width().min(work.height()) > 400 {
-        let nw = ((work.width() as f64) * 0.85).round().max(400.0) as u32;
-        let nh = ((work.height() as f64) * 0.85).round().max(400.0) as u32;
-        if nw == work.width() && nh == work.height() {
+    let mut work: Option<DynamicImage> = None;
+    let mut cur_w = img.width();
+    let mut cur_h = img.height();
+    for _ in 0..8 {
+        if size <= MAX_TELEGRAPH_IMAGE_BYTES || cur_w.min(cur_h) <= 400 {
             break;
         }
-        work = work.resize_exact(nw, nh, FilterType::Triangle);
-        size = encode_once(&work, q)?;
+        // Preserve aspect ratio using a single uniform scale factor.
+        let min_scale = 400.0 / (cur_w.min(cur_h) as f64);
+        let scale = 0.85_f64.max(min_scale);
+        let nw = ((cur_w as f64) * scale).round().max(1.0) as u32;
+        let nh = ((cur_h as f64) * scale).round().max(1.0) as u32;
+        if nw >= cur_w && nh >= cur_h {
+            break;
+        }
+        let next = img.resize_exact(nw, nh, FilterType::Triangle);
+        cur_w = next.width();
+        cur_h = next.height();
+        size = encode_once(&next, q)?;
+        work = Some(next);
     }
+    let _ = work;
     Ok(size)
 }
 

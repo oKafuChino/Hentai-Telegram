@@ -37,10 +37,21 @@ pub async fn stream_response_to_file(
     let mut written: u64 = 0;
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res
-            .map_err(|e| JobError::job("NETWORK", format!("{label} 图片流读取失败: {e}"), true))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(destination).await;
+                return Err(JobError::job(
+                    "NETWORK",
+                    format!("{label} 图片流读取失败: {e}"),
+                    true,
+                ));
+            }
+        };
         written = written.saturating_add(chunk.len() as u64);
         if written > max_bytes {
+            drop(file);
             let _ = tokio::fs::remove_file(destination).await;
             return Err(JobError::job(
                 "SIZE_LIMIT",
@@ -48,14 +59,26 @@ pub async fn stream_response_to_file(
                 false,
             ));
         }
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| JobError::job("FILESYSTEM", format!("写入临时图片失败: {e}"), false))?;
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(JobError::job(
+                "FILESYSTEM",
+                format!("写入临时图片失败: {e}"),
+                false,
+            ));
+        }
     }
 
-    file.flush()
-        .await
-        .map_err(|e| JobError::job("FILESYSTEM", format!("刷新临时图片失败: {e}"), false))?;
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(destination).await;
+        return Err(JobError::job(
+            "FILESYSTEM",
+            format!("刷新临时图片失败: {e}"),
+            false,
+        ));
+    }
     Ok(written)
 }
 

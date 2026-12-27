@@ -555,7 +555,7 @@ impl Db {
                 )
                 .map_err(db_err)?;
                 db.execute(
-                    "UPDATE tasks SET status='QUEUED', progress='正在准备重新处理', \
+                    "UPDATE tasks SET status='QUEUED', phase='queued', progress='正在准备重新处理', \
                      assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? \
                      WHERE status IN ('DOWNLOADING','UPLOADING','READY_TO_PUBLISH','PUBLISHING','CANCEL_REQUESTED')",
                     [now],
@@ -1077,18 +1077,60 @@ impl Db {
         self.with_tx(|db| db.execute("DELETE FROM batches", []).map_err(db_err))
     }
 
+    pub fn latest_task_statuses(
+        &self,
+        pairs: &[(String, String)],
+    ) -> Result<BTreeMap<(String, String), String>, JobError> {
+        let mut out = BTreeMap::new();
+        if pairs.is_empty() {
+            return Ok(out);
+        }
+        self.with_conn(|db| {
+            for chunk in pairs.chunks(200) {
+                let clauses = vec!["(m.source = ? AND m.source_id = ?)"; chunk.len()].join(" OR ");
+                let mut params_v: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 2);
+                for (s, sid) in chunk {
+                    params_v.push(s.clone().into());
+                    params_v.push(sid.clone().into());
+                }
+                let sql = format!(
+                    "SELECT m.source, m.source_id, t.status FROM manga m \
+                     JOIN tasks t ON t.id = ( \
+                         SELECT t2.id FROM tasks t2 WHERE t2.manga_id = m.id \
+                         ORDER BY t2.created_at DESC, t2.rowid DESC LIMIT 1 \
+                     ) WHERE {clauses}"
+                );
+                let mut stmt = db.prepare(&sql).map_err(db_err)?;
+                for row in stmt
+                    .query_map(params_from_iter(params_v), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(db_err)?
+                {
+                    let (src, sid, st) = row.map_err(db_err)?;
+                    out.insert((src, sid), st);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn overview_stats(&self) -> Result<OverviewStats, JobError> {
         let midnight_ts = Local::now()
             .date_naive()
             .and_hms_opt(0, 0, 0)
-            .and_then(|dt| dt.and_local_timezone(Local).single())
+            .and_then(|dt| {
+                let res = dt.and_local_timezone(Local);
+                res.earliest().or_else(|| res.latest())
+            })
             .map(|dt| dt.timestamp() as f64)
             .unwrap_or(0.0);
 
         self.with_conn(|db| {
-            let manga_total: i64 = db
-                .query_row("SELECT COUNT(*) FROM manga", [], |r| r.get(0))
-                .map_err(db_err)?;
             let chapter_total: i64 = db
                 .query_row("SELECT COUNT(*) FROM chapters", [], |r| r.get(0))
                 .map_err(db_err)?;
@@ -1104,6 +1146,7 @@ impl Db {
                 manga_by_source.insert(s, c);
             }
             drop(stmt);
+            let manga_total: i64 = manga_by_source.values().sum();
 
             let mut task_counts = BTreeMap::new();
             let mut stmt = db

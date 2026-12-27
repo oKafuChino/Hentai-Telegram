@@ -262,6 +262,7 @@ pub fn build_library_excel(
                 c_widths[col as usize] = c_widths[col as usize].max(display_width(&s));
                 if is_link
                     && (s.starts_with("http://") || s.starts_with("https://"))
+                    && !s.contains('\n')
                     && s.len() <= 2000
                 {
                     if ws_c.write_url_with_text(crow, col, s.as_str(), &s).is_err() {
