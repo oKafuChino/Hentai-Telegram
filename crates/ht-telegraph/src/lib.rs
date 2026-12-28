@@ -456,6 +456,7 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if status != 200 || !(ct.is_empty() || ct.starts_with("image/")) {
+                    warn!(url = %url, status = status, content_type = %ct, "warm_telegraph_image_bad_response");
                     return false;
                 }
                 return drain_bounded(resp, 8 * 1024 * 1024).await;
@@ -464,12 +465,18 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
+        warn!(url = %url, "warm_telegraph_image_unreachable");
         false
     }
 
     let mut cover_ok = true;
     if let Some(ref cover) = og_image {
         cover_ok = fetch_img(http, cover, 1).await;
+        if !cover_ok {
+            warn!(url = %page_url, cover = %cover, "warm_telegraph_cover_failed");
+        }
+    } else {
+        warn!(url = %page_url, "warm_telegraph_missing_og_image");
     }
 
     let extra: Vec<String> = extract_img_srcs(&html_text)

@@ -215,15 +215,6 @@ impl ChannelPublisher {
             })
             .or_else(|| safe_index_url.map(String::from));
 
-        if chapters.len() <= 1 {
-            if let Some(ref p_url) = preview_url {
-                lines.push(format!(
-                    r#"⚡ <a href="{}">Instant View</a>"#,
-                    html_escape(p_url)
-                ));
-            }
-        }
-
         let mut ch_lines: Vec<(String, usize)> = Vec::new();
         if chapters.len() > 1 {
             let fmt_ch = |ch: &PublishChapterRef| -> Option<(String, usize)> {
@@ -318,6 +309,7 @@ impl ChannelPublisher {
                     let delay = prewarm_delay_override
                         .unwrap_or(self.prewarm_delay)
                         .max(0.0);
+                    info!(url = %p_url, prewarm_target = %pt, delay = delay, "prewarm_instant_view_start");
                     let text = format!("⏳ 正在预热频道 Instant View 预览...\n{p_url}");
                     let sent = self
                         .tg
@@ -334,14 +326,21 @@ impl ChannelPublisher {
                         }
                         Err(e) => {
                             if let Some(wait) = e.retry_after {
+                                warn!(wait = wait, url = %p_url, "prewarm_instant_view_rate_limited");
                                 tokio::time::sleep(Duration::from_secs(wait.clamp(1, 15))).await;
                             } else {
-                                warn!(error = %e, "prewarm_instant_view_failed");
+                                warn!(error = %e, prewarm_target = %pt, url = %p_url, "prewarm_instant_view_failed");
                             }
                         }
                     }
+                } else {
+                    debug!(url = %p_url, "prewarm_instant_view_skipped_same_chat");
                 }
+            } else {
+                warn!(url = %p_url, "prewarm_instant_view_skipped_no_target");
             }
+        } else {
+            warn!(manga = %manga.source_id, "publish_without_preview_url");
         }
 
         for attempt in 0..3 {
@@ -358,7 +357,12 @@ impl ChannelPublisher {
                 .await
             {
                 Ok(msg) => {
-                    info!(manga = %manga.source_id, message_id = msg.message_id, "manga_published_to_channel");
+                    info!(
+                        manga = %manga.source_id,
+                        message_id = msg.message_id,
+                        preview_url = preview_url.as_deref().unwrap_or(""),
+                        "manga_published_to_channel"
+                    );
                     return Ok(msg.message_id);
                 }
                 Err(e) => {
