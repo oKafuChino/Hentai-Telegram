@@ -205,13 +205,8 @@ impl ChannelPublisher {
         let safe_index_url = manga.index_url.as_deref().filter(|u| is_http(u));
         let preview_url = chapters
             .iter()
-            .find(|c| ht_telegraph::is_valid_telegraph_url(&c.telegraph_url).is_some())
-            .map(|c| c.telegraph_url.clone())
-            .or_else(|| {
-                safe_index_url
-                    .filter(|u| ht_telegraph::is_valid_telegraph_url(u).is_some())
-                    .map(String::from)
-            })
+            .find_map(|c| ht_telegraph::is_valid_telegraph_url(&c.telegraph_url))
+            .or_else(|| safe_index_url.and_then(ht_telegraph::is_valid_telegraph_url))
             .or_else(|| {
                 chapters
                     .iter()
@@ -219,6 +214,15 @@ impl ChannelPublisher {
                     .map(|c| c.telegraph_url.clone())
             })
             .or_else(|| safe_index_url.map(String::from));
+
+        if chapters.len() <= 1 {
+            if let Some(ref p_url) = preview_url {
+                lines.push(format!(
+                    r#"⚡ <a href="{}">Instant View</a>"#,
+                    html_escape(p_url)
+                ));
+            }
+        }
 
         let mut ch_lines: Vec<(String, usize)> = Vec::new();
         if chapters.len() > 1 {

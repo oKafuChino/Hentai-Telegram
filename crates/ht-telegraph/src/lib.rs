@@ -921,13 +921,16 @@ impl TelegraphClient {
         ))
     }
 
-    async fn create_placeholder_page(&self) -> Result<(String, String), JobError> {
+    async fn create_placeholder_page(
+        &self,
+        initial_content: &Value,
+    ) -> Result<(String, String), JobError> {
         let token = self.ensure_token().await?;
         let temp_title = Uuid::new_v4().to_string();
         let eff_author: String = self.author_name.chars().take(128).collect();
         let eff_author_url: String = self.author_url.chars().take(512).collect();
-        let placeholder = json!([{ "tag": "p", "children": ["..."] }]);
-        let content_json = serde_json::to_string(&placeholder).unwrap_or_else(|_| "[]".to_string());
+        let content_json =
+            serde_json::to_string(initial_content).unwrap_or_else(|_| "[]".to_string());
 
         let data = self
             .post_api(
@@ -974,7 +977,7 @@ impl TelegraphClient {
         };
         let eff_author: String = self.author_name.chars().take(128).collect();
         let eff_author_url: String = self.author_url.chars().take(512).collect();
-        let (page_url, page_path) = self.create_placeholder_page().await?;
+        let (page_url, page_path) = self.create_placeholder_page(content).await?;
 
         match self
             .edit_page(
@@ -1161,8 +1164,12 @@ impl TelegraphClient {
         let eff_author_url: String = self.author_url.chars().take(512).collect();
         let mut page_urls = Vec::with_capacity(num_pages);
         let mut page_paths = Vec::with_capacity(num_pages);
-        for idx in 0..num_pages {
-            match self.create_placeholder_page().await {
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let img_nodes: Vec<Value> = chunk
+                .iter()
+                .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
+                .collect();
+            match self.create_placeholder_page(&Value::Array(img_nodes)).await {
                 Ok((url, path)) => {
                     page_urls.push(url);
                     page_paths.push(path);
