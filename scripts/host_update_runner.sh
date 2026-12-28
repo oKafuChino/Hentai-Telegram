@@ -158,10 +158,26 @@ if [[ -n "$local_head" && "$local_head" == "$upstream_head" ]]; then
   exit 0
 fi
 
-if timeout 480 bash "$REPO_DIR/update.sh" ${FORCE_FLAG:+"$FORCE_FLAG"} >"$LOG_FILE" 2>&1; then
+if timeout 1200 bash "$REPO_DIR/update.sh" ${FORCE_FLAG:+"$FORCE_FLAG"} >"$LOG_FILE" 2>&1; then
   short_rev=$(git -c safe.directory="$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "")
   write_status 1 1 "更新完成" "$short_rev"
 else
+  rc=$?
   err_tail="$(tail -n 25 "$LOG_FILE" 2>/dev/null || true)"
-  write_status 0 0 "${err_tail:-update.sh 执行失败}" ""
+  case "$rc" in
+    124)
+      prefix="更新超时（超过 1200s 被终止，可能是 VPS 编译 Rust 较慢）"
+      ;;
+    137)
+      prefix="更新进程被系统强制终止（exit 137，可能内存不足 OOM）"
+      ;;
+    *)
+      prefix="update.sh 执行失败（exit $rc）"
+      ;;
+  esac
+  if [[ -n "$err_tail" ]]; then
+    write_status 0 0 "${err_tail}"$'\n'"---"$'\n'"${prefix}" ""
+  else
+    write_status 0 0 "$prefix" ""
+  fi
 fi

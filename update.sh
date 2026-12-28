@@ -6,10 +6,12 @@ trap 'echo "更新未完成（行 $LINENO）。配置和数据未删除；请检
 [[ $(uname -s) == Linux ]] || { echo '仅支持 Linux VPS。' >&2; exit 1; }
 [[ -f .env ]] || { echo '未找到 .env，请先运行 bash install.sh。' >&2; exit 1; }
 FORCE_UPDATE=0
+PULL_BASE=0
 for arg in "$@"; do
   case "$arg" in
     -f|--force) FORCE_UPDATE=1 ;;
-    *) echo "未知参数: $arg (支持 -f / --force)" >&2; exit 1 ;;
+    --pull) PULL_BASE=1 ;;
+    *) echo "未知参数: $arg (支持 -f / --force / --pull)" >&2; exit 1 ;;
   esac
 done
 
@@ -38,7 +40,11 @@ old_commit=$(git rev-parse HEAD)
 git -c core.filemode=false pull --ff-only
 "${SUDO[@]}" docker compose config --quiet
 
-"${SUDO[@]}" docker compose build --pull app
+build_args=()
+if [[ "$PULL_BASE" == 1 ]]; then
+  build_args+=(--pull)
+fi
+"${SUDO[@]}" docker compose build "${build_args[@]}" app
 "${SUDO[@]}" docker compose run --rm --no-deps app check-config
 
 backup_dir="data/backups/$(date -u +%Y%m%dT%H%M%SZ)-$$"

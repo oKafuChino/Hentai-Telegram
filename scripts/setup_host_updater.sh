@@ -29,7 +29,7 @@ After=docker.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=600
+TimeoutStartSec=1320
 WorkingDirectory=$ESCAPED_REPO_DIR
 ExecStart=$QUOTED_RUNNER
 EOF

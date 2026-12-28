@@ -242,8 +242,8 @@ impl SelfUpdater {
         let start = Instant::now();
         let mut picked_up = false;
 
-        // Match host_update_runner.sh (60s fetch + 480s update.sh) with margin below systemd TimeoutStartSec=600.
-        while start.elapsed() < Duration::from_secs(580) {
+        // Match host_update_runner.sh (60s fetch + 1200s update.sh) with margin below systemd TimeoutStartSec=1320.
+        while start.elapsed() < Duration::from_secs(1300) {
             if tokio::fs::symlink_metadata(&status_file)
                 .await
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
@@ -267,9 +267,17 @@ impl SelfUpdater {
                         .get("message")
                         .and_then(|v| v.as_str())
                         .unwrap_or("未知错误");
-                    let safe = redact_secrets(msg, &self.secrets, false, Some(1200));
+                    let safe = redact_secrets(msg, &self.secrets, false, None);
+                    let tail: String = safe
+                        .chars()
+                        .rev()
+                        .take(1200)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
                     let _ = self.db.set_setting("pending_update_notify", "");
-                    return Err(format!("宿主机更新失败：{safe}"));
+                    return Err(format!("宿主机更新失败：{tail}"));
                 }
                 let commit = status
                     .get("commit")
