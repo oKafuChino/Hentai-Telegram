@@ -181,6 +181,7 @@ pub struct Settings {
     pub local_worker_enabled: bool,
     pub worker_api_enabled: bool,
     pub worker_compress_on_master: bool,
+    pub worker_compress_concurrency: usize,
     pub node_lease_seconds: i64,
     pub node_heartbeat_interval: i64,
     pub node_dispatch_policy: String,
@@ -419,6 +420,8 @@ impl Settings {
         let local_worker_enabled = env_bool("LOCAL_WORKER_ENABLED", true)?;
         let worker_api_enabled = env_bool("WORKER_API_ENABLED", multi_node_enabled)?;
         let worker_compress_on_master = env_bool("WORKER_COMPRESS_ON_MASTER", true)?;
+        let worker_compress_concurrency =
+            env_i64("WORKER_COMPRESS_CONCURRENCY", 2)?.clamp(1, 16) as usize;
         let node_lease_seconds = env_i64("NODE_LEASE_SECONDS", 120)?;
         let node_heartbeat_interval = env_i64("NODE_HEARTBEAT_INTERVAL", 20)?;
         if node_lease_seconds < 30 {
@@ -560,6 +563,7 @@ impl Settings {
             local_worker_enabled,
             worker_api_enabled,
             worker_compress_on_master,
+            worker_compress_concurrency,
             node_lease_seconds,
             node_heartbeat_interval,
             node_dispatch_policy,

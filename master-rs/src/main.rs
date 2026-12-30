@@ -499,7 +499,9 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
             updater: Some(updater),
             jobs: JobTracker::default(),
             static_dir,
-            raw_upload_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            raw_upload_sem: Arc::new(tokio::sync::Semaphore::new(
+                settings.worker_compress_concurrency.max(1),
+            )),
         };
         let host = settings.miniapp_host.clone();
         let port = settings.miniapp_port;
@@ -514,6 +516,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     info!(
         multi_node = settings.multi_node_enabled,
         miniapp_enabled = settings.miniapp_enabled,
+        worker_compress_concurrency = settings.worker_compress_concurrency,
         "master_rs_started"
     );
 

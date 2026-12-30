@@ -822,12 +822,19 @@ pub async fn upload_raw_page(
     // Narrow the CPU/RAM semaphore strictly to image decode/encode, and move both
     // the permit and TempDirGuard into spawn_blocking so a client disconnect cannot
     // delete job_dir or release the permit while image processing is still running.
-    let permit = match state.raw_upload_sem.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
+    // Wait briefly for a free slot so concurrent worker nodes queue smoothly instead
+    // of immediately failing with 429.
+    let permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state.raw_upload_sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
             return Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
-                .header(header::RETRY_AFTER, "2")
+                .header(header::RETRY_AFTER, "3")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_string(&json!({

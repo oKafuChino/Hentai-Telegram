@@ -276,7 +276,9 @@ impl MasterClient {
             self.base_url
         );
 
-        for attempt in 0..5 {
+        let mut attempt: u32 = 0;
+        let mut busy_retries: u32 = 0;
+        loop {
             if cancel.load(Ordering::SeqCst) {
                 return Err(AgentError::Cancelled);
             }
@@ -350,8 +352,25 @@ impl MasterClient {
                     let msg = envelope
                         .and_then(|e| e.error)
                         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-                    let retryable = status.is_server_error() || status.as_u16() == 429;
-                    if retryable && attempt < 4 {
+                    let is_busy = status.as_u16() == 429;
+                    let retryable = status.is_server_error() || is_busy;
+                    if is_busy && busy_retries < 12 {
+                        busy_retries += 1;
+                        let base_ms = retry_after_secs
+                            .unwrap_or((1 + busy_retries.min(6)) as u64)
+                            .clamp(1, 30)
+                            * 1000;
+                        let jitter_seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_millis() as u64)
+                            .unwrap_or(0)
+                            .wrapping_add(page_number as u64 * 137);
+                        let jitter_ms = jitter_seed % 1000;
+                        tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+                        continue;
+                    }
+                    if retryable && !is_busy && attempt < 4 {
+                        attempt += 1;
                         let wait = retry_after_secs
                             .unwrap_or(1 + attempt as u64)
                             .clamp(1, 30);
@@ -366,6 +385,7 @@ impl MasterClient {
                 }
                 Err(e) => {
                     if attempt < 4 {
+                        attempt += 1;
                         tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
                         continue;
                     }
@@ -377,6 +397,5 @@ impl MasterClient {
                 }
             }
         }
-        Err(AgentError::job("UPLOAD_ERROR", "传回宿主机重试耗尽", true))
     }
 }
