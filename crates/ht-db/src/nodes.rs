@@ -37,6 +37,8 @@ pub(crate) fn row_to_node(r: &Row<'_>) -> rusqlite::Result<NodeRow> {
         last_error: r.get("last_error")?,
         affinity_mode: r.get("affinity_mode")?,
         priority: r.get("priority")?,
+        compress_enabled: r.get::<_, Option<i64>>("compress_enabled")?.map(|v| v != 0),
+        compress_threads: r.get("compress_threads")?,
         meta: r.get("meta")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
@@ -122,6 +124,13 @@ fn normalize_priority(p: i64) -> Result<i64, JobError> {
         return Err(JobError::validation("priority 必须在 -100 到 100 之间"));
     }
     Ok(p)
+}
+
+fn normalize_compress_threads(t: i64) -> Result<i64, JobError> {
+    if !(1..=16).contains(&t) {
+        return Err(JobError::validation("compress_threads 必须在 1 到 16 之间"));
+    }
+    Ok(t)
 }
 
 fn clean_capabilities(caps: &[String]) -> Result<Vec<String>, JobError> {
@@ -344,6 +353,23 @@ impl Db {
         if let Some(p) = patch.priority {
             sets.push("priority=?");
             vals.push(normalize_priority(p)?.into());
+        }
+        if let Some(ce) = patch.compress_enabled {
+            if node_id == "local" && ce == Some(false) {
+                return Err(JobError::validation("主控节点不支持关闭自身图片压缩能力"));
+            }
+            sets.push("compress_enabled=?");
+            vals.push(match ce {
+                Some(b) => rusqlite::types::Value::Integer(i64::from(b)),
+                None => rusqlite::types::Value::Null,
+            });
+        }
+        if let Some(ct) = patch.compress_threads {
+            sets.push("compress_threads=?");
+            vals.push(match ct {
+                Some(n) => rusqlite::types::Value::Integer(normalize_compress_threads(n)?),
+                None => rusqlite::types::Value::Null,
+            });
         }
 
         if sets.is_empty() {
@@ -674,5 +700,77 @@ mod tests {
 
         assert!(db.set_worker_compress_on_master(true).unwrap());
         assert!(db.get_worker_compress_on_master(false));
+    }
+
+    #[test]
+    fn per_node_compress_override_roundtrip() {
+        use crate::NodeConfigPatch;
+        let db = Db::open_in_memory().unwrap();
+        let (node, _) = db
+            .create_worker_node("FastNode", &["jmcomic".to_string()], None, 0)
+            .unwrap();
+        assert_eq!(node.compress_enabled, None);
+        assert_eq!(node.compress_threads, None);
+
+        let updated = db
+            .update_node_config(
+                &node.id,
+                NodeConfigPatch {
+                    compress_enabled: Some(Some(true)),
+                    compress_threads: Some(Some(4)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.compress_enabled, Some(true));
+        assert_eq!(updated.compress_threads, Some(4));
+
+        // Omitting fields preserves existing values.
+        let keep = db
+            .update_node_config(
+                &node.id,
+                NodeConfigPatch {
+                    priority: Some(10),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(keep.compress_enabled, Some(true));
+        assert_eq!(keep.compress_threads, Some(4));
+        assert_eq!(keep.priority, 10);
+
+        // Explicit None resets to inherit/default.
+        let reset = db
+            .update_node_config(
+                &node.id,
+                NodeConfigPatch {
+                    compress_enabled: Some(None),
+                    compress_threads: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(reset.compress_enabled, None);
+        assert_eq!(reset.compress_threads, None);
+
+        // Invalid threads rejected.
+        assert!(db
+            .update_node_config(
+                &node.id,
+                NodeConfigPatch {
+                    compress_threads: Some(Some(0)),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(db
+            .update_node_config(
+                &node.id,
+                NodeConfigPatch {
+                    compress_threads: Some(Some(17)),
+                    ..Default::default()
+                },
+            )
+            .is_err());
     }
 }

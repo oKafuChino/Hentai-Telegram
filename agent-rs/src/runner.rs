@@ -700,9 +700,225 @@ impl AgentRunner {
                 }
             }
 
-            // Optimize & upload ONE page at a time to keep peak RSS and CPU ultra-low
+            // Optimize & upload chapter pages (sequentially when threads == 1 or offloading
+            // to Master; bounded parallel JoinSet when worker compresses with threads > 1).
             let mut image_urls: Vec<String> = Vec::with_capacity(pages.len());
             let total_pages = pages.len();
+            let compress_threads = claimed.compress_threads.clamp(1, 16);
+            if !compress_on_master && compress_threads > 1 {
+                let comp_sem = Arc::new(Semaphore::new(compress_threads));
+                let mut comp_set = tokio::task::JoinSet::new();
+                for page in &pages {
+                    let img_path = find_staged_page(&chapter_stage, page.number).ok_or_else(|| {
+                        AgentError::job("BAD_IMAGE", format!("缺少图片 {}", page.number), false)
+                    })?;
+                    let is_first_image = if is_shard {
+                        chapter.ordinal == 1 && page.number == 1
+                    } else {
+                        ch_idx == 0 && page.number == 1
+                    };
+                    let descramble_segments = page_segments.remove(&page.number).unwrap_or(0);
+                    let page_num = page.number;
+                    let chapter_id = chapter.id;
+                    let chapter_ordinal = chapter.ordinal;
+                    let sem_c = comp_sem.clone();
+                    let policy_clone = policy.clone();
+                    let client_c = self.client.clone();
+                    let http_c = self.http.clone();
+                    let task_id_c = task_id.clone();
+                    let lease_tok_c = lease_token.clone();
+                    let shard_id_c = shard_id.map(str::to_string);
+                    let upload_to_master = claimed.upload_to_master;
+                    let storage_mode_c = storage_mode.to_string();
+                    let fallback_url_c = fallback_upload_url.to_string();
+                    let catbox_hash_c = self.cfg.catbox_userhash.clone();
+                    let cancel_c = cancel.clone();
+                    let lost_c = lost.clone();
+
+                    comp_set.spawn(async move {
+                        let _permit = sem_c
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| AgentError::Cancelled)?;
+                        if cancel_c.load(Ordering::SeqCst) {
+                            return Err(AgentError::Cancelled);
+                        }
+                        if lost_c.load(Ordering::SeqCst) {
+                            return Err(AgentError::LeaseLost("任务租约已失效".to_string()));
+                        }
+                        let stem = img_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("page")
+                            .to_string();
+                        let out_dir = img_path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let upload_files = tokio::task::spawn_blocking(move || {
+                            optimize_and_slice_page(
+                                &img_path,
+                                &out_dir,
+                                &stem,
+                                &policy_clone,
+                                is_first_image,
+                                descramble_segments,
+                                if descramble_segments > 0 {
+                                    Some(descramble_dynamic_image)
+                                } else {
+                                    None
+                                },
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            AgentError::job("INTERNAL", format!("图片处理失败: {e}"), false)
+                        })??;
+
+                        let total_slices = upload_files.len();
+                        let mut page_urls = Vec::with_capacity(total_slices);
+                        for (slice_idx, upload_file) in upload_files.iter().enumerate() {
+                            if upload_to_master {
+                                let urls = client_c
+                                    .upload_compressed_page(
+                                        &http_c,
+                                        &task_id_c,
+                                        chapter_id,
+                                        page_num,
+                                        &lease_tok_c,
+                                        shard_id_c.as_deref(),
+                                        (slice_idx + 1) as u32,
+                                        total_slices as u32,
+                                        upload_file,
+                                        &cancel_c,
+                                        &lost_c,
+                                    )
+                                    .await?;
+                                page_urls.extend(urls);
+                            } else {
+                                let page_token = if total_slices == 1 {
+                                    page_num.to_string()
+                                } else {
+                                    format!("{:04}_{:02}", page_num, slice_idx + 1)
+                                };
+                                let url = if storage_mode_c == "presigned_s3" {
+                                    upload_presigned_s3(
+                                        &client_c,
+                                        &http_c,
+                                        &task_id_c,
+                                        &lease_tok_c,
+                                        shard_id_c.as_deref(),
+                                        upload_file,
+                                        chapter_ordinal,
+                                        &page_token,
+                                    )
+                                    .await?
+                                } else {
+                                    let safe_userhash = url::Url::parse(&fallback_url_c)
+                                        .ok()
+                                        .filter(|u| {
+                                            u.scheme() == "https"
+                                                && u.host_str().is_some_and(|h| {
+                                                    h == "catbox.moe"
+                                                        || h.ends_with(".catbox.moe")
+                                                })
+                                        })
+                                        .map(|_| catbox_hash_c.as_str())
+                                        .unwrap_or("");
+                                    upload_catbox(&http_c, &fallback_url_c, safe_userhash, upload_file)
+                                        .await?
+                                };
+                                page_urls.push(url);
+                            }
+                            let _ = tokio::fs::remove_file(upload_file).await;
+                        }
+                        Ok::<(u32, Vec<String>), AgentError>((page_num, page_urls))
+                    });
+                }
+
+                let mut results_by_page: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+                let mut done_pages = 0usize;
+                while let Some(res) = comp_set.join_next().await {
+                    match res {
+                        Ok(Ok((pnum, purls))) => {
+                            done_pages += 1;
+                            results_by_page.insert(pnum, purls);
+                            if last_progress_at.elapsed() >= Duration::from_secs(2)
+                                || done_pages == total_pages
+                            {
+                                last_progress_at = Instant::now();
+                                let msg = if let Some(sh) = claimed.shard.as_ref() {
+                                    format!(
+                                        "分片 {}/{} (第{}话 P{}-{}): 正在压缩并上传 ({done_pages}/{total_pages})",
+                                        sh.shard_index + 1,
+                                        sh.total_shards,
+                                        sh.chapter_ordinal,
+                                        sh.start_page,
+                                        sh.end_page,
+                                    )
+                                } else {
+                                    format!(
+                                        "章节 {}/{total_chapters}: 正在压缩并上传 ({done_pages}/{total_pages})",
+                                        chapter.ordinal
+                                    )
+                                };
+                                let p_res = self
+                                    .client
+                                    .report_progress(
+                                        task_id,
+                                        lease_token,
+                                        shard_id,
+                                        Some("UPLOADING"),
+                                        Some("upload"),
+                                        Some(&msg),
+                                    )
+                                    .await;
+                                match p_res {
+                                    Ok(r) if r.cancel_requested => {
+                                        cancel.store(true, Ordering::SeqCst);
+                                        comp_set.abort_all();
+                                        while comp_set.join_next().await.is_some() {}
+                                        return Err(AgentError::Cancelled);
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        comp_set.abort_all();
+                                        while comp_set.join_next().await.is_some() {}
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            comp_set.abort_all();
+                            while comp_set.join_next().await.is_some() {}
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            comp_set.abort_all();
+                            while comp_set.join_next().await.is_some() {}
+                            return Err(AgentError::job(
+                                "INTERNAL",
+                                format!("压缩上传任务异常: {e}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+                for page in &pages {
+                    let purls = results_by_page.remove(&page.number).ok_or_else(|| {
+                        AgentError::job(
+                            "BAD_IMAGE",
+                            format!("缺少图片上传结果 {}", page.number),
+                            false,
+                        )
+                    })?;
+                    if is_shard {
+                        shard_page_urls.insert(page.number, purls.clone());
+                    }
+                    image_urls.extend(purls);
+                }
+            } else {
             for (page_idx, page) in pages.iter().enumerate() {
                 self.check_guards(cancel, lost)?;
                 let img_path = find_staged_page(&chapter_stage, page.number).ok_or_else(|| {
@@ -876,6 +1092,7 @@ impl AgentRunner {
                         return Err(AgentError::Cancelled);
                     }
                 }
+            }
             }
 
             if !is_shard {

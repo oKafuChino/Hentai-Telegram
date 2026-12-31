@@ -27,6 +27,44 @@ use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::info;
 
+/// Dynamic concurrency limiter for Master raw-image compression slots so the
+/// `local` node's compression thread count can be changed live from the panel.
+#[derive(Default)]
+pub struct CompressLimiter {
+    active: std::sync::Mutex<usize>,
+    notify: tokio::sync::Notify,
+}
+
+pub struct CompressGuard(Arc<CompressLimiter>);
+
+impl Drop for CompressGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active.lock() {
+            *active = active.saturating_sub(1);
+        }
+        self.0.notify.notify_waiters();
+    }
+}
+
+impl CompressLimiter {
+    pub async fn acquire_limit(self: Arc<Self>, limit: usize) -> CompressGuard {
+        let cap = limit.max(1);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if *active < cap {
+                    *active += 1;
+                    return CompressGuard(self.clone());
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Settings,
@@ -42,7 +80,7 @@ pub struct AppState {
     pub updater: Option<SelfUpdater>,
     pub jobs: JobTracker,
     pub static_dir: PathBuf,
-    pub raw_upload_sem: Arc<tokio::sync::Semaphore>,
+    pub raw_upload_limiter: Arc<CompressLimiter>,
 }
 
 pub(crate) fn json_ok(data: Value, status: StatusCode) -> Response {

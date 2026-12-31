@@ -106,6 +106,10 @@ pub struct NodeRow {
     pub last_error: Option<String>,
     pub affinity_mode: String,
     pub priority: i64,
+    #[serde(default)]
+    pub compress_enabled: Option<bool>,
+    #[serde(default)]
+    pub compress_threads: Option<i64>,
     pub meta: String,
     pub created_at: f64,
     pub updated_at: f64,
@@ -247,6 +251,10 @@ pub struct NodeConfigPatch {
     pub enabled: Option<bool>,
     pub affinity_mode: Option<String>,
     pub priority: Option<i64>,
+    /// `None` = unchanged, `Some(None)` = follow global, `Some(Some(v))` = explicit override.
+    pub compress_enabled: Option<Option<bool>>,
+    /// `None` = unchanged, `Some(None)` = default, `Some(Some(n))` = 1..=16 threads.
+    pub compress_threads: Option<Option<i64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

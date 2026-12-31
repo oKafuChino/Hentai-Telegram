@@ -82,6 +82,8 @@ pub struct ClaimResponse {
     pub storage: StorageConfig,
     #[serde(default)]
     pub compress_on_master: bool,
+    #[serde(default = "default_one")]
+    pub compress_threads: usize,
     #[serde(default)]
     pub upload_to_master: bool,
     #[serde(default = "default_hb_interval")]
@@ -97,6 +99,10 @@ fn default_storage() -> StorageConfig {
 
 fn default_hb_interval() -> u64 {
     20
+}
+
+fn default_one() -> usize {
+    1
 }
 
 fn default_none<T>() -> Option<T> {

@@ -32,6 +32,18 @@ fn effective_compress_on_master(state: &AppState) -> bool {
         .get_worker_compress_on_master(state.settings.worker_compress_on_master)
 }
 
+fn effective_node_compress_on_master(state: &AppState, node: &NodeRow) -> bool {
+    match node.compress_enabled {
+        Some(true) => false,
+        Some(false) => true,
+        None => effective_compress_on_master(state),
+    }
+}
+
+fn effective_node_compress_threads(node: &NodeRow) -> usize {
+    node.compress_threads.unwrap_or(1).clamp(1, 16) as usize
+}
+
 fn worker_err(e: JobError) -> Response {
     match e {
         JobError::LeaseConflict(m) => json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT"),
@@ -208,7 +220,8 @@ pub async fn claim_task(
                         }],
                         "policy": state.settings.image_policy(),
                         "storage": storage_cfg,
-                        "compress_on_master": effective_compress_on_master(&state),
+                        "compress_on_master": effective_node_compress_on_master(&state, &node),
+                        "compress_threads": effective_node_compress_threads(&node),
                         "upload_to_master": true,
                         "lease_seconds": state.settings.node_lease_seconds,
                         "heartbeat_interval": state.settings.node_heartbeat_interval,
@@ -290,7 +303,8 @@ pub async fn claim_task(
             "chapters": chapters,
             "policy": state.settings.image_policy(),
             "storage": storage_cfg,
-            "compress_on_master": effective_compress_on_master(&state),
+            "compress_on_master": effective_node_compress_on_master(&state, &node),
+            "compress_threads": effective_node_compress_threads(&node),
             "upload_to_master": true,
             "lease_seconds": state.settings.node_lease_seconds,
             "heartbeat_interval": state.settings.node_heartbeat_interval,
@@ -807,9 +821,12 @@ pub async fn upload_raw_page(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    // Allow raw uploads if either env enables offload (gracefully drains in-flight tasks
-    // after toggling the runtime DB switch off) or the runtime DB switch enables it.
-    if !state.settings.worker_compress_on_master && !effective_compress_on_master(&state) {
+    // Allow raw uploads if env/global enables offload, this node explicitly offloads to Master,
+    // or to gracefully drain in-flight tasks after toggling a node/global switch to local compress.
+    if node.compress_enabled != Some(false)
+        && !state.settings.worker_compress_on_master
+        && !effective_compress_on_master(&state)
+    {
         return json_err(
             "宿主机未启用 WORKER_COMPRESS_ON_MASTER 卸载压缩",
             StatusCode::FORBIDDEN,
@@ -1048,15 +1065,26 @@ pub async fn upload_raw_page(
     // the permit and TempDirGuard into spawn_blocking so a client disconnect cannot
     // delete job_dir or release the permit while image processing is still running.
     // Wait briefly for a free slot so concurrent worker nodes queue smoothly instead
-    // of immediately failing with 429.
+    // of immediately failing with 429; honor live `local` node compress_threads override.
+    let master_compress_limit = state
+        .db
+        .get_node("local")
+        .ok()
+        .flatten()
+        .and_then(|n| n.compress_threads)
+        .unwrap_or(state.settings.worker_compress_concurrency as i64)
+        .clamp(1, 16) as usize;
     let permit = match tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        state.raw_upload_sem.clone().acquire_owned(),
+        state
+            .raw_upload_limiter
+            .clone()
+            .acquire_limit(master_compress_limit),
     )
     .await
     {
-        Ok(Ok(p)) => p,
-        _ => {
+        Ok(p) => p,
+        Err(_) => {
             return Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header(header::RETRY_AFTER, "3")

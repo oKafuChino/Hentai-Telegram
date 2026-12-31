@@ -45,6 +45,11 @@ export function NodesPage({
   const [editingPriority, setEditingPriority] = useState("0");
   const [savingPriority, setSavingPriority] = useState(false);
 
+  const [editingCompressNode, setEditingCompressNode] = useState<NodeItem | null>(null);
+  const [nodeCompressMode, setNodeCompressMode] = useState<"inherit" | "on" | "off">("inherit");
+  const [nodeCompressThreads, setNodeCompressThreads] = useState("");
+  const [savingNodeCompress, setSavingNodeCompress] = useState(false);
+
   const [confirmRotateNode, setConfirmRotateNode] = useState<NodeItem | null>(null);
   const [confirmDeleteNode, setConfirmDeleteNode] = useState<NodeItem | null>(null);
   const [uninstallConfirmed, setUninstallConfirmed] = useState(false);
@@ -329,6 +334,46 @@ export function NodesPage({
       onToast(err instanceof Error ? err.message : "更新图源配置失败");
     } finally {
       setSavingCaps(false);
+    }
+  };
+
+  const handleSaveNodeCompress = async () => {
+    if (!editingCompressNode) return;
+    const isLocalNode = editingCompressNode.id === "local";
+    const trimmedThreads = nodeCompressThreads.trim();
+    let compressThreads: number | null = null;
+    if (trimmedThreads !== "") {
+      if (!/^\d+$/.test(trimmedThreads)) {
+        onToast("压缩线程数必须是 1 到 16 之间的整数（留空为默认）");
+        return;
+      }
+      const parsed = Number.parseInt(trimmedThreads, 10);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 16) {
+        onToast("压缩线程数必须是 1 到 16 之间的整数（留空为默认）");
+        return;
+      }
+      compressThreads = parsed;
+    }
+    const patch: { compress_enabled?: boolean | null; compress_threads?: number | null } = {
+      compress_threads: compressThreads,
+    };
+    if (!isLocalNode) {
+      patch.compress_enabled =
+        nodeCompressMode === "inherit" ? null : nodeCompressMode === "on";
+    }
+    hapticLight();
+    setSavingNodeCompress(true);
+    try {
+      await api.updateNode(editingCompressNode.id, patch);
+      hapticNotify("success");
+      onToast(`已更新「${editingCompressNode.name}」的压缩设置`);
+      setEditingCompressNode(null);
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "更新节点压缩设置失败");
+    } finally {
+      setSavingNodeCompress(false);
     }
   };
 
@@ -682,6 +727,21 @@ export function NodesPage({
                   >
                     优先级 {node.priority ?? 0}
                   </span>
+                  {isLocal ? (
+                    <span class="badge badge-info" title="主控处理附属节点回传原图的并发压缩线程数">
+                      压缩 {node.effective_compress_threads ?? 2} 线程
+                    </span>
+                  ) : (
+                    <span
+                      class={`badge ${node.effective_compress_enabled ? "badge-ok" : "badge-muted"}`}
+                      title="单节点压缩策略（可覆盖全局设置）"
+                    >
+                      {node.effective_compress_enabled
+                        ? `本地压缩 · ${node.effective_compress_threads ?? 1}线程`
+                        : "主控代压"}
+                      {node.compress_enabled == null ? " (全局)" : ""}
+                    </span>
+                  )}
                 </div>
                 <span class="top-sub">
                   {node.heartbeat_age_seconds != null ? `心跳 ${node.heartbeat_age_seconds}s 前` : "尚未连接"}
@@ -803,6 +863,26 @@ export function NodesPage({
                   }}
                 >
                   优先级
+                </button>
+                <button
+                  class="btn btn-sm"
+                  disabled={isBusy}
+                  onClick={() => {
+                    hapticLight();
+                    setEditingCompressNode(node);
+                    setNodeCompressMode(
+                      node.compress_enabled == null
+                        ? "inherit"
+                        : node.compress_enabled
+                          ? "on"
+                          : "off",
+                    );
+                    setNodeCompressThreads(
+                      node.compress_threads != null ? String(node.compress_threads) : "",
+                    );
+                  }}
+                >
+                  压缩设置
                 </button>
                 {!isLocal && (
                   <>
@@ -1168,6 +1248,105 @@ export function NodesPage({
               </button>
               <button class="btn btn-primary" disabled={savingCaps} onClick={handleSaveCaps}>
                 {savingCaps ? "保存中..." : "保存配置"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editingCompressNode && (
+        <div
+          class="modal-backdrop"
+          onClick={() => !savingNodeCompress && setEditingCompressNode(null)}
+        >
+          <div class="sheet" style={{ maxWidth: "480px" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 8px", fontSize: "16px" }}>
+              节点压缩设置 · {editingCompressNode.name}
+            </h3>
+            {editingCompressNode.id !== "local" && (
+              <div style={{ marginBottom: "14px" }}>
+                <div class="top-sub" style={{ marginBottom: "6px" }}>
+                  是否在该附属节点本地进行图片压缩：
+                </div>
+                <div class="segmented" style={{ width: "100%" }}>
+                  {[
+                    { key: "inherit" as const, label: "跟随全局" },
+                    { key: "on" as const, label: "开启本地压缩" },
+                    { key: "off" as const, label: "交由主控压缩" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      style={{ flex: 1 }}
+                      class={nodeCompressMode === opt.key ? "active" : ""}
+                      onClick={() => setNodeCompressMode(opt.key)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div style={{ marginBottom: "12px" }}>
+              <div class="top-sub" style={{ marginBottom: "6px" }}>
+                {editingCompressNode.id === "local"
+                  ? "主控并发压缩线程数（1–16，留空跟随 WORKER_COMPRESS_CONCURRENCY）："
+                  : "节点本地压缩并发线程数（1–16，留空默认 1 线程）："}
+              </div>
+              <div class="row wrap" style={{ gap: "8px" }}>
+                <input
+                  class="input mono"
+                  type="number"
+                  min={1}
+                  max={16}
+                  step={1}
+                  style={{ width: "100px" }}
+                  placeholder="默认"
+                  value={nodeCompressThreads}
+                  onInput={(e) => setNodeCompressThreads((e.target as HTMLInputElement).value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !savingNodeCompress) handleSaveNodeCompress();
+                  }}
+                />
+                <div class="chips">
+                  {[
+                    { label: "默认", val: "" },
+                    { label: "1", val: "1" },
+                    { label: "2", val: "2" },
+                    { label: "4", val: "4" },
+                    { label: "8", val: "8" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      class={`chip ${nodeCompressThreads.trim() === preset.val ? "active" : ""}`}
+                      onClick={() => setNodeCompressThreads(preset.val)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <p style={{ margin: "0 0 14px", color: "var(--hint)", fontSize: "12px" }}>
+              {editingCompressNode.id === "local"
+                ? "调整后立即作用于主控处理附属节点回传原图的并发压缩队列，无需重启。"
+                : "覆盖全局「图片压缩分工」设置，对新领取的任务/分片生效；需升级附属节点至 v1.0.10+ 才会启用多线程压缩（v1.0.9+ 压缩后自动回传主控）。"}
+            </p>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button
+                class="btn"
+                disabled={savingNodeCompress}
+                onClick={() => setEditingCompressNode(null)}
+              >
+                取消
+              </button>
+              <button
+                class="btn btn-primary"
+                disabled={savingNodeCompress}
+                onClick={handleSaveNodeCompress}
+              >
+                {savingNodeCompress ? "保存中..." : "保存设置"}
               </button>
             </div>
           </div>

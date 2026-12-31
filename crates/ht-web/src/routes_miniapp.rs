@@ -1015,6 +1015,32 @@ pub async fn update_node(
             }
         },
     };
+    let compress_enabled = match body.get("compress_enabled") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Bool(b)) => Some(Some(*b)),
+        Some(_) => {
+            return json_err(
+                "compress_enabled 必须是布尔值或 null",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let compress_threads = match body.get("compress_threads") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => match v.as_i64() {
+            Some(n) if (1..=16).contains(&n) => Some(Some(n)),
+            _ => {
+                return json_err(
+                    "compress_threads 必须是 1 到 16 之间的整数或 null",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        },
+    };
     let capabilities = match body.get("capabilities") {
         None => None,
         Some(Value::Array(a)) => {
@@ -1049,6 +1075,8 @@ pub async fn update_node(
             .and_then(|v| v.as_str())
             .map(String::from),
         priority,
+        compress_enabled,
+        compress_threads,
     };
     let row = match state.db.update_node_config(&node_id, patch) {
         Ok(r) => r,

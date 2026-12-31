@@ -211,6 +211,10 @@ export interface NodeItem {
   drain_requested?: boolean;
   enabled?: boolean;
   priority?: number;
+  compress_enabled?: boolean | null;
+  compress_threads?: number | null;
+  effective_compress_enabled?: boolean;
+  effective_compress_threads?: number;
   token_prefix?: string | null;
   last_error?: string | null;
   last_heartbeat_at: number;

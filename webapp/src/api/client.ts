@@ -123,6 +123,8 @@ export const api = {
       drain_requested?: boolean;
       enabled?: boolean;
       priority?: number;
+      compress_enabled?: boolean | null;
+      compress_threads?: number | null;
     },
   ) =>
     request<{ node: NodeItem }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, {

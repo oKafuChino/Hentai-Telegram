@@ -323,5 +323,22 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit();
     }
+
+    if version < 28 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
+        let cols_n = table_columns(conn, "nodes")?;
+        if !cols_n.contains("compress_enabled") {
+            conn.execute("ALTER TABLE nodes ADD COLUMN compress_enabled INTEGER", [])?;
+        }
+        if !cols_n.contains("compress_threads") {
+            conn.execute("ALTER TABLE nodes ADD COLUMN compress_threads INTEGER", [])?;
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 28;
+             COMMIT;",
+        )?;
+        tx.commit();
+    }
     Ok(())
 }

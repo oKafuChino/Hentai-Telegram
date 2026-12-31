@@ -205,6 +205,10 @@ impl NodeInspector {
             .map(|n| n.name.clone())
             .unwrap_or_else(|| "主节点 (Local)".to_string());
         let local_priority = existing.as_ref().map(|n| n.priority).unwrap_or(0);
+        let local_compress_threads = existing.as_ref().and_then(|n| n.compress_threads);
+        let eff_local_compress_threads = local_compress_threads
+            .unwrap_or(self.settings.worker_compress_concurrency as i64)
+            .clamp(1, 16);
         let last_error = existing.as_ref().and_then(|n| n.last_error.clone());
         let last_hb_epoch = (now - hb_age).max(0.0);
         let caps: Vec<String> = ALL_SOURCES.iter().map(|s| (*s).to_string()).collect();
@@ -235,6 +239,10 @@ impl NodeInspector {
             "drain_requested": drain_requested,
             "enabled": effective_enabled,
             "priority": local_priority,
+            "compress_enabled": true,
+            "compress_threads": local_compress_threads,
+            "effective_compress_enabled": true,
+            "effective_compress_threads": eff_local_compress_threads,
             "token_prefix": Value::Null,
             "last_error": last_error,
             "last_heartbeat_at": last_hb_epoch,
@@ -287,6 +295,14 @@ impl NodeInspector {
             .cloned()
             .unwrap_or_else(|| caps.clone());
 
+        let global_compress_on_master = self
+            .db
+            .get_worker_compress_on_master(self.settings.worker_compress_on_master);
+        let eff_compress_enabled = row
+            .compress_enabled
+            .unwrap_or(!global_compress_on_master);
+        let eff_compress_threads = row.compress_threads.unwrap_or(1).clamp(1, 16);
+
         json!({
             "id": row.id,
             "name": row.name,
@@ -300,6 +316,10 @@ impl NodeInspector {
             "drain_requested": row.drain_requested,
             "enabled": row.enabled,
             "priority": row.priority,
+            "compress_enabled": row.compress_enabled,
+            "compress_threads": row.compress_threads,
+            "effective_compress_enabled": eff_compress_enabled,
+            "effective_compress_threads": eff_compress_threads,
             "token_prefix": row.token_prefix,
             "last_error": row.last_error,
             "last_heartbeat_at": row.last_heartbeat_at,
