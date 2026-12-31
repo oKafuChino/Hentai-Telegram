@@ -28,6 +28,8 @@ pub struct TaskRow {
     pub lease_expires_at: Option<f64>,
     pub started_at: Option<f64>,
     pub uploaded_at: Option<f64>,
+    #[serde(default)]
+    pub is_sharded: bool,
     pub created_at: f64,
     pub updated_at: f64,
     // Optional joined manga columns
@@ -115,6 +117,53 @@ pub struct ClaimedTaskBundle {
     pub task: TaskRow,
     pub chapters: Vec<ChapterRow>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskShardRow {
+    pub id: String,
+    pub task_id: String,
+    pub manga_id: i64,
+    pub chapter_id: i64,
+    pub chapter_ordinal: i64,
+    pub shard_index: i64,
+    pub start_page: i64,
+    pub end_page: i64,
+    pub pages: String,
+    pub result_urls: Option<String>,
+    pub status: String,
+    pub assigned_node_id: Option<String>,
+    pub lease_token: Option<String>,
+    pub lease_expires_at: Option<f64>,
+    pub attempts: i64,
+    pub next_at: f64,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimedShardBundle {
+    pub shard: TaskShardRow,
+    pub total_shards: i64,
+    pub task: TaskRow,
+    pub chapter: ChapterRow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardPlanChapter {
+    pub chapter_id: i64,
+    pub chapter_ordinal: i64,
+    pub pages: Vec<ht_core::Page>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardingConfig {
+    pub enabled: bool,
+    pub shard_pages: usize,
+}
+
+pub const SHARDING_CONFIG_DB_KEY: &str = "experimental_shard_config";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseRenewalResult {

@@ -116,6 +116,106 @@ pub async fn claim_task(
         );
     }
 
+    let supports_sharding = val
+        .get("supports_sharding")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let storage = state.syncer.storage();
+    let storage_cfg = if storage.is_cloud_enabled() {
+        json!({
+            "mode": "presigned_s3",
+            "primary": storage.effective_primary().as_str(),
+            "backup": storage.effective_backup().map(|b| b.as_str()),
+        })
+    } else {
+        json!({
+            "mode": "http",
+            "upload_url": state.settings.telegraph_upload_url,
+            "primary": storage.effective_primary().as_str(),
+            "backup": storage.effective_backup().map(|b| b.as_str()),
+        })
+    };
+
+    if supports_sharding {
+        match state.db.claim_shard(
+            &node.id,
+            caps.as_deref(),
+            state.settings.node_lease_seconds as f64,
+            90.0,
+            10.0,
+        ) {
+            Ok(Some(sb)) => {
+                let snap: Value =
+                    serde_json::from_str(&sb.task.snapshot).unwrap_or_else(|_| json!({}));
+                let source = sb
+                    .task
+                    .source
+                    .clone()
+                    .or_else(|| {
+                        snap.get("source")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                    })
+                    .unwrap_or_else(|| "jmcomic".to_string());
+                let source_id = sb
+                    .task
+                    .jm_id
+                    .clone()
+                    .or_else(|| {
+                        snap.get("source_id")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                    })
+                    .unwrap_or_default();
+                let pages_val: Value =
+                    serde_json::from_str(&sb.shard.pages).unwrap_or_else(|_| json!([]));
+                return json_ok(
+                    json!({
+                        "task": {
+                            "id": sb.task.id,
+                            "manga_id": sb.task.manga_id,
+                            "source": source,
+                            "source_id": source_id,
+                            "display_id": if source_id.is_empty() { String::new() } else { manga_display_id(&source, &source_id) },
+                            "snapshot": snap,
+                            "attempts": sb.shard.attempts,
+                            "lease_token": sb.shard.lease_token,
+                            "lease_expires_at": sb.shard.lease_expires_at,
+                        },
+                        "shard": {
+                            "id": sb.shard.id,
+                            "chapter_id": sb.shard.chapter_id,
+                            "chapter_ordinal": sb.shard.chapter_ordinal,
+                            "shard_index": sb.shard.shard_index,
+                            "total_shards": sb.total_shards,
+                            "start_page": sb.shard.start_page,
+                            "end_page": sb.shard.end_page,
+                        },
+                        "chapters": [{
+                            "id": sb.chapter.id,
+                            "source_id": sb.chapter.source_id,
+                            "ordinal": sb.chapter.ordinal,
+                            "title": sb.chapter.title,
+                            "pages": pages_val,
+                            "image_urls": Value::Null,
+                            "telegraph_url": Value::Null,
+                        }],
+                        "policy": state.settings.image_policy(),
+                        "storage": storage_cfg,
+                        "compress_on_master": state.settings.worker_compress_on_master,
+                        "lease_seconds": state.settings.node_lease_seconds,
+                        "heartbeat_interval": state.settings.node_heartbeat_interval,
+                    }),
+                    StatusCode::OK,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR")
+            }
+        }
+    }
+
     let bundle = match state.db.claim_task(
         &node.id,
         caps.as_deref(),
@@ -167,22 +267,6 @@ pub async fn claim_task(
         })
         .collect();
 
-    let storage = state.syncer.storage();
-    let storage_cfg = if storage.is_cloud_enabled() {
-        json!({
-            "mode": "presigned_s3",
-            "primary": storage.effective_primary().as_str(),
-            "backup": storage.effective_backup().map(|b| b.as_str()),
-        })
-    } else {
-        json!({
-            "mode": "http",
-            "upload_url": state.settings.telegraph_upload_url,
-            "primary": storage.effective_primary().as_str(),
-            "backup": storage.effective_backup().map(|b| b.as_str()),
-        })
-    };
-
     json_ok(
         json!({
             "task": {
@@ -218,6 +302,25 @@ pub async fn task_progress(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
+    if let Some(shard_id) = body
+        .get("shard_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match state.db.renew_shard_lease(
+            shard_id,
+            &node.id,
+            lease_token,
+            state.settings.node_lease_seconds as f64,
+        ) {
+            Ok(res) => json_ok(
+                serde_json::to_value(res).unwrap_or(json!({})),
+                StatusCode::OK,
+            ),
+            Err(e) => worker_err(e),
+        };
+    }
     match state.db.renew_task_lease(
         &task_id,
         &node.id,
@@ -320,6 +423,46 @@ pub async fn complete_task(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
+    if let Some(shard_id) = body
+        .get("shard_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut page_urls = std::collections::BTreeMap::new();
+        let Some(map) = body.get("page_urls").and_then(|v| v.as_object()) else {
+            return json_err(
+                "分片完成请求缺少 page_urls 映射",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            );
+        };
+        for (k, v) in map {
+            let Ok(pg) = k.parse::<u32>() else {
+                return json_err("page_urls 键必须是页码", StatusCode::BAD_REQUEST, "BAD_REQUEST");
+            };
+            let validated = match validate_image_urls_field(v) {
+                Ok(norm) => serde_json::from_value::<Vec<String>>(norm).unwrap_or_default(),
+                Err(msg) => return json_err(msg, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+            };
+            page_urls.insert(pg, validated);
+        }
+        return match state
+            .db
+            .complete_shard(shard_id, &node.id, lease_token, &page_urls)
+        {
+            Ok((shard, all_ready)) => json_ok(
+                json!({
+                    "task_id": shard.task_id,
+                    "shard_id": shard.id,
+                    "status": shard.status,
+                    "all_ready": all_ready,
+                }),
+                StatusCode::OK,
+            ),
+            Err(e) => worker_err(e),
+        };
+    }
     let chapters: Option<Vec<CompleteChapterInput>> = match body.get("chapters") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) => {
@@ -414,6 +557,34 @@ pub async fn fail_task(
         .get("error")
         .and_then(|v| v.as_str())
         .unwrap_or("工作节点下载失败");
+    if let Some(shard_id) = body
+        .get("shard_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match state.db.fail_shard_lease(
+            shard_id,
+            &node.id,
+            lease_token,
+            error_code,
+            error,
+            retryable,
+            delay,
+            cancelled,
+            state.settings.retry_max_attempts,
+        ) {
+            Ok(shard) => json_ok(
+                json!({
+                    "task_id": shard.task_id,
+                    "shard_id": shard.id,
+                    "status": shard.status,
+                }),
+                StatusCode::OK,
+            ),
+            Err(e) => worker_err(e),
+        };
+    }
     match state.db.fail_task_lease(
         &task_id,
         &node.id,
@@ -471,9 +642,26 @@ pub async fn presign_upload(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let task = match state.db.verify_task_lease(task_id, &node.id, lease_token) {
-        Ok(t) => t,
-        Err(e) => return worker_err(e),
+    let task = if let Some(shard_id) = body
+        .get("shard_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match state.db.verify_shard_lease(shard_id, &node.id, lease_token) {
+            Ok((shard, t)) => {
+                if shard.task_id != task_id {
+                    return json_err("分片与任务不匹配", StatusCode::BAD_REQUEST, "BAD_REQUEST");
+                }
+                t
+            }
+            Err(e) => return worker_err(e),
+        }
+    } else {
+        match state.db.verify_task_lease(task_id, &node.id, lease_token) {
+            Ok(t) => t,
+            Err(e) => return worker_err(e),
+        }
     };
     if task.cancel_requested {
         return json_err("任务已请求取消", StatusCode::CONFLICT, "LEASE_CONFLICT");
@@ -652,9 +840,36 @@ pub async fn upload_raw_page(
         },
     };
 
-    let task = match state.db.verify_task_lease(&task_id, &node.id, &lease_token) {
-        Ok(t) => t,
-        Err(e) => return worker_err(e),
+    let shard_id = headers
+        .get("x-shard-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let task = if let Some(ref sid) = shard_id {
+        match state.db.verify_shard_lease(sid, &node.id, &lease_token) {
+            Ok((shard, t)) => {
+                if shard.task_id != task_id
+                    || shard.chapter_id != chapter_id
+                    || (page_number as i64) < shard.start_page
+                    || (page_number as i64) > shard.end_page
+                {
+                    return json_err(
+                        "分片与上传页码不匹配",
+                        StatusCode::BAD_REQUEST,
+                        "BAD_REQUEST",
+                    );
+                }
+                t
+            }
+            Err(e) => return worker_err(e),
+        }
+    } else {
+        match state.db.verify_task_lease(&task_id, &node.id, &lease_token) {
+            Ok(t) => t,
+            Err(e) => return worker_err(e),
+        }
     };
     if task.cancel_requested {
         return json_err("任务已请求取消", StatusCode::CONFLICT, "LEASE_CONFLICT");

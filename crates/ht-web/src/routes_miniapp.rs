@@ -755,7 +755,77 @@ pub async fn retry_task(
 }
 
 pub async fn get_nodes(State(state): State<AppState>) -> Response {
-    json_ok(state.inspector.list_nodes_payload().await, StatusCode::OK)
+    let mut payload = state.inspector.list_nodes_payload().await;
+    let shard_cfg = state.db.get_sharding_config(
+        state.settings.experimental_shard_enabled,
+        state.settings.experimental_shard_pages,
+    );
+    if let Some(summary) = payload.get_mut("summary").and_then(|v| v.as_object_mut()) {
+        summary.insert(
+            "sharding".to_string(),
+            json!({
+                "enabled": shard_cfg.enabled,
+                "shard_pages": shard_cfg.shard_pages,
+            }),
+        );
+    }
+    json_ok(payload, StatusCode::OK)
+}
+
+pub async fn get_sharding(State(state): State<AppState>) -> Response {
+    let cfg = state.db.get_sharding_config(
+        state.settings.experimental_shard_enabled,
+        state.settings.experimental_shard_pages,
+    );
+    json_ok(
+        json!({ "enabled": cfg.enabled, "shard_pages": cfg.shard_pages }),
+        StatusCode::OK,
+    )
+}
+
+pub async fn update_sharding(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let current = state.db.get_sharding_config(
+        state.settings.experimental_shard_enabled,
+        state.settings.experimental_shard_pages,
+    );
+    let enabled = match body.get("enabled") {
+        None | Some(Value::Null) => current.enabled,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return json_err(
+                "enabled 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let shard_pages = match body.get("shard_pages") {
+        None | Some(Value::Null) => current.shard_pages,
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v <= 64 => v as usize,
+            _ => {
+                return json_err(
+                    "shard_pages 必须是 0 到 64 之间的整数（0 为自动切分）",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                )
+            }
+        },
+        Some(_) => {
+            return json_err(
+                "shard_pages 必须是 0 到 64 之间的整数",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    match state.db.set_sharding_config(enabled, shard_pages) {
+        Ok(cfg) => json_ok(
+            json!({ "enabled": cfg.enabled, "shard_pages": cfg.shard_pages }),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(e.to_string(), StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+    }
 }
 
 pub async fn create_node(State(state): State<AppState>, Json(body): Json<Value>) -> Response {

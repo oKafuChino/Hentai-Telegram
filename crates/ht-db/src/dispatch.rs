@@ -66,7 +66,8 @@ pub(crate) fn reclaim_expired_leases_tx(db: &Connection, now: f64) -> Result<usi
     for nid in affected {
         refresh_node_active_count_tx(db, &nid, now)?;
     }
-    Ok(expired.len())
+    let shard_reclaimed = crate::shards::reclaim_expired_shards_tx(db, now)?;
+    Ok(expired.len() + shard_reclaimed)
 }
 
 fn verify_lease_tx(
@@ -243,6 +244,7 @@ impl Db {
                 "SELECT t.id, m.source, t.created_at \
                  FROM tasks t JOIN manga m ON m.id = t.manga_id \
                  WHERE (t.status='QUEUED' OR (t.status='RETRY_WAIT' AND t.phase!='publish' AND t.next_at <= ?)) \
+                 AND t.is_sharded = 0 \
                  AND t.assigned_node_id IS NULL AND t.cancel_requested = 0 \
                  AND LOWER(m.source) IN ({ph}) \
                  ORDER BY t.created_at ASC, t.rowid ASC LIMIT 100"

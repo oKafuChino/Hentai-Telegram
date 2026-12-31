@@ -8,6 +8,7 @@ use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -119,21 +120,27 @@ impl MasterClient {
         let payload = json!({
             "capabilities": capabilities,
             "meta": meta,
+            "supports_sharding": true,
         });
         self.post_json("/api/worker/v1/tasks/claim", &payload, true)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn report_progress(
         &self,
         task_id: &str,
         lease_token: &str,
+        shard_id: Option<&str>,
         status: Option<&str>,
         phase: Option<&str>,
         progress: Option<&str>,
     ) -> Result<ProgressResponse, AgentError> {
         let mut payload = serde_json::Map::new();
         payload.insert("lease_token".to_string(), json!(lease_token));
+        if let Some(sid) = shard_id {
+            payload.insert("shard_id".to_string(), json!(sid));
+        }
         if let Some(s) = status {
             payload.insert("status".to_string(), json!(s));
         }
@@ -187,25 +194,47 @@ impl MasterClient {
         Ok(())
     }
 
+    pub async fn complete_shard(
+        &self,
+        task_id: &str,
+        shard_id: &str,
+        lease_token: &str,
+        page_urls: &BTreeMap<u32, Vec<String>>,
+    ) -> Result<(), AgentError> {
+        let payload = json!({
+            "lease_token": lease_token,
+            "shard_id": shard_id,
+            "page_urls": page_urls,
+        });
+        Self::validate_task_id(task_id)?;
+        Self::validate_task_id(shard_id)?;
+        let path = format!("/api/worker/v1/tasks/{task_id}/complete");
+        let _: Option<Value> = self.post_json(&path, &payload, false).await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn fail_task(
         &self,
         task_id: &str,
         lease_token: &str,
+        shard_id: Option<&str>,
         error_code: &str,
         error: &str,
         retryable: bool,
         delay: f64,
         cancelled: bool,
     ) -> Result<(), AgentError> {
-        let payload = json!({
-            "lease_token": lease_token,
-            "error_code": error_code,
-            "error": error,
-            "retryable": retryable,
-            "delay": delay,
-            "cancelled": cancelled,
-        });
+        let mut payload = serde_json::Map::new();
+        payload.insert("lease_token".to_string(), json!(lease_token));
+        if let Some(sid) = shard_id {
+            payload.insert("shard_id".to_string(), json!(sid));
+        }
+        payload.insert("error_code".to_string(), json!(error_code));
+        payload.insert("error".to_string(), json!(error));
+        payload.insert("retryable".to_string(), json!(retryable));
+        payload.insert("delay".to_string(), json!(delay));
+        payload.insert("cancelled".to_string(), json!(cancelled));
         Self::validate_task_id(task_id)?;
         let path = format!("/api/worker/v1/tasks/{task_id}/fail");
         let _: Option<Value> = self.post_json(&path, &payload, false).await?;
@@ -228,17 +257,20 @@ impl MasterClient {
         &self,
         task_id: &str,
         lease_token: &str,
+        shard_id: Option<&str>,
         chapter_ordinal: i64,
         page_token: &str,
         ext: &str,
     ) -> Result<PresignResponse, AgentError> {
-        let payload = json!({
-            "task_id": task_id,
-            "lease_token": lease_token,
-            "chapter_ordinal": chapter_ordinal,
-            "page_token": page_token,
-            "ext": ext,
-        });
+        let mut payload = serde_json::Map::new();
+        payload.insert("task_id".to_string(), json!(task_id));
+        payload.insert("lease_token".to_string(), json!(lease_token));
+        if let Some(sid) = shard_id {
+            payload.insert("shard_id".to_string(), json!(sid));
+        }
+        payload.insert("chapter_ordinal".to_string(), json!(chapter_ordinal));
+        payload.insert("page_token".to_string(), json!(page_token));
+        payload.insert("ext".to_string(), json!(ext));
         let data = self
             .post_json("/api/worker/v1/storage/presign", &payload, false)
             .await?;
@@ -255,6 +287,7 @@ impl MasterClient {
         chapter_id: i64,
         page_number: u32,
         lease_token: &str,
+        shard_id: Option<&str>,
         chapter_ordinal: i64,
         is_first_image: bool,
         descramble_segments: usize,
@@ -288,7 +321,7 @@ impl MasterClient {
             let file = tokio::fs::File::open(file_path).await.map_err(|e| {
                 AgentError::job("FILESYSTEM", format!("打开原始图片失败: {e}"), false)
             })?;
-            let resp = upload_http
+            let mut req = upload_http
                 .post(&url)
                 .timeout(Duration::from_secs(90))
                 .bearer_auth(&self.token)
@@ -300,7 +333,11 @@ impl MasterClient {
                 )
                 .header("X-Descramble-Segments", descramble_segments.to_string())
                 .header("Content-Type", "application/octet-stream")
-                .header("Content-Length", file_len.to_string())
+                .header("Content-Length", file_len.to_string());
+            if let Some(sid) = shard_id {
+                req = req.header("X-Shard-Id", sid);
+            }
+            let resp = req
                 .body(reqwest::Body::from(file))
                 .send()
                 .await;

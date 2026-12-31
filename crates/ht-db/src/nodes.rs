@@ -49,7 +49,7 @@ pub(crate) fn refresh_node_active_count_tx(
     node_id: &str,
     now: f64,
 ) -> Result<i64, JobError> {
-    let cnt: i64 = db
+    let task_cnt: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM tasks WHERE assigned_node_id=? \
              AND status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED')",
@@ -57,6 +57,15 @@ pub(crate) fn refresh_node_active_count_tx(
             |r| r.get(0),
         )
         .map_err(db_err)?;
+    let shard_cnt: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM task_shards WHERE assigned_node_id=? \
+             AND status='RUNNING'",
+            [node_id],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let cnt = task_cnt + shard_cnt;
     db.execute(
         "UPDATE nodes SET active_tasks=?, updated_at=? WHERE id=?",
         params![cnt, now, node_id],
@@ -373,8 +382,9 @@ impl Db {
             }
             let active: i64 = db
                 .query_row(
-                    "SELECT COUNT(*) FROM tasks WHERE assigned_node_id=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED')",
-                    [node_id],
+                    "SELECT (SELECT COUNT(*) FROM tasks WHERE assigned_node_id=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED')) + \
+                     (SELECT COUNT(*) FROM task_shards WHERE assigned_node_id=? AND status='RUNNING')",
+                    params![node_id, node_id],
                     |r| r.get(0),
                 )
                 .map_err(db_err)?;
@@ -488,16 +498,16 @@ impl Db {
 
             let mut cancel_requested = false;
             if let Some(tid) = active_task_id {
-                let res: Option<(i64, Option<String>)> = db
+                let res: Option<(i64, Option<String>, i64)> = db
                     .query_row(
-                        "SELECT cancel_requested, assigned_node_id FROM tasks WHERE id=?",
+                        "SELECT cancel_requested, assigned_node_id, is_sharded FROM tasks WHERE id=?",
                         [tid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(db_err)?;
-                if let Some((cr, assigned)) = res {
-                    if cr != 0 && assigned.as_deref() == Some(node_id) {
+                if let Some((cr, assigned, is_sharded)) = res {
+                    if cr != 0 && (assigned.as_deref() == Some(node_id) || is_sharded != 0) {
                         cancel_requested = true;
                     }
                 }
@@ -560,6 +570,65 @@ impl Db {
                         id,
                         status,
                         progress,
+                        title,
+                        source,
+                        source_id,
+                    },
+                );
+            }
+            drop(stmt);
+
+            let mut shard_stmt = db
+                .prepare(
+                    "SELECT s.task_id, s.assigned_node_id, s.chapter_ordinal, s.start_page, s.end_page, \
+                     t.snapshot, m.title, m.source, m.source_id \
+                     FROM task_shards s \
+                     JOIN tasks t ON t.id = s.task_id \
+                     LEFT JOIN manga m ON m.id = s.manga_id \
+                     WHERE s.assigned_node_id IS NOT NULL AND s.status='RUNNING' \
+                     ORDER BY s.updated_at DESC",
+                )
+                .map_err(db_err)?;
+            let shard_rows = shard_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            for item in shard_rows {
+                let (tid, nid, ch_ord, start_p, end_p, snapshot, m_title, m_src, m_sid) =
+                    item.map_err(db_err)?;
+                if map.contains_key(&nid) {
+                    continue;
+                }
+                let snap: Value = serde_json::from_str(&snapshot).unwrap_or_else(|_| json!({}));
+                let title = m_title
+                    .or_else(|| snap.get("title").and_then(|v| v.as_str()).map(String::from))
+                    .unwrap_or_default()
+                    .chars()
+                    .take(120)
+                    .collect();
+                let source = m_src
+                    .or_else(|| snap.get("source").and_then(|v| v.as_str()).map(String::from))
+                    .unwrap_or_default();
+                let source_id = m_sid
+                    .or_else(|| snap.get("source_id").and_then(|v| v.as_str()).map(String::from))
+                    .unwrap_or_default();
+                map.insert(
+                    nid,
+                    NodeActiveTask {
+                        id: tid,
+                        status: "DOWNLOADING".to_string(),
+                        progress: format!("分片任务 · 第{ch_ord}话 P{start_p}-{end_p}"),
                         title,
                         source,
                         source_id,

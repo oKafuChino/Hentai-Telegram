@@ -345,6 +345,10 @@ export interface NodesPayload {
     local_worker_enabled?: boolean;
     dispatch_policy?: string;
     public_url?: string;
+    sharding?: {
+      enabled: boolean;
+      shard_pages: number;
+    };
   };
   nodes: NodeItem[];
   sources_config: Record<

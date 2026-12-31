@@ -12,7 +12,7 @@ use crate::upload::{upload_catbox, upload_presigned_s3};
 use ht_media::optimize_and_slice_page;
 use ht_providers::jmcomic::descramble_dynamic_image;
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -279,12 +279,14 @@ impl AgentRunner {
     async fn execute_claimed(&self, claimed: ClaimResponse) {
         let task_id = claimed.task.id.clone();
         let lease_token = claimed.task.lease_token.clone();
-        if task_id.is_empty()
-            || task_id.len() > 128
-            || !task_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        let shard_id = claimed.shard.as_ref().map(|s| s.id.clone());
+        let valid_id = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if !valid_id(&task_id) || shard_id.as_deref().is_some_and(|sid| !valid_id(sid)) {
             let log = serde_json::json!({
                 "level": "WARNING",
                 "event": "invalid_task_id_rejected",
@@ -293,7 +295,8 @@ impl AgentRunner {
             eprintln!("{log}");
             return;
         }
-        let task_stage = self.staging.join(&task_id);
+        let stage_name = shard_id.as_deref().unwrap_or(task_id.as_str());
+        let task_stage = self.staging.join(stage_name);
         let _ = tokio::fs::create_dir_all(&task_stage).await;
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -303,6 +306,7 @@ impl AgentRunner {
         let keepalive_client = self.client.clone();
         let keepalive_tid = task_id.clone();
         let keepalive_tok = lease_token.clone();
+        let keepalive_sid = shard_id.clone();
         let keepalive_cancel = cancel_flag.clone();
         let keepalive_lost = lease_lost_flag.clone();
         let keepalive = tokio::spawn(async move {
@@ -310,7 +314,14 @@ impl AgentRunner {
             loop {
                 tokio::time::sleep(hb_interval).await;
                 match keepalive_client
-                    .report_progress(&keepalive_tid, &keepalive_tok, None, None, None)
+                    .report_progress(
+                        &keepalive_tid,
+                        &keepalive_tok,
+                        keepalive_sid.as_deref(),
+                        None,
+                        None,
+                        None,
+                    )
                     .await
                 {
                     Ok(res) => {
@@ -344,16 +355,22 @@ impl AgentRunner {
         let _ = tokio::fs::remove_dir_all(&task_stage).await;
 
         match result {
-            Ok(chapters_payload) => {
-                if let Err(err) = self
-                    .client
-                    .complete_task(&task_id, &lease_token, &chapters_payload)
-                    .await
-                {
+            Ok((chapters_payload, shard_page_urls)) => {
+                let finish_res = if let Some(sid) = shard_id.as_deref() {
+                    self.client
+                        .complete_shard(&task_id, sid, &lease_token, &shard_page_urls)
+                        .await
+                } else {
+                    self.client
+                        .complete_task(&task_id, &lease_token, &chapters_payload)
+                        .await
+                };
+                if let Err(err) = finish_res {
                     let log = serde_json::json!({
                         "level": "WARNING",
                         "event": "complete_failed",
                         "task": task_id,
+                        "shard": shard_id,
                         "error": err.to_string(),
                     });
                     eprintln!("{log}");
@@ -364,6 +381,7 @@ impl AgentRunner {
                     "level": "WARNING",
                     "event": "lease_lost",
                     "task": task_id,
+                    "shard": shard_id,
                     "error": msg,
                 });
                 eprintln!("{log}");
@@ -374,6 +392,7 @@ impl AgentRunner {
                     .fail_task(
                         &task_id,
                         &lease_token,
+                        shard_id.as_deref(),
                         "CANCELLED",
                         "任务已取消",
                         false,
@@ -388,6 +407,7 @@ impl AgentRunner {
                     .fail_task(
                         &task_id,
                         &lease_token,
+                        shard_id.as_deref(),
                         err.code(),
                         &err.to_string(),
                         err.retryable(),
@@ -418,9 +438,11 @@ impl AgentRunner {
         task_stage: &Path,
         cancel: &Arc<AtomicBool>,
         lost: &Arc<AtomicBool>,
-    ) -> Result<Vec<CompleteChapterPayload>, AgentError> {
+    ) -> Result<(Vec<CompleteChapterPayload>, BTreeMap<u32, Vec<String>>), AgentError> {
         let task_id = &claimed.task.id;
         let lease_token = &claimed.task.lease_token;
+        let shard_id = claimed.shard.as_ref().map(|s| s.id.as_str());
+        let is_shard = claimed.shard.is_some();
         let source = claimed.task.snapshot.source.as_str();
         let policy = &claimed.policy;
         let storage_mode = claimed.storage.mode.as_str();
@@ -442,6 +464,7 @@ impl AgentRunner {
         let total_chapters = claimed.chapters.len();
         let mut completed_payloads: Vec<CompleteChapterPayload> =
             Vec::with_capacity(total_chapters);
+        let mut shard_page_urls: BTreeMap<u32, Vec<String>> = BTreeMap::new();
         let mut last_progress_at = Instant::now() - Duration::from_secs(10);
 
         for (ch_idx, chapter) in claimed.chapters.iter().enumerate() {
@@ -479,6 +502,7 @@ impl AgentRunner {
                         .report_progress(
                             task_id,
                             lease_token,
+                            shard_id,
                             Some("DOWNLOADING"),
                             Some("download"),
                             Some(&msg),
@@ -496,13 +520,21 @@ impl AgentRunner {
                             false,
                         ));
                     }
-                    let cp = self
-                        .client
-                        .checkpoint_chapter(task_id, chapter.id, lease_token, Some(&fetched), None)
-                        .await?;
-                    if cp.cancel_requested {
-                        cancel.store(true, Ordering::SeqCst);
-                        return Err(AgentError::Cancelled);
+                    if !is_shard {
+                        let cp = self
+                            .client
+                            .checkpoint_chapter(
+                                task_id,
+                                chapter.id,
+                                lease_token,
+                                Some(&fetched),
+                                None,
+                            )
+                            .await?;
+                        if cp.cancel_requested {
+                            cancel.store(true, Ordering::SeqCst);
+                            return Err(AgentError::Cancelled);
+                        }
                     }
                     fetched
                 }
@@ -515,16 +547,29 @@ impl AgentRunner {
                     AgentError::job("FILESYSTEM", format!("创建章节缓存目录失败: {e}"), false)
                 })?;
 
-            let msg = format!(
-                "章节 {}/{total_chapters}: 正在下载图片 (0/{})",
-                chapter.ordinal,
-                pages.len()
-            );
+            let msg = if let Some(sh) = claimed.shard.as_ref() {
+                format!(
+                    "分片 {}/{} (第{}话 P{}-{}): 正在下载图片 (0/{})",
+                    sh.shard_index + 1,
+                    sh.total_shards,
+                    sh.chapter_ordinal,
+                    sh.start_page,
+                    sh.end_page,
+                    pages.len()
+                )
+            } else {
+                format!(
+                    "章节 {}/{total_chapters}: 正在下载图片 (0/{})",
+                    chapter.ordinal,
+                    pages.len()
+                )
+            };
             let res = self
                 .client
                 .report_progress(
                     task_id,
                     lease_token,
+                    shard_id,
                     Some("DOWNLOADING"),
                     Some("download"),
                     Some(&msg),
@@ -658,14 +703,19 @@ impl AgentRunner {
             // Optimize & upload ONE page at a time to keep peak RSS and CPU ultra-low
             let mut image_urls: Vec<String> = Vec::with_capacity(pages.len());
             let total_pages = pages.len();
-            for page in &pages {
+            for (page_idx, page) in pages.iter().enumerate() {
                 self.check_guards(cancel, lost)?;
                 let img_path = find_staged_page(&chapter_stage, page.number).ok_or_else(|| {
                     AgentError::job("BAD_IMAGE", format!("缺少图片 {}", page.number), false)
                 })?;
 
-                let is_first_image = ch_idx == 0 && page.number == 1;
+                let is_first_image = if is_shard {
+                    chapter.ordinal == 1 && page.number == 1
+                } else {
+                    ch_idx == 0 && page.number == 1
+                };
                 let descramble_segments = page_segments.remove(&page.number).unwrap_or(0);
+                let mut page_uploaded_urls: Vec<String> = Vec::new();
                 if compress_on_master {
                     let urls = self
                         .client
@@ -675,6 +725,7 @@ impl AgentRunner {
                             chapter.id,
                             page.number,
                             lease_token,
+                            shard_id,
                             chapter.ordinal,
                             is_first_image,
                             descramble_segments,
@@ -683,6 +734,9 @@ impl AgentRunner {
                             lost,
                         )
                         .await?;
+                    if is_shard {
+                        page_uploaded_urls.extend(urls.iter().cloned());
+                    }
                     image_urls.extend(urls);
                     let _ = tokio::fs::remove_file(&img_path).await;
                 } else {
@@ -727,6 +781,7 @@ impl AgentRunner {
                                 &self.http,
                                 task_id,
                                 lease_token,
+                                shard_id,
                                 upload_file,
                                 chapter.ordinal,
                                 &page_token,
@@ -751,24 +806,43 @@ impl AgentRunner {
                             )
                             .await?
                         };
+                        if is_shard {
+                            page_uploaded_urls.push(url.clone());
+                        }
                         image_urls.push(url);
                         let _ = tokio::fs::remove_file(upload_file).await;
                     }
                 }
+                if is_shard {
+                    shard_page_urls.insert(page.number, page_uploaded_urls);
+                }
 
+                let done_pages = page_idx + 1;
                 if last_progress_at.elapsed() >= Duration::from_secs(2)
-                    || page.number as usize == total_pages
+                    || done_pages == total_pages
                 {
                     last_progress_at = Instant::now();
-                    let msg = format!(
-                        "章节 {}/{total_chapters}: 正在上传图片 ({}/{total_pages})",
-                        chapter.ordinal, page.number
-                    );
+                    let msg = if let Some(sh) = claimed.shard.as_ref() {
+                        format!(
+                            "分片 {}/{} (第{}话 P{}-{}): 正在上传图片 ({done_pages}/{total_pages})",
+                            sh.shard_index + 1,
+                            sh.total_shards,
+                            sh.chapter_ordinal,
+                            sh.start_page,
+                            sh.end_page,
+                        )
+                    } else {
+                        format!(
+                            "章节 {}/{total_chapters}: 正在上传图片 ({done_pages}/{total_pages})",
+                            chapter.ordinal
+                        )
+                    };
                     let res = self
                         .client
                         .report_progress(
                             task_id,
                             lease_token,
+                            shard_id,
                             Some("UPLOADING"),
                             Some("upload"),
                             Some(&msg),
@@ -781,30 +855,32 @@ impl AgentRunner {
                 }
             }
 
-            let cp = self
-                .client
-                .checkpoint_chapter(
-                    task_id,
-                    chapter.id,
-                    lease_token,
-                    Some(&pages),
-                    Some(&image_urls),
-                )
-                .await?;
-            if cp.cancel_requested {
-                cancel.store(true, Ordering::SeqCst);
-                return Err(AgentError::Cancelled);
-            }
+            if !is_shard {
+                let cp = self
+                    .client
+                    .checkpoint_chapter(
+                        task_id,
+                        chapter.id,
+                        lease_token,
+                        Some(&pages),
+                        Some(&image_urls),
+                    )
+                    .await?;
+                if cp.cancel_requested {
+                    cancel.store(true, Ordering::SeqCst);
+                    return Err(AgentError::Cancelled);
+                }
 
-            completed_payloads.push(CompleteChapterPayload {
-                chapter_id: chapter.id,
-                pages,
-                image_urls,
-            });
+                completed_payloads.push(CompleteChapterPayload {
+                    chapter_id: chapter.id,
+                    pages,
+                    image_urls,
+                });
+            }
             let _ = tokio::fs::remove_dir_all(&chapter_stage).await;
         }
 
-        Ok(completed_payloads)
+        Ok((completed_payloads, shard_page_urls))
     }
 }
 

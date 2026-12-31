@@ -469,6 +469,11 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         handles.push(tokio::spawn(async move {
             wr.run_lease_reaper_loop(cr).await;
         }));
+        let ws = worker.clone();
+        let cs = cancel.clone();
+        handles.push(tokio::spawn(async move {
+            ws.run_shard_planner_loop(cs).await;
+        }));
     }
 
     // Telegram Bot polling + progress updater

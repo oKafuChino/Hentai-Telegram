@@ -1,8 +1,10 @@
 # Hentai-Telegram Rust 附属节点 Agent (`agent-rs`)
 
-专为低配 VPS / 小内存环境（Ubuntu / Debian / Alpine，无需 Docker）设计的超轻量原生 Rust 下载节点，完全兼容 Master 的 `/api/worker/v1/*` Pull 协议，**严格约束每个节点同时仅下载 1 本漫画**。
+专为低配 VPS / 小内存环境（Ubuntu / Debian / Alpine，无需 Docker）设计的超轻量原生 Rust 下载节点，完全兼容 Master 的 `/api/worker/v1/*` Pull 协议，**严格约束每个节点同时仅执行 1 个任务单元（整本任务或实验性分片子任务）**。
 
 ## 为何占用极低
+
+- **支持实验性分片并行下载**：当 Master 开启「任务分片并行下载」后，Agent 会自动上报 `supports_sharding: true` 并领取页级分片子任务；旧版 Agent 仍保持向后兼容，仅领取整本任务。
 
 - **原生静态二进制，无需 Docker / Python**：基于 `musl` 静态编译，可直接运行在 **Ubuntu / Debian / Alpine**（`x86_64` / `aarch64`）。
 - **单线程 Tokio 运行时**（`current_thread`）：避免多线程栈内存开销。

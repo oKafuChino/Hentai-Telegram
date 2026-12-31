@@ -280,5 +280,48 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit();
     }
+
+    if version < 27 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
+        let cols_t = table_columns(conn, "tasks")?;
+        if !cols_t.contains("is_sharded") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN is_sharded INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS task_shards (
+                 id TEXT PRIMARY KEY,
+                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                 manga_id INTEGER NOT NULL REFERENCES manga(id) ON DELETE CASCADE,
+                 chapter_id INTEGER NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+                 chapter_ordinal INTEGER NOT NULL,
+                 shard_index INTEGER NOT NULL,
+                 start_page INTEGER NOT NULL,
+                 end_page INTEGER NOT NULL,
+                 pages TEXT NOT NULL,
+                 result_urls TEXT,
+                 status TEXT NOT NULL DEFAULT 'PENDING',
+                 assigned_node_id TEXT,
+                 lease_token TEXT,
+                 lease_expires_at REAL,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 next_at REAL NOT NULL DEFAULT 0,
+                 error_code TEXT,
+                 error TEXT,
+                 created_at REAL NOT NULL,
+                 updated_at REAL NOT NULL,
+                 UNIQUE(task_id, chapter_id, shard_index)
+             );
+             CREATE INDEX IF NOT EXISTS task_shards_ready ON task_shards(status, next_at, created_at);
+             CREATE INDEX IF NOT EXISTS task_shards_task ON task_shards(task_id, status);
+             CREATE INDEX IF NOT EXISTS task_shards_node_lease ON task_shards(assigned_node_id, lease_expires_at);
+             PRAGMA user_version = 27;
+             COMMIT;",
+        )?;
+        tx.commit();
+    }
     Ok(())
 }

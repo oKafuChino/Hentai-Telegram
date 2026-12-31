@@ -144,6 +144,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ force }),
     }),
+  updateSharding: (patch: { enabled?: boolean; shard_pages?: number }) =>
+    request<{ enabled: boolean; shard_pages: number }>("/api/v1/settings/sharding", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   getLogs: (level = "ALL", q = "") =>
     request<{ lines: string[]; total: number }>(
       `/api/v1/logs?level=${encodeURIComponent(level)}&q=${encodeURIComponent(q)}`,

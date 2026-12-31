@@ -334,6 +334,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/storage",
                 get(routes_miniapp::get_storage).patch(routes_miniapp::update_storage),
             )
+            .route(
+                "/api/v1/settings/sharding",
+                get(routes_miniapp::get_sharding).patch(routes_miniapp::update_sharding),
+            )
             .route("/api/v1/storage/scan", post(routes_miniapp::scan_storage))
             .route(
                 "/api/v1/storage/sync",

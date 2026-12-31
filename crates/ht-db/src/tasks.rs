@@ -38,6 +38,7 @@ pub(crate) fn row_to_task(r: &Row<'_>) -> rusqlite::Result<TaskRow> {
         lease_expires_at: r.get("lease_expires_at")?,
         started_at: r.get("started_at")?,
         uploaded_at: r.get("uploaded_at")?,
+        is_sharded: r.get::<_, i64>("is_sharded").unwrap_or(0) != 0,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         title: r.get("title").ok().flatten(),
@@ -412,6 +413,15 @@ impl Db {
                     refresh_node_active_count_tx(db, &nid, now)?;
                 }
             }
+            if matches!(status, "COMPLETED" | "FAILED" | "CANCELLED") {
+                db.execute(
+                    "UPDATE task_shards SET status='CANCELLED', assigned_node_id=NULL, \
+                     lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                     WHERE task_id=? AND status IN ('PENDING','RUNNING')",
+                    params![now, task_id],
+                )
+                .map_err(db_err)?;
+            }
             Ok(())
         })
     }
@@ -444,6 +454,27 @@ impl Db {
                 .map_err(db_err)?;
             }
             if let Some(nid) = row.assigned_node_id {
+                refresh_node_active_count_tx(db, &nid, now)?;
+            }
+            let mut shard_nodes = HashSet::new();
+            let mut s_stmt = db
+                .prepare("SELECT DISTINCT assigned_node_id FROM task_shards WHERE task_id=? AND assigned_node_id IS NOT NULL")
+                .map_err(db_err)?;
+            for nid in s_stmt
+                .query_map([&row.id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+            {
+                shard_nodes.insert(nid.map_err(db_err)?);
+            }
+            drop(s_stmt);
+            db.execute(
+                "UPDATE task_shards SET status='CANCELLED', assigned_node_id=NULL, \
+                 lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                 WHERE task_id=? AND status IN ('PENDING','RUNNING')",
+                params![now, row.id],
+            )
+            .map_err(db_err)?;
+            for nid in shard_nodes {
                 refresh_node_active_count_tx(db, &nid, now)?;
             }
             Ok(())
@@ -505,6 +536,32 @@ impl Db {
                         params_from_iter(p2),
                     )
                     .map_err(db_err)?;
+                let mut sp_stmt = db
+                    .prepare(&format!(
+                        "SELECT DISTINCT assigned_node_id FROM task_shards WHERE task_id IN ({ph}) AND assigned_node_id IS NOT NULL"
+                    ))
+                    .map_err(db_err)?;
+                for nid in sp_stmt
+                    .query_map(
+                        params_from_iter(chunk.iter().cloned().map(rusqlite::types::Value::from)),
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(db_err)?
+                {
+                    node_ids.insert(nid.map_err(db_err)?);
+                }
+                drop(sp_stmt);
+                let mut ps: Vec<rusqlite::types::Value> = vec![now.into()];
+                ps.extend(chunk.iter().cloned().map(Into::into));
+                db.execute(
+                    &format!(
+                        "UPDATE task_shards SET status='CANCELLED', assigned_node_id=NULL, \
+                         lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                         WHERE task_id IN ({ph}) AND status IN ('PENDING','RUNNING')"
+                    ),
+                    params_from_iter(ps),
+                )
+                .map_err(db_err)?;
                 total_cancelled += c1 + c2;
             }
 
@@ -581,8 +638,24 @@ impl Db {
                     "UPDATE tasks SET status='QUEUED', phase='queued', progress='正在准备重新处理', \
                      assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? \
                      WHERE status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED') \
+                     AND is_sharded=0 \
                      AND (assigned_node_id IS NULL OR assigned_node_id='local' OR lease_expires_at IS NULL OR lease_expires_at <= ?)",
                     params![now, now],
+                )
+                .map_err(db_err)?;
+                db.execute(
+                    "UPDATE task_shards SET status='PENDING', assigned_node_id=NULL, \
+                     lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                     WHERE status='RUNNING' \
+                     AND (assigned_node_id IS NULL OR assigned_node_id='local' OR lease_expires_at IS NULL OR lease_expires_at <= ?)",
+                    params![now, now],
+                )
+                .map_err(db_err)?;
+                db.execute(
+                    "UPDATE task_shards SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? \
+                     WHERE status='RUNNING' \
+                     AND assigned_node_id IS NOT NULL AND assigned_node_id != 'local' AND lease_expires_at > ?",
+                    params![now + 30.0, now, now],
                 )
                 .map_err(db_err)?;
                 db.execute(
@@ -594,8 +667,10 @@ impl Db {
                 .map_err(db_err)?;
                 db.execute(
                     "UPDATE nodes SET active_tasks=( \
-                     SELECT COUNT(*) FROM tasks WHERE tasks.assigned_node_id=nodes.id \
-                     AND tasks.status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED')), updated_at=?",
+                     (SELECT COUNT(*) FROM tasks WHERE tasks.assigned_node_id=nodes.id \
+                     AND tasks.status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED')) + \
+                     (SELECT COUNT(*) FROM task_shards WHERE task_shards.assigned_node_id=nodes.id \
+                     AND task_shards.status='RUNNING')), updated_at=?",
                     [now],
                 )
                 .map_err(db_err)?;

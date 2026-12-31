@@ -49,6 +49,16 @@ export function NodesPage({
   const [confirmDeleteNode, setConfirmDeleteNode] = useState<NodeItem | null>(null);
   const [uninstallConfirmed, setUninstallConfirmed] = useState(false);
 
+  const [shardEnabled, setShardEnabled] = useState(false);
+  const [shardPagesInput, setShardPagesInput] = useState("0");
+  const [shardDirty, setShardDirtyState] = useState(false);
+  const shardDirtyRef = useRef(false);
+  const setShardDirty = (dirty: boolean) => {
+    shardDirtyRef.current = dirty;
+    setShardDirtyState(dirty);
+  };
+  const [savingShard, setSavingShard] = useState(false);
+
   const [logs, setLogs] = useState<string[]>([]);
   const [logLevel, setLogLevel] = useState("ALL");
   const [logQuery, setLogQuery] = useState("");
@@ -71,6 +81,10 @@ export function NodesPage({
       const res = await api.getNodes();
       if (!mountedRef.current || reqId !== nodesReqIdRef.current) return;
       setNodesData(res);
+      if (res.summary.sharding && !shardDirtyRef.current) {
+        setShardEnabled(Boolean(res.summary.sharding.enabled));
+        setShardPagesInput(String(res.summary.sharding.shard_pages ?? 0));
+      }
     } catch (err) {
       if (mountedRef.current && reqId === nodesReqIdRef.current && !silent) {
         onToast(err instanceof Error ? err.message : "加载节点状态失败");
@@ -194,6 +208,39 @@ export function NodesPage({
       onToast(err instanceof Error ? err.message : "创建节点失败");
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleSaveSharding = async () => {
+    const trimmed = shardPagesInput.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      onToast("每分片页数必须是 0 到 64 之间的整数（0 为自动）");
+      return;
+    }
+    const pages = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(pages) || pages < 0 || pages > 64) {
+      onToast("每分片页数必须是 0 到 64 之间的整数（0 为自动）");
+      return;
+    }
+    hapticLight();
+    setSavingShard(true);
+    try {
+      const updated = await api.updateSharding({ enabled: shardEnabled, shard_pages: pages });
+      setShardEnabled(Boolean(updated.enabled));
+      setShardPagesInput(String(updated.shard_pages ?? 0));
+      setShardDirty(false);
+      hapticNotify("success");
+      onToast(
+        updated.enabled
+          ? `已开启任务分片并行下载（${updated.shard_pages === 0 ? "自动切分" : `每片 ${updated.shard_pages} 页`}）`
+          : "已关闭任务分片并行下载（恢复单节点整本模式）",
+      );
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "保存分片设置失败");
+    } finally {
+      setSavingShard(false);
     }
   };
 
@@ -376,7 +423,7 @@ export function NodesPage({
         <div class="card-header">
           <div>
             <h2 class="card-title">多节点下载集群</h2>
-            <div class="top-sub">每个节点同时只负责下载 1 本漫画，上传完后由主节点统一建页与发布。</div>
+            <div class="top-sub">每个节点同时只负责下载 1 个任务单元，全部图片上传压缩到位后由主节点统一建页与发布。</div>
           </div>
           <button
             class="btn btn-primary btn-sm"
@@ -403,6 +450,104 @@ export function NodesPage({
           </div>
         )}
       </div>
+
+      {nodesData && (
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="row wrap" style={{ gap: "8px" }}>
+                <h2 class="card-title">任务分片并行下载</h2>
+                <span class="badge badge-warn">实验性</span>
+                <span class={`badge ${nodesData.summary.sharding?.enabled ? "badge-ok" : "badge-muted"}`}>
+                  {nodesData.summary.sharding?.enabled ? "已开启" : "已关闭"}
+                </span>
+              </div>
+              <div class="top-sub" style={{ marginTop: "3px" }}>
+                将单本或多本漫画的章节页切分为多个子任务分发给所有在线节点（含主节点与附属节点）；整本全部图片下载压缩到位后，再统一生成 Telegraph 页面。
+              </div>
+            </div>
+            <label class="row" style={{ gap: "6px", fontSize: "12px", cursor: "pointer", userSelect: "none" }}>
+              <input
+                type="checkbox"
+                checked={shardEnabled}
+                disabled={savingShard}
+                onChange={(e) => {
+                  setShardEnabled((e.target as HTMLInputElement).checked);
+                  setShardDirty(true);
+                }}
+              />
+              <span>{shardEnabled ? "启用" : "停用"}</span>
+            </label>
+          </div>
+
+          <div class="row wrap" style={{ gap: "10px", alignItems: "center" }}>
+            <div class="row" style={{ gap: "6px" }}>
+              <span class="top-sub">每分片页数</span>
+              <input
+                class="input mono"
+                type="number"
+                min={0}
+                max={64}
+                step={1}
+                style={{ width: "84px" }}
+                disabled={savingShard}
+                value={shardPagesInput}
+                onInput={(e) => {
+                  setShardPagesInput((e.target as HTMLInputElement).value);
+                  setShardDirty(true);
+                }}
+              />
+            </div>
+            <div class="chips" style={{ flex: 1 }}>
+              {[
+                { label: "自动 (0)", val: "0" },
+                { label: "2 页", val: "2" },
+                { label: "4 页", val: "4" },
+                { label: "8 页", val: "8" },
+                { label: "12 页", val: "12" },
+              ].map((preset) => (
+                <button
+                  key={preset.val}
+                  type="button"
+                  disabled={savingShard}
+                  class={`chip ${shardPagesInput.trim() === preset.val ? "active" : ""}`}
+                  onClick={() => {
+                    setShardPagesInput(preset.val);
+                    setShardDirty(true);
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <button
+              class="btn btn-primary btn-sm"
+              disabled={savingShard || (!shardDirty && Boolean(nodesData.summary.sharding?.enabled) === shardEnabled && String(nodesData.summary.sharding?.shard_pages ?? 0) === shardPagesInput.trim())}
+              onClick={handleSaveSharding}
+            >
+              {savingShard ? "保存中..." : "保存设置"}
+            </button>
+          </div>
+
+          <div class="top-sub" style={{ marginTop: "8px" }}>
+            设为 <code>0</code> 时按每章「在线节点数 × 2」自动切分。旧版未升级的 <code>agent-rs</code> 仍保持兼容（仅领取整本任务）；建议升级到 <code>v1.0.8+</code> 以参与分片并行下载。
+          </div>
+          {!multiNodeEnabled && shardEnabled && (
+            <div
+              style={{
+                background: "var(--warn-bg)",
+                color: "var(--warn)",
+                borderRadius: "10px",
+                padding: "7px 10px",
+                fontSize: "12px",
+                marginTop: "8px",
+              }}
+            >
+              提示：需同时开启 <code>MULTI_NODE_ENABLED=true</code> 并重启 Master 后，分片调度循环才会自动生效。
+            </div>
+          )}
+        </div>
+      )}
 
       {loading && !nodesData ? (
         <div class="card empty-state">正在读取节点信息...</div>

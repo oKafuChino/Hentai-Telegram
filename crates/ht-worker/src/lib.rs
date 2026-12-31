@@ -1,7 +1,7 @@
 use ht_core::fs_safe::{contained, staged_pages};
 use ht_core::security::unix_now;
 use ht_core::{decode_manga, manga_storage_id, JobError, Manga, Page, Settings, ALL_SOURCES};
-use ht_db::{ChapterPatch, Db, MangaPatch, TaskPatch, TaskRow};
+use ht_db::{ChapterPatch, ClaimedShardBundle, Db, MangaPatch, ShardPlanChapter, TaskPatch, TaskRow};
 use ht_media::{detect_image_ext, optimize_and_slice_page};
 use ht_providers::jmcomic::descramble_dynamic_image;
 use ht_providers::SourceProvider;
@@ -10,10 +10,11 @@ use ht_storage::LibrarySyncer;
 use ht_telegraph::{IndexChapterLink, TelegraphClient};
 use ht_tg_api::{ChannelPublisher, PublishChapterRef};
 use rand::Rng;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -199,6 +200,16 @@ impl WorkerContext {
                 );
             }
             let caps: Vec<String> = ALL_SOURCES.iter().map(|s| (*s).to_string()).collect();
+            if let Ok(Some(sb)) = self.db.claim_shard(
+                "local",
+                Some(&caps),
+                self.settings.node_lease_seconds as f64,
+                90.0,
+                10.0,
+            ) {
+                self.execute_local_shard(sb).await;
+                return true;
+            }
             let bundle = match self.db.claim_task(
                 "local",
                 Some(&caps),
@@ -1013,5 +1024,331 @@ impl WorkerContext {
                 _ = tokio::time::sleep(Duration::from_secs(15)) => {}
             }
         }
+    }
+
+    pub async fn run_shard_planner_loop(&self, cancel: CancellationToken) {
+        let mut skip_until: HashMap<String, Instant> = HashMap::new();
+        while !cancel.is_cancelled() {
+            let shard_cfg = self.db.get_sharding_config(
+                self.settings.experimental_shard_enabled,
+                self.settings.experimental_shard_pages,
+            );
+            if shard_cfg.enabled {
+                skip_until.retain(|_, until| *until > Instant::now());
+                if let Ok(Some(task)) = self.db.next_task_to_shard() {
+                    if !skip_until.contains_key(&task.id) {
+                        match self.plan_single_task_shards(&task, shard_cfg.shard_pages).await {
+                            Ok(count) if count > 0 => {
+                                info!(task = %task.id, shards = count, "task_sharded");
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                debug!(task = %task.id, error = %e, "shard_plan_skipped");
+                                skip_until
+                                    .insert(task.id.clone(), Instant::now() + Duration::from_secs(60));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+            }
+        }
+    }
+
+    async fn plan_single_task_shards(
+        &self,
+        task: &TaskRow,
+        shard_pages: usize,
+    ) -> Result<usize, JobError> {
+        let manga = decode_manga(&task.snapshot)
+            .map_err(|e| JobError::job("BAD_SNAPSHOT", format!("解析任务快照失败: {e}"), false))?;
+        let provider = self.provider_for(&manga.source)?;
+        let records = self.db.chapters(task.manga_id)?;
+        let matched: Vec<_> = records
+            .into_iter()
+            .filter(|r| manga.chapters.iter().any(|c| c.source_id == r.source_id))
+            .collect();
+        if matched.is_empty() {
+            return Err(JobError::job("PAGE_LIMIT", "章节清单为空", false));
+        }
+
+        let policy = self.settings.image_policy();
+        let mut plan_chapters = Vec::with_capacity(matched.len());
+        for rec in &matched {
+            if rec
+                .telegraph_url
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            {
+                continue;
+            }
+            let pages: Vec<Page> = if let Some(ref existing) = rec.pages {
+                serde_json::from_str(existing).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let resolved = if !pages.is_empty() {
+                pages
+            } else {
+                let fetched = provider.get_pages(&rec.source_id).await?;
+                if fetched.is_empty() || fetched.len() > policy.max_chapter_pages {
+                    return Err(JobError::job("PAGE_LIMIT", "章节为空或页数超出限制", false));
+                }
+                fetched
+            };
+            plan_chapters.push(ShardPlanChapter {
+                chapter_id: rec.id,
+                chapter_ordinal: rec.ordinal,
+                pages: resolved,
+            });
+        }
+        if plan_chapters.is_empty() {
+            return Ok(0);
+        }
+
+        let online_nodes = self
+            .db
+            .count_online_capable_nodes(&manga.source, 90.0)
+            .unwrap_or(1)
+            .max(1);
+        self.db
+            .create_task_shards(&task.id, &plan_chapters, shard_pages, online_nodes)
+    }
+
+    async fn execute_local_shard(&self, bundle: ClaimedShardBundle) {
+        let shard_id = bundle.shard.id.clone();
+        let task_id = bundle.task.id.clone();
+        let lease_token = bundle.shard.lease_token.clone().unwrap_or_default();
+        *self.current_task_id.lock().await = Some(task_id.clone());
+
+        let hb_cancel = CancellationToken::new();
+        let hb_ctx = self.clone();
+        let hb_sid = shard_id.clone();
+        let hb_tok = lease_token.clone();
+        let hb_stop = hb_cancel.clone();
+        let hb_handle = tokio::spawn(async move {
+            let interval =
+                Duration::from_secs(hb_ctx.settings.node_heartbeat_interval.max(5) as u64);
+            let ttl = hb_ctx.settings.node_lease_seconds as f64;
+            loop {
+                tokio::select! {
+                    _ = hb_stop.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => {
+                        hb_ctx.touch_heartbeat();
+                        match hb_ctx.db.renew_shard_lease(&hb_sid, "local", &hb_tok, ttl) {
+                            Ok(res) if res.cancel_requested => break,
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        let res = self.run_local_shard(&bundle, &lease_token).await;
+        match res {
+            Ok(page_urls) => {
+                let _ = self
+                    .db
+                    .complete_shard(&shard_id, "local", &lease_token, &page_urls);
+            }
+            Err(JobError::LeaseConflict(_)) | Err(JobError::LeaseLost(_)) => {
+                warn!(shard = %shard_id, "local_shard_lease_lost");
+            }
+            Err(JobError::Cancelled) => {
+                let _ = self.db.fail_shard_lease(
+                    &shard_id,
+                    "local",
+                    &lease_token,
+                    "CANCELLED",
+                    "任务已取消",
+                    false,
+                    0.0,
+                    true,
+                    self.settings.retry_max_attempts,
+                );
+            }
+            Err(err) => {
+                let jitter: f64 = rand::thread_rng().gen();
+                let delay = if err.retryable() {
+                    err.delay().max(2.0 + jitter)
+                } else {
+                    0.0
+                };
+                let _ = self.db.fail_shard_lease(
+                    &shard_id,
+                    "local",
+                    &lease_token,
+                    err.code(),
+                    &err.to_string(),
+                    err.retryable(),
+                    delay,
+                    false,
+                    self.settings.retry_max_attempts,
+                );
+            }
+        }
+
+        hb_cancel.cancel();
+        let _ = hb_handle.await;
+        *self.current_task_id.lock().await = None;
+        if let Ok(stage) = contained(&self.storage_root.join("staging"), &shard_id) {
+            let _ = std::fs::remove_dir_all(stage);
+        }
+    }
+
+    async fn run_local_shard(
+        &self,
+        bundle: &ClaimedShardBundle,
+        lease_token: &str,
+    ) -> Result<BTreeMap<u32, Vec<String>>, JobError> {
+        let manga = decode_manga(&bundle.task.snapshot)
+            .map_err(|e| JobError::job("BAD_SNAPSHOT", format!("解析任务快照失败: {e}"), false))?;
+        let provider = self.provider_for(&manga.source)?;
+        let pages: Vec<Page> = serde_json::from_str(&bundle.shard.pages)
+            .map_err(|_| JobError::job("BAD_PAGES", "分片页清单无效", false))?;
+        let stage_dir = contained(&self.storage_root.join("staging"), &bundle.shard.id)?;
+        let _ = std::fs::create_dir_all(&stage_dir);
+        let policy = self.settings.image_policy();
+        let sem = Arc::new(Semaphore::new(policy.download_concurrency.max(1)));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for page in &pages {
+            let sem = sem.clone();
+            let p_clone = page.clone();
+            let prov = provider.clone();
+            let stage = stage_dir.clone();
+            let max_b = policy.max_page_bytes;
+            let max_px = policy.max_pixels;
+            join_set.spawn(async move {
+                let _permit = sem.acquire().await.map_err(|_| JobError::cancelled())?;
+                let part = stage.join(format!("{:06}.part", p_clone.number));
+                let segs = prov.download_page(&p_clone, &part, max_b).await?;
+                let part_for_sniff = part.clone();
+                let ext = tokio::task::spawn_blocking(move || {
+                    detect_image_ext(&part_for_sniff, max_b, max_px)
+                })
+                .await
+                .map_err(|e| JobError::job("INTERNAL", format!("图片检测任务异常: {e}"), true))??;
+                let final_path = stage.join(format!("{:06}{ext}", p_clone.number));
+                tokio::fs::rename(&part, &final_path).await.map_err(|e| {
+                    let _ = std::fs::remove_file(&part);
+                    JobError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
+                })?;
+                Ok::<(u32, usize), JobError>((p_clone.number, segs))
+            });
+        }
+
+        let mut segs_map: HashMap<u32, usize> = HashMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            let (pg, segs) = joined
+                .map_err(|e| JobError::job("INTERNAL", format!("分片下载异常: {e}"), true))??;
+            if segs > 1 {
+                segs_map.insert(pg, segs);
+            }
+        }
+
+        let storage_id = manga_storage_id(&manga.source, &manga.source_id);
+        let version: String = lease_token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(8)
+            .collect();
+        let version = if version.is_empty() {
+            "v1".to_string()
+        } else {
+            version
+        };
+        let min_ordinal = manga.chapters.iter().map(|c| c.ordinal).min();
+        let mut page_urls: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+
+        for page in &pages {
+            let (_sh, t) = self
+                .db
+                .verify_shard_lease(&bundle.shard.id, "local", lease_token)
+                .map_err(|e| JobError::lease_lost(e.to_string()))?;
+            if t.cancel_requested {
+                return Err(JobError::cancelled());
+            }
+            let candidates = staged_pages(&stage_dir, page.number);
+            let Some(img_path) = candidates.into_iter().next() else {
+                return Err(JobError::job(
+                    "BAD_IMAGE",
+                    format!("缺少分片图片 {}", page.number),
+                    false,
+                ));
+            };
+            let segs = segs_map.get(&page.number).copied().unwrap_or(0);
+            let is_cover = min_ordinal == Some(bundle.shard.chapter_ordinal) && page.number == 1;
+            let stem = format!("{:06}", page.number);
+            let pol = policy.clone();
+            let out_dir = stage_dir.clone();
+            let upload_files = tokio::task::spawn_blocking(move || {
+                optimize_and_slice_page(
+                    &img_path,
+                    &out_dir,
+                    &stem,
+                    &pol,
+                    is_cover,
+                    segs,
+                    if segs > 1 {
+                        Some(descramble_dynamic_image)
+                    } else {
+                        None
+                    },
+                )
+            })
+            .await
+            .map_err(|e| JobError::job("INTERNAL", format!("图片处理线程失败: {e}"), false))??;
+
+            let total_slices = upload_files.len();
+            let mut urls = Vec::with_capacity(total_slices);
+            for (si, ufile) in upload_files.iter().enumerate() {
+                let ext = ufile
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{e}"))
+                    .unwrap_or_else(|| ".jpg".to_string());
+                let token = if total_slices == 1 {
+                    format!("{:04}", page.number)
+                } else {
+                    format!("{:04}_{:02}", page.number, si + 1)
+                };
+                let s3_key = self
+                    .telegraph
+                    .s3
+                    .as_ref()
+                    .filter(|s| s.is_configured())
+                    .and_then(|s3| {
+                        s3.build_key(
+                            &storage_id,
+                            bundle.shard.chapter_ordinal,
+                            &token,
+                            &ext,
+                            &version,
+                        )
+                        .ok()
+                    });
+                let url = self
+                    .telegraph
+                    .upload_image_with_meta(
+                        ufile,
+                        Some(&storage_id),
+                        Some(bundle.shard.chapter_ordinal),
+                        Some(&token),
+                        Some(&version),
+                        s3_key.as_deref(),
+                    )
+                    .await?;
+                urls.push(url);
+                let _ = std::fs::remove_file(ufile);
+            }
+            page_urls.insert(page.number, urls);
+        }
+        Ok(page_urls)
     }
 }

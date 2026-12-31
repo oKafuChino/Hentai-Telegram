@@ -2,6 +2,7 @@ pub mod dispatch;
 pub mod library;
 pub mod nodes;
 pub mod schema;
+pub mod shards;
 pub mod tasks;
 pub mod types;
 

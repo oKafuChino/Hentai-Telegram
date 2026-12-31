@@ -4,11 +4,13 @@ use ht_storage::PresignedPut;
 use reqwest::Client;
 use std::path::Path;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn upload_presigned_s3(
     client: &MasterClient,
     http: &Client,
     task_id: &str,
     lease_token: &str,
+    shard_id: Option<&str>,
     file_path: &Path,
     chapter_ordinal: i64,
     page_token: &str,
@@ -20,7 +22,14 @@ pub async fn upload_presigned_s3(
         .unwrap_or_else(|| ".jpg".to_string());
 
     let signed = client
-        .presign_upload(task_id, lease_token, chapter_ordinal, page_token, &ext)
+        .presign_upload(
+            task_id,
+            lease_token,
+            shard_id,
+            chapter_ordinal,
+            page_token,
+            &ext,
+        )
         .await?;
     let put = PresignedPut {
         upload_url: signed.upload_url,
@@ -34,7 +43,14 @@ pub async fn upload_presigned_s3(
             // Re-presign once on failure in case the URL expired.
             if first_err.retryable() {
                 let refreshed = client
-                    .presign_upload(task_id, lease_token, chapter_ordinal, page_token, &ext)
+                    .presign_upload(
+                        task_id,
+                        lease_token,
+                        shard_id,
+                        chapter_ordinal,
+                        page_token,
+                        &ext,
+                    )
                     .await?;
                 let put2 = PresignedPut {
                     upload_url: refreshed.upload_url,

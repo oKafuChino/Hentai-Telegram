@@ -182,6 +182,8 @@ pub struct Settings {
     pub worker_api_enabled: bool,
     pub worker_compress_on_master: bool,
     pub worker_compress_concurrency: usize,
+    pub experimental_shard_enabled: bool,
+    pub experimental_shard_pages: usize,
     pub node_lease_seconds: i64,
     pub node_heartbeat_interval: i64,
     pub node_dispatch_policy: String,
@@ -422,6 +424,8 @@ impl Settings {
         let worker_compress_on_master = env_bool("WORKER_COMPRESS_ON_MASTER", true)?;
         let worker_compress_concurrency =
             env_i64("WORKER_COMPRESS_CONCURRENCY", 2)?.clamp(1, 16) as usize;
+        let experimental_shard_enabled = env_bool("EXPERIMENTAL_SHARD_ENABLED", false)?;
+        let experimental_shard_pages = env_i64("EXPERIMENTAL_SHARD_PAGES", 0)?.clamp(0, 64) as usize;
         let node_lease_seconds = env_i64("NODE_LEASE_SECONDS", 120)?;
         let node_heartbeat_interval = env_i64("NODE_HEARTBEAT_INTERVAL", 20)?;
         if node_lease_seconds < 30 {
@@ -564,6 +568,8 @@ impl Settings {
             worker_api_enabled,
             worker_compress_on_master,
             worker_compress_concurrency,
+            experimental_shard_enabled,
+            experimental_shard_pages,
             node_lease_seconds,
             node_heartbeat_interval,
             node_dispatch_policy,

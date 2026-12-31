@@ -60,8 +60,22 @@ fn default_http_mode() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct ClaimedShard {
+    pub id: String,
+    pub chapter_id: i64,
+    pub chapter_ordinal: i64,
+    pub shard_index: i64,
+    pub total_shards: i64,
+    pub start_page: i64,
+    pub end_page: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ClaimResponse {
     pub task: ClaimedTask,
+    #[serde(default)]
+    pub shard: Option<ClaimedShard>,
     pub chapters: Vec<ClaimedChapter>,
     pub policy: ImagePolicy,
     #[serde(default = "default_storage")]
