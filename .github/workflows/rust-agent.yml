@@ -42,7 +42,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install musl toolchain
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+        run: |
+          if command -v musl-gcc >/dev/null 2>&1; then
+            exit 0
+          fi
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::Retries=5"
+          for attempt in 1 2 3; do
+            if sudo apt-get $APT_OPTS update && sudo apt-get $APT_OPTS install -y --no-install-recommends musl-tools; then
+              exit 0
+            fi
+            echo "apt-get attempt $attempt failed, retrying..."
+            sleep 5
+          done
+          SRC_FILE=""
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && grep -q 'ports.ubuntu.com' /etc/apt/sources.list.d/ubuntu.sources; then
+            SRC_FILE="/etc/apt/sources.list.d/ubuntu.sources"
+          elif [ -f /etc/apt/sources.list ] && grep -q 'ports.ubuntu.com' /etc/apt/sources.list; then
+            SRC_FILE="/etc/apt/sources.list"
+          fi
+          if [ -n "$SRC_FILE" ]; then
+            for mirror in "https://mirrors.edge.kernel.org/ubuntu-ports" "http://ftp.osuosl.org/pub/ubuntu-ports" "http://mirror.rackspace.com/ubuntu-ports"; do
+              echo "Switching ubuntu-ports mirror to $mirror"
+              sudo cp "$SRC_FILE" /tmp/ubuntu-ports.bak
+              sudo sed -E -i "s|https?://ports\.ubuntu\.com/ubuntu-ports|$mirror|g" "$SRC_FILE"
+              if sudo apt-get $APT_OPTS update \
+                && sudo apt-get $APT_OPTS install -y --no-install-recommends musl-tools; then
+                sudo rm -f /tmp/ubuntu-ports.bak
+                exit 0
+              fi
+              sudo mv /tmp/ubuntu-ports.bak "$SRC_FILE"
+            done
+          fi
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
