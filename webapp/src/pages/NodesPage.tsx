@@ -624,7 +624,7 @@ export function NodesPage({
           <div class="row-between wrap" style={{ gap: "10px", alignItems: "center" }}>
             <div class="top-sub" style={{ flex: 1, minWidth: "220px" }}>
               {workerCompressEnabled
-                ? "开启后，新领取的任务/分片会在附属节点本地压缩后上传（R2/S3 预签名直传，未配置云端存储时回退 Catbox）。默认纯 Rust 构建会自动回退为 JPEG 编码；如需 WebP 需使用 --features webp-lossy 编译。"
+                ? "开启后，新领取的任务/分片会在附属节点本地完成解混淆、切片与压缩，再将压缩后的图片回传至主控统一入库（支持本地存储、R2/S3 及双库备份；需升级附属节点至 v1.0.9+）。默认纯 Rust 构建会自动回退为 JPEG 编码；如需 WebP 需使用 --features webp-lossy 编译。"
                 : "关闭（推荐低配节点）：附属节点只负责下载并流式传回原图，由主节点统一解混淆、缩放与 libwebp 压缩，附属节点 CPU 与内存占用最低。"}
             </div>
             <button
@@ -642,7 +642,7 @@ export function NodesPage({
           </div>
 
           <div class="top-sub" style={{ marginTop: "8px" }}>
-            切换后对新领取的任务/分片立即生效；已在途任务会平滑完成后结束（无需重启或升级附属节点）。
+            切换后对新领取的任务/分片立即生效；已在途任务会平滑完成后结束。若附属节点尚未升级至 <code>v1.0.9+</code>，本地压缩模式下仍会兼容旧的预签名直传 / Catbox 回退方式。
           </div>
         </div>
       )}

@@ -82,6 +82,8 @@ pub struct ClaimResponse {
     pub storage: StorageConfig,
     #[serde(default)]
     pub compress_on_master: bool,
+    #[serde(default)]
+    pub upload_to_master: bool,
     #[serde(default = "default_hb_interval")]
     pub heartbeat_interval: u64,
 }

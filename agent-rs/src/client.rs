@@ -277,6 +277,43 @@ impl MasterClient {
         data.ok_or_else(|| AgentError::job("MASTER_API_ERROR", "预签名响应缺少 data", true))
     }
 
+    /// Stream an already-compressed page (or slice) back to Master so Master handles
+    /// storage (local disk, R2/S3, or dual-storage backup) with zero worker credentials.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_compressed_page(
+        &self,
+        upload_http: &Client,
+        task_id: &str,
+        chapter_id: i64,
+        page_number: u32,
+        lease_token: &str,
+        shard_id: Option<&str>,
+        slice_index: u32,
+        slice_total: u32,
+        file_path: &Path,
+        cancel: &AtomicBool,
+        lost: &AtomicBool,
+    ) -> Result<Vec<String>, AgentError> {
+        let extra = vec![
+            ("X-Slice-Index", slice_index.to_string()),
+            ("X-Slice-Total", slice_total.to_string()),
+        ];
+        self.upload_page_stream(
+            upload_http,
+            task_id,
+            chapter_id,
+            page_number,
+            "upload",
+            lease_token,
+            shard_id,
+            &extra,
+            file_path,
+            cancel,
+            lost,
+        )
+        .await
+    }
+
     /// Stream a raw downloaded image file directly from disk to Master so Master
     /// handles descrambling, resizing, compression (libwebp), and storage upload.
     #[allow(clippy::too_many_arguments)]
@@ -295,17 +332,60 @@ impl MasterClient {
         cancel: &AtomicBool,
         lost: &AtomicBool,
     ) -> Result<Vec<String>, AgentError> {
+        let extra = vec![
+            ("X-Chapter-Ordinal", chapter_ordinal.to_string()),
+            (
+                "X-Is-First-Image",
+                if is_first_image {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                },
+            ),
+            ("X-Descramble-Segments", descramble_segments.to_string()),
+        ];
+        self.upload_page_stream(
+            upload_http,
+            task_id,
+            chapter_id,
+            page_number,
+            "raw",
+            lease_token,
+            shard_id,
+            &extra,
+            file_path,
+            cancel,
+            lost,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_page_stream(
+        &self,
+        upload_http: &Client,
+        task_id: &str,
+        chapter_id: i64,
+        page_number: u32,
+        endpoint_suffix: &str,
+        lease_token: &str,
+        shard_id: Option<&str>,
+        extra_headers: &[(&'static str, String)],
+        file_path: &Path,
+        cancel: &AtomicBool,
+        lost: &AtomicBool,
+    ) -> Result<Vec<String>, AgentError> {
         Self::validate_task_id(task_id)?;
         let meta = tokio::fs::metadata(file_path)
             .await
-            .map_err(|e| AgentError::job("FILESYSTEM", format!("读取原始图片失败: {e}"), false))?;
+            .map_err(|e| AgentError::job("FILESYSTEM", format!("读取图片失败: {e}"), false))?;
         let file_len = meta.len();
         if file_len == 0 {
-            return Err(AgentError::job("BAD_IMAGE", "原始图片为空", false));
+            return Err(AgentError::job("BAD_IMAGE", "图片为空", false));
         }
 
         let url = format!(
-            "{}/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/pages/{page_number}/raw",
+            "{}/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/pages/{page_number}/{endpoint_suffix}",
             self.base_url
         );
 
@@ -319,28 +399,22 @@ impl MasterClient {
                 return Err(AgentError::LeaseLost("任务租约已失效".to_string()));
             }
             let file = tokio::fs::File::open(file_path).await.map_err(|e| {
-                AgentError::job("FILESYSTEM", format!("打开原始图片失败: {e}"), false)
+                AgentError::job("FILESYSTEM", format!("打开图片失败: {e}"), false)
             })?;
             let mut req = upload_http
                 .post(&url)
                 .timeout(Duration::from_secs(90))
                 .bearer_auth(&self.token)
                 .header("X-Lease-Token", lease_token)
-                .header("X-Chapter-Ordinal", chapter_ordinal.to_string())
-                .header(
-                    "X-Is-First-Image",
-                    if is_first_image { "true" } else { "false" },
-                )
-                .header("X-Descramble-Segments", descramble_segments.to_string())
                 .header("Content-Type", "application/octet-stream")
                 .header("Content-Length", file_len.to_string());
+            for (k, v) in extra_headers {
+                req = req.header(*k, v.as_str());
+            }
             if let Some(sid) = shard_id {
                 req = req.header("X-Shard-Id", sid);
             }
-            let resp = req
-                .body(reqwest::Body::from(file))
-                .send()
-                .await;
+            let resp = req.body(reqwest::Body::from(file)).send().await;
 
             match resp {
                 Ok(r) => {
@@ -414,9 +488,14 @@ impl MasterClient {
                         tokio::time::sleep(Duration::from_secs(wait)).await;
                         continue;
                     }
+                    let action = if endpoint_suffix == "upload" {
+                        "上传压缩图片至主控失败"
+                    } else {
+                        "传回宿主机压缩失败"
+                    };
                     return Err(AgentError::job(
                         "UPLOAD_ERROR",
-                        format!("传回宿主机压缩失败 ({}): {msg}", status.as_u16()),
+                        format!("{action} ({}): {msg}", status.as_u16()),
                         retryable,
                     ));
                 }

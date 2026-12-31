@@ -245,12 +245,16 @@ pub fn build_router(state: AppState) -> Router {
             auth::worker_auth_middleware,
         ));
 
-    // Streaming raw image upload endpoint for lightweight workers offloading
-    // descrambling + compression to the Master host (enforces MAX_PAGE_BYTES inline).
+    // Streaming image upload endpoints for worker nodes (raw offload + compressed return).
+    // Both enforce MAX_PAGE_BYTES inline without buffering in memory.
     let worker_raw_routes = Router::new()
         .route(
             "/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/pages/{page_number}/raw",
             post(routes_worker::upload_raw_page),
+        )
+        .route(
+            "/api/worker/v1/tasks/{task_id}/chapters/{chapter_id}/pages/{page_number}/upload",
+            post(routes_worker::upload_compressed_page),
         )
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(

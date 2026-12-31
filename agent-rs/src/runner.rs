@@ -770,46 +770,69 @@ impl AgentRunner {
 
                     let total_slices = upload_files.len();
                     for (slice_idx, upload_file) in upload_files.iter().enumerate() {
-                        let page_token = if total_slices == 1 {
-                            page.number.to_string()
+                        if claimed.upload_to_master {
+                            let urls = self
+                                .client
+                                .upload_compressed_page(
+                                    &self.http,
+                                    task_id,
+                                    chapter.id,
+                                    page.number,
+                                    lease_token,
+                                    shard_id,
+                                    (slice_idx + 1) as u32,
+                                    total_slices as u32,
+                                    upload_file,
+                                    cancel,
+                                    lost,
+                                )
+                                .await?;
+                            if is_shard {
+                                page_uploaded_urls.extend(urls.iter().cloned());
+                            }
+                            image_urls.extend(urls);
                         } else {
-                            format!("{:04}_{:02}", page.number, slice_idx + 1)
-                        };
-                        let url = if storage_mode == "presigned_s3" {
-                            upload_presigned_s3(
-                                &self.client,
-                                &self.http,
-                                task_id,
-                                lease_token,
-                                shard_id,
-                                upload_file,
-                                chapter.ordinal,
-                                &page_token,
-                            )
-                            .await?
-                        } else {
-                            let safe_userhash = url::Url::parse(fallback_upload_url)
-                                .ok()
-                                .filter(|u| {
-                                    u.scheme() == "https"
-                                        && u.host_str().is_some_and(|h| {
-                                            h == "catbox.moe" || h.ends_with(".catbox.moe")
-                                        })
-                                })
-                                .map(|_| self.cfg.catbox_userhash.as_str())
-                                .unwrap_or("");
-                            upload_catbox(
-                                &self.http,
-                                fallback_upload_url,
-                                safe_userhash,
-                                upload_file,
-                            )
-                            .await?
-                        };
-                        if is_shard {
-                            page_uploaded_urls.push(url.clone());
+                            let page_token = if total_slices == 1 {
+                                page.number.to_string()
+                            } else {
+                                format!("{:04}_{:02}", page.number, slice_idx + 1)
+                            };
+                            let url = if storage_mode == "presigned_s3" {
+                                upload_presigned_s3(
+                                    &self.client,
+                                    &self.http,
+                                    task_id,
+                                    lease_token,
+                                    shard_id,
+                                    upload_file,
+                                    chapter.ordinal,
+                                    &page_token,
+                                )
+                                .await?
+                            } else {
+                                let safe_userhash = url::Url::parse(fallback_upload_url)
+                                    .ok()
+                                    .filter(|u| {
+                                        u.scheme() == "https"
+                                            && u.host_str().is_some_and(|h| {
+                                                h == "catbox.moe" || h.ends_with(".catbox.moe")
+                                            })
+                                    })
+                                    .map(|_| self.cfg.catbox_userhash.as_str())
+                                    .unwrap_or("");
+                                upload_catbox(
+                                    &self.http,
+                                    fallback_upload_url,
+                                    safe_userhash,
+                                    upload_file,
+                                )
+                                .await?
+                            };
+                            if is_shard {
+                                page_uploaded_urls.push(url.clone());
+                            }
+                            image_urls.push(url);
                         }
-                        image_urls.push(url);
                         let _ = tokio::fs::remove_file(upload_file).await;
                     }
                 }
