@@ -149,6 +149,17 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
+  updateWorkerCompression: (patch: {
+    compress_on_master?: boolean;
+    worker_compress_enabled?: boolean;
+  }) =>
+    request<{ compress_on_master: boolean; worker_compress_enabled: boolean }>(
+      "/api/v1/settings/worker-compression",
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
   getLogs: (level = "ALL", q = "") =>
     request<{ lines: string[]; total: number }>(
       `/api/v1/logs?level=${encodeURIComponent(level)}&q=${encodeURIComponent(q)}`,

@@ -349,6 +349,10 @@ export interface NodesPayload {
       enabled: boolean;
       shard_pages: number;
     };
+    worker_compression?: {
+      compress_on_master: boolean;
+      worker_compress_enabled: boolean;
+    };
   };
   nodes: NodeItem[];
   sources_config: Record<

@@ -59,6 +59,15 @@ export function NodesPage({
   };
   const [savingShard, setSavingShard] = useState(false);
 
+  const [workerCompressEnabled, setWorkerCompressEnabled] = useState(false);
+  const [compressDirty, setCompressDirtyState] = useState(false);
+  const compressDirtyRef = useRef(false);
+  const setCompressDirty = (dirty: boolean) => {
+    compressDirtyRef.current = dirty;
+    setCompressDirtyState(dirty);
+  };
+  const [savingCompress, setSavingCompress] = useState(false);
+
   const [logs, setLogs] = useState<string[]>([]);
   const [logLevel, setLogLevel] = useState("ALL");
   const [logQuery, setLogQuery] = useState("");
@@ -84,6 +93,9 @@ export function NodesPage({
       if (res.summary.sharding && !shardDirtyRef.current) {
         setShardEnabled(Boolean(res.summary.sharding.enabled));
         setShardPagesInput(String(res.summary.sharding.shard_pages ?? 0));
+      }
+      if (res.summary.worker_compression && !compressDirtyRef.current) {
+        setWorkerCompressEnabled(Boolean(res.summary.worker_compression.worker_compress_enabled));
       }
     } catch (err) {
       if (mountedRef.current && reqId === nodesReqIdRef.current && !silent) {
@@ -208,6 +220,30 @@ export function NodesPage({
       onToast(err instanceof Error ? err.message : "创建节点失败");
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleSaveWorkerCompression = async () => {
+    hapticLight();
+    setSavingCompress(true);
+    try {
+      const updated = await api.updateWorkerCompression({
+        worker_compress_enabled: workerCompressEnabled,
+      });
+      setWorkerCompressEnabled(Boolean(updated.worker_compress_enabled));
+      setCompressDirty(false);
+      hapticNotify("success");
+      onToast(
+        updated.worker_compress_enabled
+          ? "已允许附属节点参与图片压缩（对新领取的任务/分片生效）"
+          : "已切换为仅主节点统一压缩（附属节点仅下载并回传原图）",
+      );
+      loadNodes(true);
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "保存压缩分工设置失败");
+    } finally {
+      setSavingCompress(false);
     }
   };
 
@@ -546,6 +582,68 @@ export function NodesPage({
               提示：需同时开启 <code>MULTI_NODE_ENABLED=true</code> 并重启 Master 后，分片调度循环才会自动生效。
             </div>
           )}
+        </div>
+      )}
+
+      {nodesData && (
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="row wrap" style={{ gap: "8px" }}>
+                <h2 class="card-title">图片压缩分工</h2>
+                <span
+                  class={`badge ${
+                    nodesData.summary.worker_compression?.worker_compress_enabled
+                      ? "badge-ok"
+                      : "badge-info"
+                  }`}
+                >
+                  {nodesData.summary.worker_compression?.worker_compress_enabled
+                    ? "附属节点参与压缩"
+                    : "仅主节点压缩"}
+                </span>
+              </div>
+              <div class="top-sub" style={{ marginTop: "3px" }}>
+                选择是否允许远程附属节点在本地执行图片解混淆、切片与压缩，分担主节点 CPU 压力。
+              </div>
+            </div>
+            <label class="row" style={{ gap: "6px", fontSize: "12px", cursor: "pointer", userSelect: "none" }}>
+              <input
+                type="checkbox"
+                checked={workerCompressEnabled}
+                disabled={savingCompress}
+                onChange={(e) => {
+                  setWorkerCompressEnabled((e.target as HTMLInputElement).checked);
+                  setCompressDirty(true);
+                }}
+              />
+              <span>{workerCompressEnabled ? "允许" : "关闭"}</span>
+            </label>
+          </div>
+
+          <div class="row-between wrap" style={{ gap: "10px", alignItems: "center" }}>
+            <div class="top-sub" style={{ flex: 1, minWidth: "220px" }}>
+              {workerCompressEnabled
+                ? "开启后，新领取的任务/分片会在附属节点本地压缩后上传（R2/S3 预签名直传，未配置云端存储时回退 Catbox）。默认纯 Rust 构建会自动回退为 JPEG 编码；如需 WebP 需使用 --features webp-lossy 编译。"
+                : "关闭（推荐低配节点）：附属节点只负责下载并流式传回原图，由主节点统一解混淆、缩放与 libwebp 压缩，附属节点 CPU 与内存占用最低。"}
+            </div>
+            <button
+              class="btn btn-primary btn-sm"
+              disabled={
+                savingCompress ||
+                (!compressDirty &&
+                  Boolean(nodesData.summary.worker_compression?.worker_compress_enabled) ===
+                    workerCompressEnabled)
+              }
+              onClick={handleSaveWorkerCompression}
+            >
+              {savingCompress ? "保存中..." : "保存设置"}
+            </button>
+          </div>
+
+          <div class="top-sub" style={{ marginTop: "8px" }}>
+            切换后对新领取的任务/分片立即生效；已在途任务会平滑完成后结束（无需重启或升级附属节点）。
+          </div>
         </div>
       )}
 

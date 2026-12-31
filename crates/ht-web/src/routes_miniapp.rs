@@ -760,6 +760,9 @@ pub async fn get_nodes(State(state): State<AppState>) -> Response {
         state.settings.experimental_shard_enabled,
         state.settings.experimental_shard_pages,
     );
+    let compress_on_master = state
+        .db
+        .get_worker_compress_on_master(state.settings.worker_compress_on_master);
     if let Some(summary) = payload.get_mut("summary").and_then(|v| v.as_object_mut()) {
         summary.insert(
             "sharding".to_string(),
@@ -768,8 +771,83 @@ pub async fn get_nodes(State(state): State<AppState>) -> Response {
                 "shard_pages": shard_cfg.shard_pages,
             }),
         );
+        summary.insert(
+            "worker_compression".to_string(),
+            json!({
+                "compress_on_master": compress_on_master,
+                "worker_compress_enabled": !compress_on_master,
+            }),
+        );
     }
     json_ok(payload, StatusCode::OK)
+}
+
+pub async fn get_worker_compression(State(state): State<AppState>) -> Response {
+    let compress_on_master = state
+        .db
+        .get_worker_compress_on_master(state.settings.worker_compress_on_master);
+    json_ok(
+        json!({
+            "compress_on_master": compress_on_master,
+            "worker_compress_enabled": !compress_on_master,
+        }),
+        StatusCode::OK,
+    )
+}
+
+pub async fn update_worker_compression(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let on_master = match body.get("compress_on_master") {
+        Some(Value::Bool(b)) => Some(*b),
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            return json_err(
+                "compress_on_master 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let on_worker = match body.get("worker_compress_enabled") {
+        Some(Value::Bool(b)) => Some(*b),
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            return json_err(
+                "worker_compress_enabled 必须是布尔值",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+    };
+    let next_compress_on_master = match (on_master, on_worker) {
+        (Some(m), Some(w)) if m == w => {
+            return json_err(
+                "compress_on_master 与 worker_compress_enabled 取值冲突",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+        }
+        (Some(m), _) => m,
+        (None, Some(w)) => !w,
+        (None, None) => state
+            .db
+            .get_worker_compress_on_master(state.settings.worker_compress_on_master),
+    };
+    match state
+        .db
+        .set_worker_compress_on_master(next_compress_on_master)
+    {
+        Ok(m) => json_ok(
+            json!({
+                "compress_on_master": m,
+                "worker_compress_enabled": !m,
+            }),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
+    }
 }
 
 pub async fn get_sharding(State(state): State<AppState>) -> Response {

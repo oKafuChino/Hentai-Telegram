@@ -338,6 +338,11 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/settings/sharding",
                 get(routes_miniapp::get_sharding).patch(routes_miniapp::update_sharding),
             )
+            .route(
+                "/api/v1/settings/worker-compression",
+                get(routes_miniapp::get_worker_compression)
+                    .patch(routes_miniapp::update_worker_compression),
+            )
             .route("/api/v1/storage/scan", post(routes_miniapp::scan_storage))
             .route(
                 "/api/v1/storage/sync",

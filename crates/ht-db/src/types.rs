@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 pub const TERMINAL_STATUSES: &[&str] = &["COMPLETED", "FAILED", "CANCELLED"];
 pub const ACTIVE_LEASE_STATUSES: &[&str] = &["DOWNLOADING", "UPLOADING", "CANCEL_REQUESTED"];
+pub const WORKER_COMPRESS_DB_KEY: &str = "worker_compress_on_master";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRow {

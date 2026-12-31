@@ -1,5 +1,5 @@
 use crate::dispatch::reclaim_expired_leases_tx;
-use crate::types::{NodeActiveTask, NodeConfigPatch, NodeRow};
+use crate::types::{NodeActiveTask, NodeConfigPatch, NodeRow, WORKER_COMPRESS_DB_KEY};
 use crate::{db_err, decode_json_value, sha256_hex, Db};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -637,5 +637,42 @@ impl Db {
             }
             Ok(map)
         })
+    }
+
+    /// Runtime toggle for whether remote worker nodes offload image descrambling/compression
+    /// to Master (`true`) or compress images locally on the worker node (`false`).
+    pub fn get_worker_compress_on_master(&self, default: bool) -> bool {
+        let raw = self.get_setting(WORKER_COMPRESS_DB_KEY).unwrap_or_default();
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => default,
+        }
+    }
+
+    pub fn set_worker_compress_on_master(&self, compress_on_master: bool) -> Result<bool, JobError> {
+        self.set_setting(
+            WORKER_COMPRESS_DB_KEY,
+            if compress_on_master { "true" } else { "false" },
+        )?;
+        Ok(compress_on_master)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Db;
+
+    #[test]
+    fn worker_compress_setting_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.get_worker_compress_on_master(true));
+        assert!(!db.get_worker_compress_on_master(false));
+
+        assert!(!db.set_worker_compress_on_master(false).unwrap());
+        assert!(!db.get_worker_compress_on_master(true));
+
+        assert!(db.set_worker_compress_on_master(true).unwrap());
+        assert!(db.get_worker_compress_on_master(false));
     }
 }

@@ -26,6 +26,12 @@ pub async fn install_script() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn effective_compress_on_master(state: &AppState) -> bool {
+    state
+        .db
+        .get_worker_compress_on_master(state.settings.worker_compress_on_master)
+}
+
 fn worker_err(e: JobError) -> Response {
     match e {
         JobError::LeaseConflict(m) => json_err(m, StatusCode::CONFLICT, "LEASE_CONFLICT"),
@@ -202,7 +208,7 @@ pub async fn claim_task(
                         }],
                         "policy": state.settings.image_policy(),
                         "storage": storage_cfg,
-                        "compress_on_master": state.settings.worker_compress_on_master,
+                        "compress_on_master": effective_compress_on_master(&state),
                         "lease_seconds": state.settings.node_lease_seconds,
                         "heartbeat_interval": state.settings.node_heartbeat_interval,
                     }),
@@ -283,7 +289,7 @@ pub async fn claim_task(
             "chapters": chapters,
             "policy": state.settings.image_policy(),
             "storage": storage_cfg,
-            "compress_on_master": state.settings.worker_compress_on_master,
+            "compress_on_master": effective_compress_on_master(&state),
             "lease_seconds": state.settings.node_lease_seconds,
             "heartbeat_interval": state.settings.node_heartbeat_interval,
         }),
@@ -799,7 +805,9 @@ pub async fn upload_raw_page(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !state.settings.worker_compress_on_master {
+    // Allow raw uploads if either env enables offload (gracefully drains in-flight tasks
+    // after toggling the runtime DB switch off) or the runtime DB switch enables it.
+    if !state.settings.worker_compress_on_master && !effective_compress_on_master(&state) {
         return json_err(
             "宿主机未启用 WORKER_COMPRESS_ON_MASTER 卸载压缩",
             StatusCode::FORBIDDEN,
