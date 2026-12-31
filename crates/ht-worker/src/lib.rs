@@ -110,7 +110,7 @@ impl WorkerContext {
                     continue;
                 }
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if name == "worker_raw" {
+                if matches!(name, "worker_raw" | "worker_compressed") {
                     // Preserve active raw offload staging; only prune entries older than 1 hour.
                     if let Ok(raw_entries) = std::fs::read_dir(&p) {
                         let now = std::time::SystemTime::now();
@@ -135,19 +135,27 @@ impl WorkerContext {
                     }
                     continue;
                 }
-                let status = self.db.get_task(name).ok().flatten().map(|t| t.status);
-                if status.is_none()
-                    || matches!(
-                        status.as_deref(),
-                        Some(
-                            "COMPLETED"
-                                | "FAILED"
-                                | "CANCELLED"
-                                | "PAUSED_DISK"
-                                | "READY_TO_PUBLISH"
-                        )
+                let keep_alive = if let Some(rest) = name.strip_prefix("sh-") {
+                    let _ = rest;
+                    matches!(
+                        self.db.get_shard_status(name).ok().flatten().as_deref(),
+                        Some("PENDING" | "RUNNING")
                     )
-                {
+                } else {
+                    let status = self.db.get_task(name).ok().flatten().map(|t| t.status);
+                    status.is_some()
+                        && !matches!(
+                            status.as_deref(),
+                            Some(
+                                "COMPLETED"
+                                    | "FAILED"
+                                    | "CANCELLED"
+                                    | "PAUSED_DISK"
+                                    | "READY_TO_PUBLISH"
+                            )
+                        )
+                };
+                if !keep_alive {
                     let _ = std::fs::remove_dir_all(&p);
                 }
             }
@@ -210,13 +218,26 @@ impl WorkerContext {
                 self.execute_local_shard(sb).await;
                 return true;
             }
-            let bundle = match self.db.claim_task(
+            let shard_grace = if self
+                .db
+                .get_sharding_config(
+                    self.settings.experimental_shard_enabled,
+                    self.settings.experimental_shard_pages,
+                )
+                .enabled
+            {
+                ht_db::shards::SHARD_CLAIM_GRACE_SECONDS
+            } else {
+                0.0
+            };
+            let bundle = match self.db.claim_task_with_shard_grace(
                 "local",
                 Some(&caps),
                 self.settings.node_lease_seconds as f64,
                 &self.settings.node_dispatch_policy,
                 90.0,
                 10.0,
+                shard_grace,
             ) {
                 Ok(Some(b)) => b,
                 _ => return false,
@@ -499,13 +520,13 @@ impl WorkerContext {
 
             let sem = Arc::new(Semaphore::new(policy.download_concurrency.max(1)));
             let mut join_set = tokio::task::JoinSet::new();
-            let mut descramble_map: Vec<(u32, usize)> = Vec::new();
+            let mut descramble_map: HashMap<u32, usize> = HashMap::new();
             for page in &pages {
                 if !staged_pages(&ch_stage, page.number).is_empty() {
                     let segs_file = ch_stage.join(format!("{:06}.segs", page.number));
                     if let Ok(raw) = std::fs::read_to_string(&segs_file) {
                         if let Ok(s) = raw.trim().parse::<usize>() {
-                            descramble_map.push((page.number, s));
+                            descramble_map.insert(page.number, s);
                         }
                     }
                     continue;
@@ -569,7 +590,7 @@ impl WorkerContext {
                 let res = joined.map_err(|e| {
                     JobError::job("INTERNAL", format!("下载任务异常中止: {e}"), true)
                 })??;
-                descramble_map.push(res);
+                descramble_map.insert(res.0, res.1);
             }
 
             self.report_progress(
@@ -596,11 +617,7 @@ impl WorkerContext {
                     ));
                 }
                 let img_path = candidates[0].clone();
-                let segs = descramble_map
-                    .iter()
-                    .find(|(n, _)| *n == page.number)
-                    .map(|(_, s)| *s)
-                    .unwrap_or(0);
+                let segs = descramble_map.get(&page.number).copied().unwrap_or(0);
                 let is_cover = idx == 0 && page.number == 1;
                 let stem = format!("{:06}", page.number);
                 let pol = policy.clone();
@@ -770,6 +787,7 @@ impl WorkerContext {
             .filter(|r| manga.chapters.iter().any(|c| c.source_id == r.source_id))
             .collect();
 
+        let mut published_any = false;
         for rec in &records {
             self.check_task(task_id, None)?;
             if rec
@@ -813,9 +831,14 @@ impl WorkerContext {
                     ..Default::default()
                 },
             )?;
+            published_any = true;
         }
 
-        let updated = self.db.chapters(task.manga_id)?;
+        let updated = if published_any {
+            self.db.chapters(task.manga_id)?
+        } else {
+            records
+        };
         let ch_refs: Vec<PublishChapterRef> = updated
             .iter()
             .filter_map(|r| {
@@ -830,10 +853,10 @@ impl WorkerContext {
         let mut manga_out = manga.clone();
         let db_index_url = self
             .db
-            .get_manga_with_details(&manga.source, &manga.source_id)
+            .get_manga(&manga.source, &manga.source_id)
             .ok()
             .flatten()
-            .and_then(|d| d.manga.index_url);
+            .and_then(|m| m.index_url);
         if ch_refs.len() > 1 {
             if let Some(existing_idx) = db_index_url
                 .as_deref()
@@ -1035,26 +1058,46 @@ impl WorkerContext {
             );
             if shard_cfg.enabled {
                 skip_until.retain(|_, until| *until > Instant::now());
-                if let Ok(Some(task)) = self.db.next_task_to_shard() {
-                    if !skip_until.contains_key(&task.id) {
-                        match self.plan_single_task_shards(&task, shard_cfg.shard_pages).await {
-                            Ok(count) if count > 0 => {
-                                info!(task = %task.id, shards = count, "task_sharded");
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
+                let excluded: Vec<String> = skip_until.keys().cloned().collect();
+                if let Ok(Some(task)) = self.db.next_task_to_shard(&excluded) {
+                    match self.plan_single_task_shards(&task, shard_cfg.shard_pages).await {
+                        Ok(count) if count > 0 => {
+                            info!(task = %task.id, shards = count, "task_sharded");
+                        }
+                        Ok(_) => {
+                            skip_until.insert(
+                                task.id.clone(),
+                                Instant::now() + Duration::from_secs(5),
+                            );
+                        }
+                        Err(e) => {
+                            if !e.retryable() {
+                                warn!(task = %task.id, code = %e.code(), error = %e, "shard_plan_failed_permanently");
+                                let _ = self.db.update_task(
+                                    &task.id,
+                                    TaskPatch {
+                                        status: Some("FAILED".to_string()),
+                                        phase: Some("plan".to_string()),
+                                        error_code: Some(Some(e.code().to_string())),
+                                        error: Some(Some(e.to_string())),
+                                        ..Default::default()
+                                    },
+                                );
+                            } else {
                                 debug!(task = %task.id, error = %e, "shard_plan_skipped");
-                                skip_until
-                                    .insert(task.id.clone(), Instant::now() + Duration::from_secs(60));
+                                skip_until.insert(
+                                    task.id.clone(),
+                                    Instant::now() + Duration::from_secs(60),
+                                );
                             }
                         }
-                        continue;
                     }
+                    continue;
                 }
             }
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
             }
         }
     }
@@ -1229,11 +1272,18 @@ impl WorkerContext {
                 let part = stage.join(format!("{:06}.part", p_clone.number));
                 let segs = prov.download_page(&p_clone, &part, max_b).await?;
                 let part_for_sniff = part.clone();
-                let ext = tokio::task::spawn_blocking(move || {
+                let ext = match tokio::task::spawn_blocking(move || {
                     detect_image_ext(&part_for_sniff, max_b, max_px)
                 })
                 .await
-                .map_err(|e| JobError::job("INTERNAL", format!("图片检测任务异常: {e}"), true))??;
+                .map_err(|e| JobError::job("INTERNAL", format!("图片检测任务异常: {e}"), true))?
+                {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&part).await;
+                        return Err(e);
+                    }
+                };
                 let final_path = stage.join(format!("{:06}{ext}", p_clone.number));
                 tokio::fs::rename(&part, &final_path).await.map_err(|e| {
                     let _ = std::fs::remove_file(&part);

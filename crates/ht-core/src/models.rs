@@ -66,8 +66,9 @@ pub fn manga_storage_id(source: &str, source_id: &str) -> String {
 }
 
 pub fn normalize_tags<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
     let mut result = Vec::new();
-    for raw in values.into_iter().take(100) {
+    for raw in values {
         let filtered: String = raw
             .as_ref()
             .chars()
@@ -88,8 +89,11 @@ pub fn normalize_tags<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Vec
             .chars()
             .take(100)
             .collect();
-        if !collapsed.is_empty() && !result.contains(&collapsed) {
+        if !collapsed.is_empty() && seen.insert(collapsed.clone()) {
             result.push(collapsed);
+            if result.len() >= 100 {
+                break;
+            }
         }
     }
     result

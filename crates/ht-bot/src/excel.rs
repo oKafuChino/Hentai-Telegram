@@ -23,14 +23,14 @@ fn sanitize_excel(val: &str) -> String {
     } else {
         cleaned.into_owned()
     };
-    let chars: Vec<char> = neutralized.chars().collect();
-    if chars.len() > 32000 {
-        let mut s: String = chars[..31999].iter().collect();
-        s.push('…');
-        s
-    } else {
-        neutralized
+    if let Some((byte_idx, _)) = neutralized.char_indices().nth(31999) {
+        if neutralized.char_indices().nth(32000).is_some() {
+            let mut s = neutralized[..byte_idx].to_string();
+            s.push('…');
+            return s;
+        }
     }
+    neutralized
 }
 
 fn display_width(text: &str) -> f64 {
@@ -126,6 +126,7 @@ pub fn build_library_excel(
     let _ = ws_m.set_name("在库漫画");
     let mut m_widths = setup_headers(ws_m, &manga_headers, &header_fmt);
 
+    let mut all_page_counts: Vec<Vec<u32>> = Vec::with_capacity(mangas.len());
     for (idx, m) in mangas.iter().enumerate() {
         let row = (idx + 1) as u32;
         let disp_id = manga_display_id(&m.manga.source, &m.manga.source_id);
@@ -152,11 +153,13 @@ pub fn build_library_excel(
             .filter_map(|c| c.telegraph_url.as_deref())
             .filter(|s| !s.is_empty())
             .collect();
-        let total_pages: u32 = m
+        let ch_counts: Vec<u32> = m
             .chapters
             .iter()
             .map(|c| chapter_page_count(c.pages.as_deref()))
-            .sum();
+            .collect();
+        let total_pages: u32 = ch_counts.iter().copied().sum();
+        all_page_counts.push(ch_counts);
         let tg_cell = if let Some(ref idx_u) = m.manga.index_url {
             idx_u.clone()
         } else if uploaded.len() == 1 {
@@ -238,17 +241,13 @@ pub fn build_library_excel(
     let _ = ws_c.set_name("章节明细");
     let mut c_widths = setup_headers(ws_c, &ch_headers, &header_fmt);
     let mut crow = 1u32;
-    for m in mangas {
+    for (m_idx, m) in mangas.iter().enumerate() {
         let disp_id = manga_display_id(&m.manga.source, &m.manga.source_id);
-        for ch in &m.chapters {
+        let ch_counts = &all_page_counts[m_idx];
+        for (c_idx, ch) in m.chapters.iter().enumerate() {
             let _ = ws_c.write_number_with_format(crow, 0, m.manga.id as f64, &cell_fmt);
             let _ = ws_c.write_number_with_format(crow, 3, ch.ordinal as f64, &cell_fmt);
-            let _ = ws_c.write_number_with_format(
-                crow,
-                6,
-                chapter_page_count(ch.pages.as_deref()) as f64,
-                &cell_fmt,
-            );
+            let _ = ws_c.write_number_with_format(crow, 6, ch_counts[c_idx] as f64, &cell_fmt);
             let tg = ch.telegraph_url.clone().unwrap_or_default();
             for (col, val, is_link) in [
                 (1u16, disp_id.as_str(), false),

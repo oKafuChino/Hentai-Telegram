@@ -3,6 +3,16 @@
 set -Eeuo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 REPO_DIR="$(pwd)"
+if [[ "$REPO_DIR" == *$'\n'* || "$REPO_DIR" == *$'\r'* ]]; then
+  echo '项目路径包含非法换行符，无法写入 systemd 配置。' >&2
+  exit 1
+fi
+for dir_path in "$REPO_DIR/data" "$REPO_DIR/data/app"; do
+  if [[ -L "$dir_path" ]]; then
+    echo "Refusing symlink directory: $dir_path" >&2
+    exit 1
+  fi
+done
 
 [[ $(uname -s) == Linux ]] || { echo '仅支持 Linux VPS。' >&2; exit 1; }
 command -v systemctl >/dev/null || { echo '未检测到 systemd，无法安装宿主机自动更新监听器。' >&2; exit 1; }
@@ -17,10 +27,10 @@ read -r APP_UID APP_GID < <(python3 "$REPO_DIR/scripts/configure.py" ids)
 SERVICE_FILE="/etc/systemd/system/hentai-telegram-updater.service"
 PATH_FILE="/etc/systemd/system/hentai-telegram-updater.path"
 
-ESCAPED_REPO_DIR="${REPO_DIR//\\/\\\\}"
-ESCAPED_REPO_DIR="${ESCAPED_REPO_DIR//%/%%}"
-ESCAPED_REPO_DIR="${ESCAPED_REPO_DIR//$/$$}"
-QUOTED_RUNNER="/usr/bin/bash \"${ESCAPED_REPO_DIR//\"/\\\"}/scripts/host_update_runner.sh\""
+ESCAPED_UNIT_DIR="${REPO_DIR//\\/\\\\}"
+ESCAPED_UNIT_DIR="${ESCAPED_UNIT_DIR//%/%%}"
+ESCAPED_EXEC_DIR="${ESCAPED_UNIT_DIR//$/'$$'}"
+QUOTED_RUNNER="/usr/bin/bash \"${ESCAPED_EXEC_DIR//\"/\\\"}/scripts/host_update_runner.sh\""
 
 "${SUDO[@]}" tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
@@ -30,7 +40,7 @@ After=docker.service
 [Service]
 Type=oneshot
 TimeoutStartSec=1320
-WorkingDirectory=$ESCAPED_REPO_DIR
+WorkingDirectory=$ESCAPED_UNIT_DIR
 ExecStart=$QUOTED_RUNNER
 EOF
 
@@ -39,30 +49,38 @@ EOF
 Description=Watch Hentai-Telegram update request from container
 
 [Path]
-PathExists=$ESCAPED_REPO_DIR/data/app/update.request
+PathExists=$ESCAPED_UNIT_DIR/data/app/update.request
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
 "${SUDO[@]}" python3 - "$REPO_DIR/data/app/.host_updater_ready" "$APP_UID" "$APP_GID" <<'PY'
-import os, sys, tempfile
+import os, secrets, sys
 from pathlib import Path
 
 target = Path(sys.argv[1])
 uid, gid = int(sys.argv[2]), int(sys.argv[3])
-fd, tmp = tempfile.mkstemp(prefix=".ready.", dir=target.parent)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+dfd = os.open(target.parent, dir_flags)
+tmp_name = f".ready.{secrets.token_hex(8)}"
 try:
-    os.fchmod(fd, 0o644)
-    os.fchown(fd, uid, gid)
-    os.close(fd)
-    os.replace(tmp, target)
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_name, open_flags, 0o644, dir_fd=dfd)
+    try:
+        os.fchmod(fd, 0o644)
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+    os.replace(tmp_name, target.name, src_dir_fd=dfd, dst_dir_fd=dfd)
 except BaseException:
     try:
-        os.unlink(tmp)
+        os.unlink(tmp_name, dir_fd=dfd)
     except OSError:
         pass
     raise
+finally:
+    os.close(dfd)
 PY
 
 "${SUDO[@]}" systemctl daemon-reload

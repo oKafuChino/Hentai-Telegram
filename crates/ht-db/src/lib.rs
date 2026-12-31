@@ -31,8 +31,16 @@ impl Db {
         let conn = Connection::open(&path).map_err(|e| format!("打开数据库失败: {e}"))?;
         conn.busy_timeout(Duration::from_secs(10))
             .map_err(|e| format!("设置 SQLite busy_timeout 失败: {e}"))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
-            .map_err(|e| format!("初始化 SQLite PRAGMA 失败: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;
+             PRAGMA mmap_size = 134217728;
+             PRAGMA journal_size_limit = 67108864;",
+        )
+        .map_err(|e| format!("初始化 SQLite PRAGMA 失败: {e}"))?;
         schema::init_schema(&conn).map_err(|e| format!("初始化数据库表结构失败: {e}"))?;
         Ok(Self {
             path,

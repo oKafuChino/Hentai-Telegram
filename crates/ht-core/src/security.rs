@@ -42,7 +42,8 @@ fn url_userinfo_re() -> &'static Regex {
 fn header_secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(cookie|set-cookie|authorization)(["']?\s*[:=]\s*)[^\r\n"']+"#).unwrap()
+        Regex::new(r#"(?i)\b(cookie|set-cookie|authorization)(["']?\s*[:=]\s*["']?)[^\r\n"']+"#)
+            .unwrap()
     })
 }
 
@@ -293,5 +294,14 @@ mod tests {
         assert!(!out.contains("superpass"));
         assert!(!out.contains("deadbeef1234"));
         assert!(out.contains("postgres://[REDACTED]@db.internal:5432/app"));
+
+        let json_hdr = redact_secrets(
+            r#"{"Authorization": "Bearer super-secret-jwt", "Cookie": "ipb_pass_hash=abcdef"}"#,
+            &[],
+            false,
+            None,
+        );
+        assert!(!json_hdr.contains("super-secret-jwt"));
+        assert!(!json_hdr.contains("abcdef"));
     }
 }

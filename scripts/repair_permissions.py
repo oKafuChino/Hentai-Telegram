@@ -8,23 +8,61 @@ from configure import ENV, ROOT, parse
 
 def repair(root, uid, gid):
     root = Path(root)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Not a regular directory: {root}")
-    paths = [root]
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        for name in dirs + files:
-            path = Path(directory) / name
-            if path.is_symlink():
-                raise ValueError(f"Refusing symlink: {path}")
-            paths.append(path)
-    # Validate the full inventory before changing any owner.
-    for path in paths:
-        if not (path.is_dir() or path.is_file()):
-            raise ValueError(f"Unsupported file: {path}")
-    for path in paths:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        os.chown(path, uid, gid, follow_symlinks=False)
-        os.chmod(path, mode | (0o700 if path.is_dir() else 0o600))
+
+    def scan_dir(dfd, rel_label):
+        with os.scandir(dfd) as it:
+            names = [e.name for e in it if e.name not in (".", "..")]
+        for name in names:
+            child_rel = f"{rel_label}/{name}"
+            try:
+                fd = os.open(name, os.O_RDONLY | nofollow | nonblock, dir_fd=dfd)
+            except OSError as exc:
+                raise ValueError(f"Refusing symlink or unreadable entry: {child_rel}") from exc
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISDIR(st.st_mode):
+                    scan_dir(fd, child_rel)
+                elif not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Unsupported file: {child_rel}")
+            finally:
+                os.close(fd)
+
+    def apply_dir(dfd, rel_label):
+        st_dir = os.fstat(dfd)
+        os.fchown(dfd, uid, gid)
+        os.fchmod(dfd, stat.S_IMODE(st_dir.st_mode) | 0o700)
+        with os.scandir(dfd) as it:
+            names = [e.name for e in it if e.name not in (".", "..")]
+        for name in names:
+            child_rel = f"{rel_label}/{name}"
+            try:
+                fd = os.open(name, os.O_RDONLY | nofollow | nonblock, dir_fd=dfd)
+            except OSError as exc:
+                raise ValueError(f"Refusing symlink or unreadable entry: {child_rel}") from exc
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISDIR(st.st_mode):
+                    apply_dir(fd, child_rel)
+                elif stat.S_ISREG(st.st_mode):
+                    os.fchown(fd, uid, gid)
+                    os.fchmod(fd, stat.S_IMODE(st.st_mode) | 0o600)
+                else:
+                    raise ValueError(f"Unsupported file: {child_rel}")
+            finally:
+                os.close(fd)
+
+    root_fd = os.open(root, os.O_RDONLY | odir | nofollow)
+    try:
+        # Validate the full inventory before changing any owner.
+        scan_dir(root_fd, str(root))
+        apply_dir(root_fd, str(root))
+    finally:
+        os.close(root_fd)
 
 
 def main():

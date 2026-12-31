@@ -42,7 +42,7 @@ impl Drop for CompressGuard {
         if let Ok(mut active) = self.0.active.lock() {
             *active = active.saturating_sub(1);
         }
-        self.0.notify.notify_waiters();
+        self.0.notify.notify_one();
     }
 }
 
@@ -81,6 +81,7 @@ pub struct AppState {
     pub jobs: JobTracker,
     pub static_dir: PathBuf,
     pub raw_upload_limiter: Arc<CompressLimiter>,
+    pub raw_io_sem: Arc<tokio::sync::Semaphore>,
 }
 
 pub(crate) fn json_ok(data: Value, status: StatusCode) -> Response {

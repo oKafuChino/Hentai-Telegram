@@ -315,13 +315,15 @@ impl LocalStore {
         Self::ensure_no_symlinks_under_async(&lib_dir, &clean_rel).await?;
 
         let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4().simple()));
-        if let Err(e) = tokio::fs::copy(local_path, &tmp).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(JobError::job(
-                "LOCAL_STORAGE",
-                format!("写入本地存储临时文件失败: {e}"),
-                true,
-            ));
+        if tokio::fs::hard_link(local_path, &tmp).await.is_err() {
+            if let Err(e) = tokio::fs::copy(local_path, &tmp).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(JobError::job(
+                    "LOCAL_STORAGE",
+                    format!("写入本地存储临时文件失败: {e}"),
+                    true,
+                ));
+            }
         }
         if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -419,15 +421,24 @@ impl LocalStore {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if let Ok(m) = fs::symlink_metadata(&p) {
-                        if !m.file_type().is_symlink() && m.is_dir() {
+                        if m.file_type().is_symlink() {
+                            continue;
+                        }
+                        if m.is_dir() {
                             stats.manga_dir_count += 1;
+                            let (c, b) = walk_file_count_and_bytes(&p);
+                            stats.file_count += c;
+                            stats.total_bytes += b;
+                        } else if m.is_file() {
+                            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            if !name.starts_with(".tmp-") {
+                                stats.file_count += 1;
+                                stats.total_bytes += m.len();
+                            }
                         }
                     }
                 }
             }
-            let (cnt, bytes) = walk_file_count_and_bytes(&lib_dir);
-            stats.file_count = cnt;
-            stats.total_bytes = bytes;
         }
         let staging_dir = self.root.join("staging");
         if staging_dir.is_dir() {
@@ -457,7 +468,7 @@ impl LocalStore {
                 continue;
             }
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name == "worker_raw" {
+            if matches!(name, "worker_raw" | "worker_compressed") {
                 if meta.is_dir() {
                     if let Ok(raw_entries) = fs::read_dir(&p) {
                         let now = std::time::SystemTime::now();
@@ -748,7 +759,16 @@ fn count_files_recursive(dir: &Path) -> usize {
     walk_file_count_and_bytes(dir).0
 }
 
+const MAX_WALK_DEPTH: usize = 32;
+
 fn walk_file_count_and_bytes(dir: &Path) -> (usize, u64) {
+    walk_file_count_and_bytes_depth(dir, 0)
+}
+
+fn walk_file_count_and_bytes_depth(dir: &Path, depth: usize) -> (usize, u64) {
+    if depth >= MAX_WALK_DEPTH {
+        return (0, 0);
+    }
     let mut count = 0usize;
     let mut bytes = 0u64;
     let Ok(entries) = fs::read_dir(dir) else {
@@ -761,7 +781,7 @@ fn walk_file_count_and_bytes(dir: &Path) -> (usize, u64) {
                 continue;
             }
             if m.is_dir() {
-                let (c, b) = walk_file_count_and_bytes(&p);
+                let (c, b) = walk_file_count_and_bytes_depth(&p, depth + 1);
                 count += c;
                 bytes += b;
             } else if m.is_file() {

@@ -4,6 +4,7 @@ use ht_storage::{upload_catbox, upload_telegraph_proxy, MultiStorage, S3Client};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -251,22 +252,23 @@ pub fn extract_og_image(page_html: &str) -> Option<String> {
 }
 
 pub fn extract_img_srcs(page_html: &str) -> Vec<String> {
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
     for caps in img_src_re().captures_iter(page_html) {
         let url = unescape_basic(&caps[1]).trim().to_string();
-        if (url.starts_with("http://") || url.starts_with("https://")) && !seen.contains(&url) {
-            seen.push(url);
+        if (url.starts_with("http://") || url.starts_with("https://")) && seen.insert(url.clone()) {
+            out.push(url);
         }
     }
-    seen
+    out
 }
 
 pub fn extract_node_images(nodes: &Value) -> Vec<String> {
-    fn walk(node: &Value, seen: &mut Vec<String>) {
+    fn walk(node: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         match node {
             Value::Array(arr) => {
                 for item in arr {
-                    walk(item, seen);
+                    walk(item, seen, out);
                 }
             }
             Value::Object(map) => {
@@ -283,22 +285,23 @@ pub fn extract_node_images(nodes: &Value) -> Vec<String> {
                         .map(str::trim)
                     {
                         if (src.starts_with("http://") || src.starts_with("https://"))
-                            && !seen.iter().any(|x| x == src)
+                            && seen.insert(src.to_string())
                         {
-                            seen.push(src.to_string());
+                            out.push(src.to_string());
                         }
                     }
                 }
                 if let Some(children) = map.get("children") {
-                    walk(children, seen);
+                    walk(children, seen, out);
                 }
             }
             _ => {}
         }
     }
-    let mut seen = Vec::new();
-    walk(nodes, &mut seen);
-    seen
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    walk(nodes, &mut seen, &mut out);
+    out
 }
 
 async fn read_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -485,17 +488,18 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
         .collect();
     if !extra.is_empty() {
         let sem = Arc::new(Semaphore::new(8));
-        let mut handles = Vec::with_capacity(extra.len());
+        let mut join_set = tokio::task::JoinSet::new();
         for u in extra {
             let http = http.clone();
             let sem = sem.clone();
-            handles.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = sem.acquire().await.ok()?;
                 Some(fetch_img(&http, &u, 0).await)
-            }));
+            });
         }
-        for h in handles {
-            if let Ok(Some(false)) = h.await {
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(false)) = res {
+                join_set.abort_all();
                 return false;
             }
         }
@@ -658,7 +662,14 @@ impl TelegraphClient {
                     true,
                 )
             })?;
-        let data: Value = resp.json().await.map_err(|e| {
+        let body = read_bounded(resp, 64 * 1024).await.map_err(|e| {
+            JobError::job(
+                "TELEGRAPH_ERROR",
+                format!("创建 Telegraph 账号读取响应失败: {e}"),
+                true,
+            )
+        })?;
+        let data: Value = serde_json::from_slice(&body).map_err(|e| {
             JobError::job(
                 "TELEGRAPH_ERROR",
                 format!("创建 Telegraph 账号响应无效: {e}"),
@@ -928,16 +939,14 @@ impl TelegraphClient {
         ))
     }
 
-    async fn create_placeholder_page(
+    async fn create_placeholder_page_json(
         &self,
-        initial_content: &Value,
+        content_json: String,
     ) -> Result<(String, String), JobError> {
         let token = self.ensure_token().await?;
         let temp_title = Uuid::new_v4().to_string();
         let eff_author: String = self.author_name.chars().take(128).collect();
         let eff_author_url: String = self.author_url.chars().take(512).collect();
-        let content_json =
-            serde_json::to_string(initial_content).unwrap_or_else(|_| "[]".to_string());
 
         let data = self
             .post_api(
@@ -984,13 +993,16 @@ impl TelegraphClient {
         };
         let eff_author: String = self.author_name.chars().take(128).collect();
         let eff_author_url: String = self.author_url.chars().take(512).collect();
-        let (page_url, page_path) = self.create_placeholder_page(content).await?;
+        let content_json = serde_json::to_string(content).unwrap_or_else(|_| "[]".to_string());
+        let (page_url, page_path) = self
+            .create_placeholder_page_json(content_json.clone())
+            .await?;
 
         match self
-            .edit_page(
+            .edit_page_json(
                 &page_path,
                 &final_title,
-                content,
+                content_json,
                 Some(&eff_author),
                 Some(&eff_author_url),
             )
@@ -1040,11 +1052,11 @@ impl TelegraphClient {
         Ok(extract_node_images(content))
     }
 
-    pub async fn edit_page(
+    async fn edit_page_json(
         &self,
         path: &str,
         title: &str,
-        content: &Value,
+        content_json: String,
         author_name: Option<&str>,
         author_url: Option<&str>,
     ) -> Result<bool, JobError> {
@@ -1071,7 +1083,6 @@ impl TelegraphClient {
                 t
             }
         };
-        let content_json = serde_json::to_string(content).unwrap_or_else(|_| "[]".to_string());
         let res = self
             .post_api(
                 "editPage",
@@ -1090,6 +1101,19 @@ impl TelegraphClient {
             )
             .await?;
         Ok(res.is_some())
+    }
+
+    pub async fn edit_page(
+        &self,
+        path: &str,
+        title: &str,
+        content: &Value,
+        author_name: Option<&str>,
+        author_url: Option<&str>,
+    ) -> Result<bool, JobError> {
+        let content_json = serde_json::to_string(content).unwrap_or_else(|_| "[]".to_string());
+        self.edit_page_json(path, title, content_json, author_name, author_url)
+            .await
     }
 
     pub async fn delete_page(&self, path_or_url: &str) -> Result<bool, JobError> {
@@ -1166,17 +1190,23 @@ impl TelegraphClient {
             .map(|s| trim_to_slug_budget(&page_title, s, 64, 180))
             .collect();
         let chunks: Vec<&[String]> = safe_urls.chunks(limit).collect();
+        let mut chunk_nodes: Vec<Vec<Value>> = chunks
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
+                    .collect()
+            })
+            .collect();
 
         let eff_author: String = self.author_name.chars().take(128).collect();
         let eff_author_url: String = self.author_url.chars().take(512).collect();
         let mut page_urls = Vec::with_capacity(num_pages);
         let mut page_paths = Vec::with_capacity(num_pages);
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let img_nodes: Vec<Value> = chunk
-                .iter()
-                .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
-                .collect();
-            match self.create_placeholder_page(&Value::Array(img_nodes)).await {
+        for (idx, nodes) in chunk_nodes.iter().enumerate() {
+            let content_json = serde_json::to_string(nodes).unwrap_or_else(|_| "[]".to_string());
+            match self.create_placeholder_page_json(content_json).await {
                 Ok((url, path)) => {
                     page_urls.push(url);
                     page_paths.push(path);
@@ -1195,10 +1225,10 @@ impl TelegraphClient {
             }
         }
 
-        for (idx, ((sub, part_path), chunk)) in subtitles
+        for (idx, ((sub, part_path), img_nodes)) in subtitles
             .iter()
             .zip(page_paths.iter())
-            .zip(chunks.iter())
+            .zip(chunk_nodes.drain(..))
             .enumerate()
         {
             let mut nav_children: Vec<Value> = Vec::new();
@@ -1216,10 +1246,6 @@ impl TelegraphClient {
                 }));
             }
             let nav_bar = json!({ "tag": "p", "children": nav_children });
-            let img_nodes: Vec<Value> = chunk
-                .iter()
-                .map(|u| json!({ "tag": "figure", "children": [{ "tag": "img", "attrs": { "src": u } }] }))
-                .collect();
             let mut full = Vec::with_capacity(img_nodes.len() + 2);
             if idx == 0 {
                 full.extend(img_nodes);

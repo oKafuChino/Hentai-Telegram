@@ -19,6 +19,9 @@ pub fn database_path(url: &str) -> Result<PathBuf, String> {
     } else {
         return Err("Only SQLite file databases are supported".to_string());
     };
+    if raw.trim().is_empty() || raw.contains('?') || raw.contains('#') || raw.contains('\0') {
+        return Err("Invalid SQLite database path".to_string());
+    }
     let path = PathBuf::from(raw);
     Ok(std::env::current_dir()
         .map(|cwd| cwd.join(&path))

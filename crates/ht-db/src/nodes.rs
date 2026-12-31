@@ -474,17 +474,22 @@ impl Db {
                 _ => serde_json::Map::new(),
             };
             if let Some(Value::Object(new_map)) = meta {
-                let mut candidate = merged.clone();
+                let mut added: Vec<(String, Value)> = Vec::new();
                 for (k, v) in new_map {
                     if k != "worker_capabilities" && k.len() <= 64 {
-                        candidate.insert(k.clone(), v.clone());
+                        added.push((k.clone(), v.clone()));
                     }
                 }
-                if serde_json::to_vec(&Value::Object(candidate.clone()))
-                    .map(|b| b.len() <= 16384)
-                    .unwrap_or(false)
-                {
-                    merged = candidate;
+                if !added.is_empty() {
+                    let prev = std::mem::take(&mut merged);
+                    let mut candidate = prev.clone();
+                    for (k, v) in added {
+                        candidate.insert(k, v);
+                    }
+                    let fits = serde_json::to_vec(&candidate)
+                        .map(|b| b.len() <= 16384)
+                        .unwrap_or(false);
+                    merged = if fits { candidate } else { prev };
                 }
             }
             if let Some(caps) = worker_capabilities {

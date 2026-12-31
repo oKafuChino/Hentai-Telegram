@@ -87,6 +87,7 @@ pub struct NHentaiProvider {
     http: Client,
     max_pages: usize,
     api_key: String,
+    image_origins: std::sync::Mutex<Vec<String>>,
 }
 
 impl NHentaiProvider {
@@ -95,6 +96,7 @@ impl NHentaiProvider {
             http,
             max_pages,
             api_key,
+            image_origins: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -284,15 +286,32 @@ impl NHentaiProvider {
         }
 
         let cdn = self.get_json("cdn").await?;
-        let origin = cdn
+        let origins: Vec<String> = cdn
             .get("image_servers")
             .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.as_str())
-                    .find_map(validate_cdn_origin)
+            .map(|arr| {
+                let mut out = Vec::new();
+                for item in arr {
+                    if let Some(o) = item.as_str().and_then(validate_cdn_origin) {
+                        if !out.contains(&o) {
+                            out.push(o);
+                        }
+                    }
+                }
+                out
             })
-            .ok_or_else(|| JobError::job("NHENTAI_CDN", "nHentai 未返回可用的图片服务器", false))?;
+            .unwrap_or_default();
+        if origins.is_empty() {
+            return Err(JobError::job(
+                "NHENTAI_CDN",
+                "nHentai 未返回可用的图片服务器",
+                false,
+            ));
+        }
+        let origin = &origins[0];
+        if let Ok(mut guard) = self.image_origins.lock() {
+            *guard = origins.clone();
+        }
 
         let entries = gallery
             .get("pages")
@@ -375,39 +394,67 @@ impl NHentaiProvider {
             ));
         }
 
-        let url = format!("{origin}{}", parsed.path());
-        let resp = self
-            .http
-            .get(&url)
-            .header("User-Agent", USER_AGENT)
-            .header("Referer", format!("{SITE}/"))
-            .send()
-            .await
-            .map_err(|e| JobError::job("NETWORK", format!("nHentai 图片下载失败: {e}"), true))?;
-        let status = resp.status().as_u16();
-        if status == 429 {
-            return Err(JobError::job("RATE_LIMIT", "nHentai 图片请求被限流", true));
+        let mut candidates = vec![origin.clone()];
+        if let Ok(extra) = self.image_origins.lock() {
+            for o in extra.iter() {
+                if o != &origin && !candidates.contains(o) {
+                    candidates.push(o.clone());
+                }
+            }
         }
-        if status >= 500 {
-            return Err(JobError::job(
-                "SERVER_ERROR",
-                "nHentai 图片服务暂时不可用",
-                true,
-            ));
+        let mut last_err = JobError::job("NETWORK", "nHentai 图片下载失败", true);
+        let path = parsed.path();
+        for (idx, cand_origin) in candidates.iter().enumerate() {
+            let url = format!("{cand_origin}{path}");
+            let resp = match self
+                .http
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(60))
+                .header("User-Agent", USER_AGENT)
+                .header("Referer", format!("{SITE}/"))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = JobError::job("NETWORK", format!("nHentai 图片下载失败: {e}"), true);
+                    continue;
+                }
+            };
+            let status = resp.status().as_u16();
+            if status == 429 {
+                return Err(JobError::job("RATE_LIMIT", "nHentai 图片请求被限流", true));
+            }
+            if status >= 500 {
+                last_err = JobError::job("SERVER_ERROR", "nHentai 图片服务暂时不可用", true);
+                continue;
+            }
+            if (matches!(status, 404 | 410) || (300..400).contains(&status))
+                && idx + 1 < candidates.len()
+            {
+                last_err = JobError::job(
+                    "NHENTAI_HTTP",
+                    format!("nHentai 图片返回异常状态 {status}"),
+                    true,
+                );
+                continue;
+            }
+            if status != 200 {
+                return Err(JobError::job(
+                    "NHENTAI_HTTP",
+                    format!("nHentai 图片返回异常状态 {status}"),
+                    false,
+                ));
+            }
+            let written = stream_response_to_file(resp, destination, max_bytes, "nHentai").await?;
+            if written == 0 {
+                let _ = tokio::fs::remove_file(destination).await;
+                last_err = JobError::job("BAD_IMAGE", "nHentai 返回了空图片", true);
+                continue;
+            }
+            return Ok(());
         }
-        if status != 200 {
-            return Err(JobError::job(
-                "NHENTAI_HTTP",
-                format!("nHentai 图片返回异常状态 {status}"),
-                false,
-            ));
-        }
-        let written = stream_response_to_file(resp, destination, max_bytes, "nHentai").await?;
-        if written == 0 {
-            let _ = tokio::fs::remove_file(destination).await;
-            return Err(JobError::job("BAD_IMAGE", "nHentai 返回了空图片", true));
-        }
-        Ok(())
+        Err(last_err)
     }
 }
 

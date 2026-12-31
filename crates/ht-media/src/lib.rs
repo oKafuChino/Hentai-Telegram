@@ -7,7 +7,7 @@ use image::{
     DynamicImage, ExtendedColorType, GenericImageView, ImageBuffer, ImageReader, Rgb, Rgba,
 };
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use tracing::{info, warn};
@@ -172,27 +172,30 @@ pub fn is_grayscale(img: &DynamicImage, threshold: f32) -> bool {
 fn flatten_alpha_if_needed(img: DynamicImage) -> DynamicImage {
     match img {
         DynamicImage::ImageRgba8(rgba) => {
-            let has_alpha = rgba.pixels().any(|p| p[3] < 255);
+            let w = rgba.width();
+            let h = rgba.height();
+            let src = rgba.as_raw();
+            let (pixels, _) = src.as_chunks::<4>();
+            let has_alpha = pixels.iter().any(|p| p[3] < 255);
+            let mut dst = Vec::with_capacity((w as usize) * (h as usize) * 3);
             if !has_alpha {
-                return DynamicImage::ImageRgb8(ImageBuffer::from_fn(
-                    rgba.width(),
-                    rgba.height(),
-                    |x, y| {
-                        let p = rgba.get_pixel(x, y);
-                        Rgb([p[0], p[1], p[2]])
-                    },
-                ));
+                for p in pixels {
+                    dst.extend_from_slice(&[p[0], p[1], p[2]]);
+                }
+            } else {
+                for p in pixels {
+                    let alpha = p[3] as u16;
+                    let inv = 255 - alpha;
+                    dst.push(((p[0] as u16 * alpha + 255 * inv) / 255) as u8);
+                    dst.push(((p[1] as u16 * alpha + 255 * inv) / 255) as u8);
+                    dst.push(((p[2] as u16 * alpha + 255 * inv) / 255) as u8);
+                }
             }
-            DynamicImage::ImageRgb8(ImageBuffer::from_fn(rgba.width(), rgba.height(), |x, y| {
-                let Rgba([r, g, b, a]) = *rgba.get_pixel(x, y);
-                let alpha = a as u16;
-                let inv = 255 - alpha;
-                Rgb([
-                    ((r as u16 * alpha + 255 * inv) / 255) as u8,
-                    ((g as u16 * alpha + 255 * inv) / 255) as u8,
-                    ((b as u16 * alpha + 255 * inv) / 255) as u8,
-                ])
-            }))
+            if let Some(rgb) = ImageBuffer::from_raw(w, h, dst) {
+                DynamicImage::ImageRgb8(rgb)
+            } else {
+                DynamicImage::ImageRgba8(rgba)
+            }
         }
         DynamicImage::ImageLumaA8(la) => {
             DynamicImage::ImageLuma8(ImageBuffer::from_fn(la.width(), la.height(), |x, y| {
@@ -223,15 +226,14 @@ fn flatten_alpha_if_needed(img: DynamicImage) -> DynamicImage {
     }
 }
 
-fn encode_jpeg(
+fn encode_jpeg_to_vec(
     img: &DynamicImage,
     grayscale: bool,
     quality: u8,
-    dest: &Path,
+    buf: &mut Vec<u8>,
 ) -> Result<u64, String> {
-    let file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
-    let mut writer = BufWriter::new(file);
-    let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
+    buf.clear();
+    let mut encoder = JpegEncoder::new_with_quality(&mut *buf, quality);
     if grayscale {
         let gray_owned;
         let gray_ref = match img.as_luma8() {
@@ -267,11 +269,7 @@ fn encode_jpeg(
             )
             .map_err(|e| format!("jpeg encode failed: {e}"))?;
     }
-    writer.flush().map_err(|e| format!("flush failed: {e}"))?;
-    drop(writer);
-    fs::metadata(dest)
-        .map(|m| m.len())
-        .map_err(|e| format!("stat failed: {e}"))
+    Ok(buf.len() as u64)
 }
 
 #[cfg(feature = "webp-lossy")]
@@ -310,23 +308,35 @@ fn encode_bounded_image(
     want_webp: bool,
     dest: &Path,
 ) -> Result<u64, String> {
-    let encode_once = |target: &DynamicImage, q: u8| -> Result<u64, String> {
+    let rgb_for_webp = if want_webp && grayscale {
+        Some(DynamicImage::ImageRgb8(img.to_rgb8()))
+    } else {
+        None
+    };
+    let webp_source = rgb_for_webp.as_ref().unwrap_or(img);
+    let mut jpeg_buf = Vec::new();
+    let mut encode_once = |target: &DynamicImage, q: u8| -> Result<u64, String> {
         if want_webp {
             encode_webp_lossy(target, q, dest)
         } else {
-            encode_jpeg(target, grayscale, q, dest)
+            encode_jpeg_to_vec(target, grayscale, q, &mut jpeg_buf)
         }
     };
     let mut q = base_q.clamp(50, 95);
-    let mut size = encode_once(img, q)?;
+    let mut size = encode_once(if want_webp { webp_source } else { img }, q)?;
     while size > MAX_TELEGRAPH_IMAGE_BYTES && q > 55 {
         q = q.saturating_sub(10).max(55);
-        size = encode_once(img, q)?;
+        size = encode_once(if want_webp { webp_source } else { img }, q)?;
     }
     if size <= MAX_TELEGRAPH_IMAGE_BYTES {
+        if !want_webp {
+            let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
+            file.write_all(&jpeg_buf)
+                .map_err(|e| format!("jpeg write failed: {e}"))?;
+            file.flush().map_err(|e| format!("flush failed: {e}"))?;
+        }
         return Ok(size);
     }
-    let mut work: Option<DynamicImage> = None;
     let mut cur_w = img.width();
     let mut cur_h = img.height();
     for _ in 0..8 {
@@ -341,13 +351,21 @@ fn encode_bounded_image(
         if nw >= cur_w && nh >= cur_h {
             break;
         }
-        let next = img.resize_exact(nw, nh, FilterType::Triangle);
+        let next = (if want_webp { webp_source } else { img }).resize_exact(
+            nw,
+            nh,
+            FilterType::Triangle,
+        );
         cur_w = next.width();
         cur_h = next.height();
         size = encode_once(&next, q)?;
-        work = Some(next);
     }
-    let _ = work;
+    if !want_webp {
+        let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
+        file.write_all(&jpeg_buf)
+            .map_err(|e| format!("jpeg write failed: {e}"))?;
+        file.flush().map_err(|e| format!("flush failed: {e}"))?;
+    }
     Ok(size)
 }
 
@@ -397,10 +415,15 @@ pub fn optimize_and_slice_page(
     descramble_segments: usize,
     descramble_fn: Option<fn(DynamicImage, usize) -> DynamicImage>,
 ) -> Result<Vec<PathBuf>, JobError> {
-    let orig_ext = input_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| format!(".{}", s.to_ascii_lowercase()))
+    let sniffed_ext = sniff_image_magic(input_path).ok();
+    let orig_ext = sniffed_ext
+        .map(str::to_string)
+        .or_else(|| {
+            input_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| format!(".{}", s.to_ascii_lowercase()))
+        })
         .unwrap_or_else(|| ".jpg".to_string());
 
     let requested_webp = policy.image_format.eq_ignore_ascii_case("WEBP");

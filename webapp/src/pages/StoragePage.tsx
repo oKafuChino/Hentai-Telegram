@@ -71,6 +71,7 @@ export function StoragePage({
 
   const syncPollRef = useRef<number | null>(null);
   const pullPollRef = useRef<number | null>(null);
+  const storageReqIdRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -89,18 +90,19 @@ export function StoragePage({
   }, []);
 
   const loadStorage = async (silent = false) => {
+    const reqId = ++storageReqIdRef.current;
     if (!silent) setLoading(true);
     try {
       const res = await api.getStorage();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqId !== storageReqIdRef.current) return;
       setStatus(res);
       setDraft({ ...res.config });
     } catch (err) {
-      if (mountedRef.current && !silent) {
+      if (mountedRef.current && reqId === storageReqIdRef.current && !silent) {
         onToast(err instanceof Error ? err.message : "加载存储信息失败");
       }
     } finally {
-      if (mountedRef.current && !silent) setLoading(false);
+      if (mountedRef.current && reqId === storageReqIdRef.current && !silent) setLoading(false);
     }
   };
 
@@ -171,9 +173,11 @@ export function StoragePage({
       if (syncPollRef.current !== null) {
         window.clearInterval(syncPollRef.current);
       }
+      let syncErrs = 0;
       syncPollRef.current = window.setInterval(async () => {
         try {
           const latest = await api.getJob(job.id);
+          syncErrs = 0;
           if (!mountedRef.current) return;
           setSyncJob(latest);
           if (latest.status !== "RUNNING") {
@@ -200,9 +204,11 @@ export function StoragePage({
             }
           }
         } catch {
-          if (syncPollRef.current !== null) {
+          syncErrs += 1;
+          if (syncErrs >= 3 && syncPollRef.current !== null) {
             window.clearInterval(syncPollRef.current);
             syncPollRef.current = null;
+            if (mountedRef.current) onToast("同步进度轮询中断，请稍后刷新查看");
           }
         }
       }, 1000);
@@ -225,9 +231,11 @@ export function StoragePage({
       if (pullPollRef.current !== null) {
         window.clearInterval(pullPollRef.current);
       }
+      let pullErrs = 0;
       pullPollRef.current = window.setInterval(async () => {
         try {
           const latest = await api.getJob(job.id);
+          pullErrs = 0;
           if (!mountedRef.current) return;
           setPullJob(latest);
           if (latest.status !== "RUNNING") {
@@ -254,9 +262,11 @@ export function StoragePage({
             }
           }
         } catch {
-          if (pullPollRef.current !== null) {
+          pullErrs += 1;
+          if (pullErrs >= 3 && pullPollRef.current !== null) {
             window.clearInterval(pullPollRef.current);
             pullPollRef.current = null;
+            if (mountedRef.current) onToast("拉取进度轮询中断，请稍后刷新查看");
           }
         }
       }, 1000);

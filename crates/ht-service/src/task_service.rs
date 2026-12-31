@@ -443,6 +443,11 @@ impl TaskService {
         self.users
             .require_admin(user_id)
             .map_err(JobError::validation)?;
+        let _exclusive = if restore_db || overwrite {
+            Some(self.acquire_exclusive_guard()?)
+        } else {
+            None
+        };
         let res = self
             .syncer
             .pull_all_from_cloud(&self.db, overwrite, include_backup, restore_db, on_progress)
@@ -458,13 +463,7 @@ impl TaskService {
         let Some(local) = self.syncer.storage().local() else {
             return Err(JobError::validation("本地存储不可用"));
         };
-        let active_ids: Vec<String> = self
-            .db
-            .list_tasks(500, true)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
+        let active_ids = self.db.active_staging_ids()?;
         let (removed_entries, freed_bytes) = local.cleanup_staging_except(&active_ids);
         Ok(serde_json::json!({
             "removed_entries": removed_entries,

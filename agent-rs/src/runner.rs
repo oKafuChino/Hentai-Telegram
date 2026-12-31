@@ -797,7 +797,7 @@ impl AgentRunner {
                                 page_urls.extend(urls);
                             } else {
                                 let page_token = if total_slices == 1 {
-                                    page_num.to_string()
+                                    format!("{page_num:04}")
                                 } else {
                                     format!("{:04}_{:02}", page_num, slice_idx + 1)
                                 };

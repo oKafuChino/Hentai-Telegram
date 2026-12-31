@@ -115,6 +115,28 @@ impl Db {
         stale_seconds: f64,
         affinity_grace_seconds: f64,
     ) -> Result<Option<ClaimedTaskBundle>, JobError> {
+        self.claim_task_with_shard_grace(
+            node_id,
+            worker_capabilities,
+            lease_seconds,
+            dispatch_policy,
+            stale_seconds,
+            affinity_grace_seconds,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_task_with_shard_grace(
+        &self,
+        node_id: &str,
+        worker_capabilities: Option<&[String]>,
+        lease_seconds: f64,
+        dispatch_policy: &str,
+        stale_seconds: f64,
+        affinity_grace_seconds: f64,
+        shard_grace_seconds: f64,
+    ) -> Result<Option<ClaimedTaskBundle>, JobError> {
         let now = unix_now();
         let lease_ttl = lease_seconds.max(30.0);
         let policy = dispatch_policy.trim().to_ascii_lowercase();
@@ -153,9 +175,13 @@ impl Db {
             let mut peer_active: BTreeMap<String, i64> = BTreeMap::new();
             let mut pa_stmt = db
                 .prepare(
-                    "SELECT assigned_node_id, COUNT(*) FROM tasks \
-                     WHERE assigned_node_id IS NOT NULL AND status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED') \
-                     GROUP BY assigned_node_id",
+                    "SELECT assigned_node_id, COUNT(*) FROM ( \
+                       SELECT assigned_node_id FROM tasks \
+                         WHERE assigned_node_id IS NOT NULL AND status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED') \
+                       UNION ALL \
+                       SELECT assigned_node_id FROM task_shards \
+                         WHERE assigned_node_id IS NOT NULL AND status='RUNNING' \
+                     ) GROUP BY assigned_node_id",
                 )
                 .map_err(db_err)?;
             for item in pa_stmt
@@ -241,7 +267,7 @@ impl Db {
             sql_params.extend(cap_list.iter().cloned().map(Into::into));
 
             let cand_sql = format!(
-                "SELECT t.id, m.source, t.created_at \
+                "SELECT t.id, m.source, t.created_at, t.status, t.attempts \
                  FROM tasks t JOIN manga m ON m.id = t.manga_id \
                  WHERE (t.status='QUEUED' OR (t.status='RETRY_WAIT' AND t.phase!='publish' AND t.next_at <= ?)) \
                  AND t.is_sharded = 0 \
@@ -256,6 +282,8 @@ impl Db {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?.to_ascii_lowercase(),
                         r.get::<_, f64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 })
                 .map_err(db_err)?
@@ -269,7 +297,7 @@ impl Db {
 
             let mut chosen: Option<String> = None;
             let mut fallback: Option<String> = None;
-            for (tid, src, created_at) in candidates {
+            for (tid, src, created_at, status, attempts) in candidates {
                 if !my_caps.contains(&src) {
                     continue;
                 }
@@ -277,6 +305,16 @@ impl Db {
                     continue;
                 }
                 let task_age = (now - created_at).max(0.0);
+                // When experimental sharding is enabled, hold freshly queued tasks
+                // briefly so the shard planner always splits them before any worker
+                // can steal them as an unsharded whole-book task.
+                if shard_grace_seconds > 0.0
+                    && status == "QUEUED"
+                    && attempts == 0
+                    && task_age < shard_grace_seconds
+                {
+                    continue;
+                }
                 if higher_priority_idle.contains(&src) {
                     if task_age < affinity_grace_seconds {
                         continue;
@@ -350,7 +388,7 @@ impl Db {
         node_id: &str,
         lease_token: &str,
     ) -> Result<TaskRow, JobError> {
-        self.with_tx(|db| verify_lease_tx(db, task_id, node_id, lease_token))
+        self.with_conn(|db| verify_lease_tx(db, task_id, node_id, lease_token))
     }
 
     #[allow(clippy::too_many_arguments)]

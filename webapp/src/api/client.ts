@@ -42,8 +42,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   const controller = new AbortController();
-  const timeoutMs = init.method === "POST" || init.method === "PATCH" ? 45000 : 25000;
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timeoutMs =
+    init.method === "POST" || init.method === "PATCH" || init.method === "DELETE" ? 45000 : 25000;
+  const timer = init.signal ? null : window.setTimeout(() => controller.abort(), timeoutMs);
   let resp: Response;
   try {
     resp = await fetch(path, { ...init, headers, signal: init.signal ?? controller.signal });
@@ -53,7 +54,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     throw err;
   } finally {
-    window.clearTimeout(timer);
+    if (timer !== null) window.clearTimeout(timer);
   }
   let payload: { ok?: boolean; data?: T; error?: string; code?: string } | null = null;
   try {

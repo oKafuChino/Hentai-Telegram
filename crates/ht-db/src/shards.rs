@@ -37,17 +37,26 @@ fn row_to_shard(r: &Row<'_>) -> rusqlite::Result<TaskShardRow> {
     })
 }
 
+pub const MAX_SHARDS_PER_CHAPTER: usize = 64;
+pub const SHARD_CLAIM_GRACE_SECONDS: f64 = 15.0;
+
 /// Compute contiguous inclusive page index chunks `[start, end)` (0-based offsets) for `page_count`.
 /// When `shard_pages == 0` (auto), target `online_nodes * 2` shards per chapter for balanced work stealing.
+/// Enforces an adaptive cap `clamp(online_nodes * 4, 16, 64)` shards per chapter so huge books
+/// (e.g. 194+ pages) with small `shard_pages` do not overwhelm `task_shards` or the scheduler.
 pub fn compute_shard_chunk_size(page_count: usize, shard_pages: usize, online_nodes: usize) -> usize {
     if page_count == 0 {
         return 1;
     }
-    if shard_pages > 0 {
-        return shard_pages.clamp(1, 64);
-    }
-    let target_shards = (online_nodes.max(1) * 2).min(page_count).max(1);
-    page_count.div_ceil(target_shards).max(1)
+    let max_shards = (online_nodes.max(1) * 4).clamp(16, MAX_SHARDS_PER_CHAPTER);
+    let base = if shard_pages > 0 {
+        shard_pages.clamp(1, 64)
+    } else {
+        let target_shards = (online_nodes.max(1) * 2).min(page_count).max(1);
+        page_count.div_ceil(target_shards).max(1)
+    };
+    let min_chunk_for_cap = page_count.div_ceil(max_shards).max(1);
+    base.max(min_chunk_for_cap)
 }
 
 pub(crate) fn reclaim_expired_shards_tx(db: &Connection, now: f64) -> Result<usize, JobError> {
@@ -110,6 +119,19 @@ pub(crate) fn reclaim_expired_shards_tx(db: &Connection, now: f64) -> Result<usi
     }
 
     for tid in failed_tasks {
+        let mut s_stmt = db
+            .prepare(
+                "SELECT DISTINCT assigned_node_id FROM task_shards \
+                 WHERE task_id=? AND status='RUNNING' AND assigned_node_id IS NOT NULL",
+            )
+            .map_err(db_err)?;
+        for nid in s_stmt
+            .query_map([&tid], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+        {
+            affected_nodes.insert(nid.map_err(db_err)?);
+        }
+        drop(s_stmt);
         db.execute(
             "UPDATE task_shards SET status='CANCELLED', assigned_node_id=NULL, \
              lease_token=NULL, lease_expires_at=NULL, updated_at=? \
@@ -165,9 +187,10 @@ fn verify_shard_lease_tx(
     }
     let cancel_req: bool = db
         .query_row(
-            "SELECT cancel_requested FROM tasks WHERE id=?",
+            "SELECT cancel_requested != 0 OR status IN ('COMPLETED','FAILED','CANCELLED') \
+             FROM tasks WHERE id=?",
             [&row.task_id],
-            |r| Ok(r.get::<_, i64>(0)? != 0),
+            |r| r.get::<_, bool>(0),
         )
         .optional()
         .map_err(db_err)?
@@ -248,20 +271,69 @@ impl Db {
         })
     }
 
-    /// Find the oldest `QUEUED` unsharded task eligible for shard planning.
-    pub fn next_task_to_shard(&self) -> Result<Option<crate::types::TaskRow>, JobError> {
+    /// Return all active (non-terminal) task IDs and running shard IDs (uncapped)
+    /// so staging cleanup never deletes in-flight downloads.
+    pub fn active_staging_ids(&self) -> Result<Vec<String>, JobError> {
+        self.with_conn(|db| {
+            let mut ids = Vec::new();
+            let mut t_stmt = db
+                .prepare("SELECT id FROM tasks WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')")
+                .map_err(db_err)?;
+            for row in t_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+            {
+                ids.push(row.map_err(db_err)?);
+            }
+            drop(t_stmt);
+            let mut s_stmt = db
+                .prepare("SELECT id FROM task_shards WHERE status='RUNNING'")
+                .map_err(db_err)?;
+            for row in s_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+            {
+                ids.push(row.map_err(db_err)?);
+            }
+            Ok(ids)
+        })
+    }
+
+    pub fn get_shard_status(&self, shard_id: &str) -> Result<Option<String>, JobError> {
         self.with_conn(|db| {
             db.query_row(
-                "SELECT t.*, m.source, m.source_id AS jm_id, m.title \
-                 FROM tasks t JOIN manga m ON m.id = t.manga_id \
-                 WHERE t.status='QUEUED' AND t.is_sharded=0 AND t.assigned_node_id IS NULL \
-                 AND t.cancel_requested=0 \
-                 ORDER BY t.created_at ASC, t.rowid ASC LIMIT 1",
-                [],
-                row_to_task,
+                "SELECT status FROM task_shards WHERE id=?",
+                [shard_id],
+                |r| r.get(0),
             )
             .optional()
             .map_err(db_err)
+        })
+    }
+
+    /// Find the oldest `QUEUED` unsharded task eligible for shard planning, skipping `exclude_ids`.
+    pub fn next_task_to_shard(
+        &self,
+        exclude_ids: &[String],
+    ) -> Result<Option<crate::types::TaskRow>, JobError> {
+        self.with_conn(|db| {
+            let mut stmt = db
+                .prepare(
+                    "SELECT t.*, m.source, m.source_id AS jm_id, m.title \
+                     FROM tasks t JOIN manga m ON m.id = t.manga_id \
+                     WHERE t.status='QUEUED' AND t.is_sharded=0 AND t.assigned_node_id IS NULL \
+                     AND t.cancel_requested=0 \
+                     ORDER BY t.created_at ASC, t.rowid ASC LIMIT 50",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], row_to_task)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            Ok(rows
+                .into_iter()
+                .find(|t| !exclude_ids.iter().any(|ex| ex == &t.id)))
         })
     }
 
@@ -543,7 +615,7 @@ impl Db {
         node_id: &str,
         lease_token: &str,
     ) -> Result<(TaskShardRow, crate::types::TaskRow), JobError> {
-        self.with_tx(|db| {
+        self.with_conn(|db| {
             let (shard, cancel_req) = verify_shard_lease_tx(db, shard_id, node_id, lease_token)?;
             if cancel_req {
                 return Err(JobError::lease_conflict("任务已取消"));
@@ -620,10 +692,16 @@ impl Db {
             if expected_pages.is_empty() {
                 return Err(JobError::validation("分片缺少页清单"));
             }
-            for p in &expected_pages {
-                let urls = page_urls.get(&p.number);
-                if urls.map(|u| u.is_empty()).unwrap_or(true) {
-                    return Err(JobError::validation(format!("分片缺少第 {} 页上传链接", p.number)));
+            let expected_set: BTreeSet<u32> = expected_pages.iter().map(|p| p.number).collect();
+            if page_urls.len() != expected_set.len() {
+                return Err(JobError::validation("分片提交的页码数量与分配范围不匹配"));
+            }
+            for (pg, urls) in page_urls {
+                if !expected_set.contains(pg) {
+                    return Err(JobError::validation(format!("分片包含越界页码: {pg}")));
+                }
+                if urls.is_empty() {
+                    return Err(JobError::validation(format!("分片缺少第 {pg} 页上传链接")));
                 }
             }
             let result_json =
@@ -744,6 +822,8 @@ impl Db {
             let attempts = shard.attempts.saturating_add(1);
             let is_cancel = cancelled || cancel_req || clean_code == "CANCELLED";
 
+            let mut affected_nodes = BTreeSet::new();
+            affected_nodes.insert(node_id.to_string());
             if is_cancel {
                 db.execute(
                     "UPDATE task_shards SET status='CANCELLED', error_code='CANCELLED', error=?, \
@@ -769,11 +849,24 @@ impl Db {
                     params![attempts, clean_code, clean_err, now, shard_id],
                 )
                 .map_err(db_err)?;
-                // Cancel remaining pending shards and fail parent task.
+                // Cancel remaining pending AND running sibling shards and fail parent task.
+                let mut sib_stmt = db
+                    .prepare(
+                        "SELECT DISTINCT assigned_node_id FROM task_shards \
+                         WHERE task_id=? AND status='RUNNING' AND assigned_node_id IS NOT NULL",
+                    )
+                    .map_err(db_err)?;
+                for nid in sib_stmt
+                    .query_map([&shard.task_id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                {
+                    affected_nodes.insert(nid.map_err(db_err)?);
+                }
+                drop(sib_stmt);
                 db.execute(
                     "UPDATE task_shards SET status='CANCELLED', assigned_node_id=NULL, \
                      lease_token=NULL, lease_expires_at=NULL, updated_at=? \
-                     WHERE task_id=? AND status='PENDING'",
+                     WHERE task_id=? AND status IN ('PENDING','RUNNING')",
                     params![now, shard.task_id],
                 )
                 .map_err(db_err)?;
@@ -803,7 +896,9 @@ impl Db {
                 )
                 .map_err(db_err)?;
             }
-            refresh_node_active_count_tx(db, node_id, now)?;
+            for nid in affected_nodes {
+                refresh_node_active_count_tx(db, &nid, now)?;
+            }
             db.query_row("SELECT * FROM task_shards WHERE id=?", [shard_id], row_to_shard)
                 .map_err(db_err)
         })
@@ -820,6 +915,11 @@ mod tests {
         assert_eq!(compute_shard_chunk_size(9, 0, 2), 3);
         assert_eq!(compute_shard_chunk_size(10, 4, 3), 4);
         assert_eq!(compute_shard_chunk_size(5, 10, 2), 10);
+        // Adaptive cap prevents huge books from creating ~100 tiny shards while
+        // preserving exact shard_pages for small/medium books.
+        assert_eq!(compute_shard_chunk_size(52, 2, 13), 2);
+        assert_eq!(compute_shard_chunk_size(194, 2, 13), 4);
+        assert_eq!(compute_shard_chunk_size(194, 2, 3), 13);
 
         let db = Db::open_in_memory().unwrap();
         let caps = vec!["jmcomic".to_string()];
@@ -961,5 +1061,45 @@ mod tests {
                 "https://img/6b.webp",
             ]
         );
+    }
+
+    #[test]
+    fn claim_task_respects_shard_grace_window() {
+        let db = Db::open_in_memory().unwrap();
+        let caps = vec!["nhentai".to_string()];
+        let (w, _) = db.create_worker_node("SG", &caps, None, 0).unwrap();
+        db.record_node_heartbeat(&w.id, "ONLINE", Some(&caps), None, None, None)
+            .unwrap();
+
+        let manga = Manga {
+            source: "nhentai".to_string(),
+            source_id: "677317".to_string(),
+            title: "Race Test".to_string(),
+            authors: vec![],
+            chapters: vec![Chapter {
+                source_id: "677317".to_string(),
+                ordinal: 1,
+                title: "ch1".to_string(),
+                pages: vec![],
+                telegraph_url: None,
+            }],
+            cover_url: None,
+            tags: vec![],
+            index_url: None,
+        };
+        let task = db.submit_task(&manga, 1, 1, None, false).unwrap();
+
+        // While sharding is enabled, a freshly queued task is held back for the planner.
+        let skipped = db
+            .claim_task_with_shard_grace(&w.id, Some(&caps), 120.0, "affinity", 90.0, 10.0, 15.0)
+            .unwrap();
+        assert!(skipped.is_none());
+
+        // Without grace (sharding disabled or fallback), it can be claimed immediately.
+        let claimed = db
+            .claim_task_with_shard_grace(&w.id, Some(&caps), 120.0, "affinity", 90.0, 10.0, 0.0)
+            .unwrap();
+        assert!(claimed.is_some());
+        assert_eq!(claimed.unwrap().task.id, task.id);
     }
 }

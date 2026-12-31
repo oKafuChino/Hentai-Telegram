@@ -26,7 +26,11 @@ const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_XML_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<String, JobError> {
+async fn read_text_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    truncate: bool,
+) -> Result<String, JobError> {
     let mut buf = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -34,12 +38,26 @@ async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<
             chunk.map_err(|e| JobError::job("S3_ERROR", format!("读取响应体失败: {e}"), true))?;
         let remaining = max_bytes.saturating_sub(buf.len());
         if remaining == 0 {
-            break;
+            if truncate {
+                break;
+            }
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                format!("S3 响应体超出上限 ({max_bytes} 字节)"),
+                false,
+            ));
         }
         let take = bytes.len().min(remaining);
         buf.extend_from_slice(&bytes[..take]);
         if take < bytes.len() {
-            break;
+            if truncate {
+                break;
+            }
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                format!("S3 响应体超出上限 ({max_bytes} 字节)"),
+                false,
+            ));
         }
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
@@ -408,7 +426,7 @@ impl S3Client {
             .map_err(|e| JobError::job("S3_ERROR", format!("上传数据至存储桶失败: {e}"), true))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = read_text_bounded(resp, MAX_ERROR_BODY_BYTES)
+            let text = read_text_bounded(resp, MAX_ERROR_BODY_BYTES, true)
                 .await
                 .unwrap_or_default();
             return Err(JobError::job(
@@ -529,7 +547,7 @@ impl S3Client {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let _ = read_text_bounded(resp, MAX_ERROR_BODY_BYTES).await;
+            let _ = read_text_bounded(resp, MAX_ERROR_BODY_BYTES, true).await;
             return Err(JobError::job(
                 "S3_ERROR",
                 format!("从存储桶读取对象失败 HTTP {status}"),
@@ -614,14 +632,14 @@ impl S3Client {
                 .map_err(|e| JobError::job("S3_ERROR", format!("列出对象失败: {e}"), true))?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let _ = read_text_bounded(resp, MAX_ERROR_BODY_BYTES).await;
+                let _ = read_text_bounded(resp, MAX_ERROR_BODY_BYTES, true).await;
                 return Err(JobError::job(
                     "S3_ERROR",
                     format!("列出对象失败 HTTP {status}"),
                     true,
                 ));
             }
-            let xml = read_text_bounded(resp, MAX_XML_BODY_BYTES).await?;
+            let xml = read_text_bounded(resp, MAX_XML_BODY_BYTES, false).await?;
             let (entries, next_token) = parse_list_objects_with_size_xml(&xml)?;
             for entry in entries {
                 all.push(entry);
@@ -758,7 +776,7 @@ impl S3Client {
                     warn!(prefix = %prefix, status = %resp.status(), "delete_manga_objects_list_status");
                     break;
                 }
-                let xml = match read_text_bounded(resp, MAX_XML_BODY_BYTES).await {
+                let xml = match read_text_bounded(resp, MAX_XML_BODY_BYTES, false).await {
                     Ok(x) => x,
                     Err(e) => {
                         warn!(prefix = %prefix, error = %e, "delete_manga_objects_list_body_failed");
@@ -825,7 +843,7 @@ impl S3Client {
                 true,
             ));
         }
-        let resp_xml = read_text_bounded(resp, MAX_XML_BODY_BYTES)
+        let resp_xml = read_text_bounded(resp, MAX_XML_BODY_BYTES, false)
             .await
             .unwrap_or_default();
         if resp_xml.contains("<Error>") {
@@ -888,8 +906,7 @@ pub(crate) fn parse_list_objects_with_size_xml(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                if name == "Contents" {
+                if e.local_name().as_ref() == b"Contents" {
                     in_contents = true;
                     cur_key.clear();
                     cur_size = 0;
@@ -906,23 +923,24 @@ pub(crate) fn parse_list_objects_with_size_xml(
                 text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                if in_contents && name == "Key" {
+                let local_name = e.local_name();
+                let name = local_name.as_ref();
+                if in_contents && name == b"Key" {
                     let trimmed = text_buf.trim();
                     if !trimmed.is_empty() {
                         cur_key = trimmed.to_string();
                     }
-                } else if in_contents && name == "Size" {
+                } else if in_contents && name == b"Size" {
                     cur_size = text_buf.trim().parse::<u64>().unwrap_or(0);
-                } else if name == "NextContinuationToken" {
+                } else if name == b"NextContinuationToken" {
                     let trimmed = text_buf.trim();
                     if !trimmed.is_empty() {
                         next_token = Some(trimmed.to_string());
                     }
-                } else if name == "IsTruncated" {
+                } else if name == b"IsTruncated" {
                     let trimmed = text_buf.trim();
                     is_truncated = Some(trimmed.eq_ignore_ascii_case("true"));
-                } else if name == "Contents" {
+                } else if name == b"Contents" {
                     if !cur_key.is_empty() {
                         entries.push(S3ObjectEntry {
                             key: std::mem::take(&mut cur_key),

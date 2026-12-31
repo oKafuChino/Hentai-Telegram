@@ -12,6 +12,12 @@ STATUS_FILE="$DATA_APP/update.status"
 COMMIT_FILE="$DATA_APP/.app_commit"
 READY_FILE="$DATA_APP/.host_updater_ready"
 
+for dir_path in "$REPO_DIR/data" "$DATA_APP"; do
+  if [[ -L "$dir_path" ]]; then
+    echo "Refusing symlink directory: $dir_path" >&2
+    exit 1
+  fi
+done
 mkdir -p "$DATA_APP"
 export GIT_TERMINAL_PROMPT=0
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
@@ -27,7 +33,7 @@ write_file_atomic() {
   local content="$2"
   local mode="$3"
   python3 - "$target" "$content" "$mode" "$APP_UID" "$APP_GID" <<'PY'
-import os, sys, tempfile
+import os, secrets, sys
 from pathlib import Path
 
 target = Path(sys.argv[1])
@@ -35,20 +41,31 @@ content = sys.argv[2]
 mode = int(sys.argv[3], 8)
 uid = int(sys.argv[4])
 gid = int(sys.argv[5])
-fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+dfd = os.open(target.parent, dir_flags)
+tmp_name = f".{target.name}.{secrets.token_hex(8)}"
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(content)
-        fh.flush()
-        os.fchmod(fh.fileno(), mode)
-        os.fchown(fh.fileno(), uid, gid)
-    os.replace(tmp, target)
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_name, open_flags, mode, dir_fd=dfd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+            os.fchown(fh.fileno(), uid, gid)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    os.replace(tmp_name, target.name, src_dir_fd=dfd, dst_dir_fd=dfd)
 except BaseException:
     try:
-        os.unlink(tmp)
+        os.unlink(tmp_name, dir_fd=dfd)
     except OSError:
         pass
     raise
+finally:
+    os.close(dfd)
 PY
 }
 

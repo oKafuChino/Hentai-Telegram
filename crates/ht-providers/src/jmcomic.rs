@@ -30,7 +30,7 @@ const SCRAMBLE_268850: u64 = 268_850;
 const SCRAMBLE_421926: u64 = 421_926;
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const CHAPTER_CACHE_TTL: Duration = Duration::from_secs(600);
-const CHAPTER_CACHE_MAX: usize = 4;
+const CHAPTER_CACHE_MAX: usize = 32;
 const DOMAIN_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
 const SETTING_REFRESH_COOLDOWN: Duration = Duration::from_secs(600);
 const MAX_REDIRECTS: usize = 5;
@@ -111,14 +111,14 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels
-        .iter()
-        .any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-'))
-    {
-        return None;
+    let mut last_label = None;
+    for l in host.split('.') {
+        if l.is_empty() || l.starts_with('-') || l.ends_with('-') {
+            return None;
+        }
+        last_label = Some(l);
     }
-    if let Some(tld) = labels.last() {
+    if let Some(tld) = last_label {
         if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
@@ -229,13 +229,15 @@ pub fn make_token_headers(ts: u64, secret: &str) -> (String, String) {
     (token, token_param)
 }
 
-/// Decrypt AES-256-ECB ciphertext with PKCS7 padding.
-pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, JobError> {
-    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+/// Decrypt AES-256-ECB ciphertext in-place with PKCS7 padding.
+pub fn aes_256_ecb_decrypt_pkcs7_in_place(
+    buf: &mut Vec<u8>,
+    key: &[u8; 32],
+) -> Result<(), JobError> {
+    if buf.is_empty() || !buf.len().is_multiple_of(16) {
         return Err(JobError::job("JM_DECRYPT", "JMComic 密文长度无效", false));
     }
     let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut buf = ciphertext.to_vec();
     for chunk in buf.as_chunks_mut::<16>().0 {
         cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
     }
@@ -254,6 +256,13 @@ pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Ve
         ));
     }
     buf.truncate(buf.len() - pad_len);
+    Ok(())
+}
+
+/// Decrypt AES-256-ECB ciphertext with PKCS7 padding.
+pub fn aes_256_ecb_decrypt_pkcs7(ciphertext: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, JobError> {
+    let mut buf = ciphertext.to_vec();
+    aes_256_ecb_decrypt_pkcs7_in_place(&mut buf, key)?;
     Ok(buf)
 }
 
@@ -267,7 +276,7 @@ pub fn decode_resp_data(
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    let ciphertext = BASE64_STANDARD
+    let mut ciphertext = BASE64_STANDARD
         .decode(&compact)
         .map_err(|_| JobError::job("JM_DECRYPT", "JMComic Base64 响应解码失败", false))?;
     let key_hex = md5_hex(&format!("{key_prefix}{secret}"));
@@ -275,8 +284,8 @@ pub fn decode_resp_data(
         .as_bytes()
         .try_into()
         .map_err(|_| JobError::job("JM_DECRYPT", "JMComic 密钥长度无效", false))?;
-    let plaintext = aes_256_ecb_decrypt_pkcs7(&ciphertext, key_bytes)?;
-    String::from_utf8(plaintext)
+    aes_256_ecb_decrypt_pkcs7_in_place(&mut ciphertext, key_bytes)?;
+    String::from_utf8(ciphertext)
         .map_err(|_| JobError::job("JM_DECRYPT", "JMComic 响应不是有效的 UTF-8 文本", false))
 }
 
@@ -471,7 +480,7 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
         }
     };
 
-    let outer: Value = match serde_json::from_str::<Value>(text) {
+    let mut outer: Value = match serde_json::from_str::<Value>(text) {
         Ok(v) if v.is_object() => v,
         _ => {
             if matches!(status, 404 | 410) {
@@ -542,7 +551,16 @@ fn parse_api_json_response(domain: &str, status: u16, ts: u64, body: &[u8]) -> A
                 ApiJsonOutcome::Retry(JobError::job(e.code(), format!("{e} ({domain})"), true))
             }
         },
-        Some(other @ (Value::Object(_) | Value::Array(_))) => ApiJsonOutcome::Ok(other.clone()),
+        Some(Value::Object(_) | Value::Array(_)) => {
+            match outer.as_object_mut().and_then(|m| m.remove("data")) {
+                Some(v) => ApiJsonOutcome::Ok(v),
+                None => ApiJsonOutcome::Retry(JobError::job(
+                    "JM_API",
+                    format!("JMComic API 响应缺少有效 data 字段 ({domain})"),
+                    true,
+                )),
+            }
+        }
         Some(_) | None => ApiJsonOutcome::Retry(JobError::job(
             "JM_API",
             format!("JMComic API 响应缺少有效 data 字段 ({domain})"),
@@ -634,6 +652,7 @@ impl JmProvider {
             let Ok(resp) = self
                 .http
                 .get(*endpoint)
+                .timeout(Duration::from_secs(10))
                 .header("Accept-Encoding", "identity")
                 .header("User-Agent", APP_USER_AGENT)
                 .send()

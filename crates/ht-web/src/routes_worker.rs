@@ -119,7 +119,9 @@ pub async fn claim_task(
             .filter_map(|x| x.as_str().map(String::from))
             .collect()
     });
-    if caps.is_some() || val.get("meta").map(|m| m.is_object()).unwrap_or(false) {
+    if (caps.is_some() || val.get("meta").map(|m| m.is_object()).unwrap_or(false))
+        && ht_core::security::unix_now() - node.last_heartbeat_at >= 10.0
+    {
         let _ = state.db.record_node_heartbeat(
             &node.id,
             if node.status == "DEGRADED" {
@@ -236,13 +238,26 @@ pub async fn claim_task(
         }
     }
 
-    let bundle = match state.db.claim_task(
+    let shard_grace = if state
+        .db
+        .get_sharding_config(
+            state.settings.experimental_shard_enabled,
+            state.settings.experimental_shard_pages,
+        )
+        .enabled
+    {
+        ht_db::shards::SHARD_CLAIM_GRACE_SECONDS
+    } else {
+        0.0
+    };
+    let bundle = match state.db.claim_task_with_shard_grace(
         &node.id,
         caps.as_deref(),
         state.settings.node_lease_seconds as f64,
         &state.settings.node_dispatch_policy,
         90.0,
         10.0,
+        shard_grace,
     ) {
         Ok(Some(b)) => b,
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
@@ -459,6 +474,13 @@ pub async fn complete_task(
                 "BAD_REQUEST",
             );
         };
+        if map.len() > state.settings.max_chapter_pages {
+            return json_err(
+                "page_urls 页数超出章节上限",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            );
+        }
         for (k, v) in map {
             let Ok(pg) = k.parse::<u32>() else {
                 return json_err("page_urls 键必须是页码", StatusCode::BAD_REQUEST, "BAD_REQUEST");
@@ -664,7 +686,7 @@ pub async fn presign_upload(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let task = if let Some(shard_id) = body
+    let (shard_opt, task) = if let Some(shard_id) = body
         .get("shard_id")
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -675,13 +697,13 @@ pub async fn presign_upload(
                 if shard.task_id != task_id {
                     return json_err("分片与任务不匹配", StatusCode::BAD_REQUEST, "BAD_REQUEST");
                 }
-                t
+                (Some(shard), t)
             }
             Err(e) => return worker_err(e),
         }
     } else {
         match state.db.verify_task_lease(task_id, &node.id, lease_token) {
-            Ok(t) => t,
+            Ok(t) => (None, t),
             Err(e) => return worker_err(e),
         }
     };
@@ -758,6 +780,29 @@ pub async fn presign_upload(
                 )
             }
         };
+        if let Some(ref shard) = shard_opt {
+            if ordinal != shard.chapter_ordinal {
+                return json_err(
+                    "预签名参数无效: 章节与当前分片不匹配",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                );
+            }
+            let base_page = page_token
+                .split('_')
+                .next()
+                .and_then(|s| s.parse::<i64>().ok());
+            match base_page {
+                Some(p) if p >= shard.start_page && p <= shard.end_page => {}
+                _ => {
+                    return json_err(
+                        "预签名参数无效: 页码超出当前分片范围",
+                        StatusCode::BAD_REQUEST,
+                        "BAD_REQUEST",
+                    )
+                }
+            }
+        }
         let ext = entry
             .get("ext")
             .and_then(|v| v.as_str())
@@ -821,11 +866,9 @@ pub async fn upload_raw_page(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    // Allow raw uploads if env/global enables offload, this node explicitly offloads to Master,
-    // or to gracefully drain in-flight tasks after toggling a node/global switch to local compress.
+    // Allow raw uploads if global offload is enabled or this node explicitly offloads to Master.
     if node.compress_enabled != Some(false)
-        && !state.settings.worker_compress_on_master
-        && !effective_compress_on_master(&state)
+        && !(node.compress_enabled.is_none() && effective_compress_on_master(&state))
     {
         return json_err(
             "宿主机未启用 WORKER_COMPRESS_ON_MASTER 卸载压缩",
@@ -967,6 +1010,30 @@ pub async fn upload_raw_page(
         }
     };
 
+    let io_permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state.raw_io_sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "2")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "code": "BUSY",
+                        "error": "宿主机图片上传队列繁忙，请稍后重试"
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
+    };
+
     let raw_root = std::path::PathBuf::from(&state.settings.storage_root)
         .join("staging")
         .join("worker_raw");
@@ -1060,6 +1127,7 @@ pub async fn upload_raw_page(
         );
     }
     drop(file);
+    drop(io_permit);
 
     // Narrow the CPU/RAM semaphore strictly to image decode/encode, and move both
     // the permit and TempDirGuard into spawn_blocking so a client disconnect cannot
@@ -1386,6 +1454,30 @@ pub async fn upload_compressed_page(
         }
     };
 
+    let io_permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state.raw_io_sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "2")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "code": "BUSY",
+                        "error": "宿主机压缩图上传队列繁忙，请稍后重试"
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
+    };
+
     let upload_root = std::path::PathBuf::from(&state.settings.storage_root)
         .join("staging")
         .join("worker_compressed");
@@ -1482,11 +1574,48 @@ pub async fn upload_compressed_page(
         );
     }
     drop(file);
+    drop(io_permit);
+
+    let master_compress_limit = state
+        .db
+        .get_node("local")
+        .ok()
+        .flatten()
+        .and_then(|n| n.compress_threads)
+        .unwrap_or(state.settings.worker_compress_concurrency as i64)
+        .clamp(1, 16) as usize;
+    let permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state
+            .raw_upload_limiter
+            .clone()
+            .acquire_limit(master_compress_limit),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "3")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "code": "BUSY",
+                        "error": "宿主机图片校验队列繁忙，请稍后重试"
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
+    };
 
     let max_pixels = state.settings.max_pixels;
     let dir_for_check = job_dir.clone();
     let stem_for_check = stem.clone();
     let (img_path, ext, _cleanup) = match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let guard = cleanup;
         let ext = detect_image_ext(&part_path, max_bytes, max_pixels)?;
         let final_path = dir_for_check.join(format!("{stem_for_check}{ext}"));

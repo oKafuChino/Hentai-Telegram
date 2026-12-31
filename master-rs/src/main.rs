@@ -505,6 +505,7 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
             jobs: JobTracker::default(),
             static_dir,
             raw_upload_limiter: Arc::new(ht_web::CompressLimiter::default()),
+            raw_io_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         };
         let host = settings.miniapp_host.clone();
         let port = settings.miniapp_port;

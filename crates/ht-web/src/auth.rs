@@ -257,10 +257,23 @@ pub async fn worker_auth_middleware(
             "UNAUTHORIZED",
         );
     }
-    let node: Option<NodeRow> = match state.db.authenticate_worker_token(&token) {
-        Ok(n) => n,
-        Err(e) => return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR"),
-    };
+    let db = state.db.clone();
+    let token_check = token.clone();
+    let node: Option<NodeRow> =
+        match tokio::task::spawn_blocking(move || db.authenticate_worker_token(&token_check)).await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                return json_err(e.to_string(), StatusCode::INTERNAL_SERVER_ERROR, "DB_ERROR")
+            }
+            Err(e) => {
+                return json_err(
+                    format!("鉴权线程异常: {e}"),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                )
+            }
+        };
     let Some(node) = node else {
         return json_err(
             "Worker Token 无效",

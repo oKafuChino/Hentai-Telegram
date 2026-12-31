@@ -81,9 +81,19 @@ pub struct BotRunner {
     pub heartbeat_age_fn: Arc<dyn Fn() -> f64 + Send + Sync>,
     bot_username: Arc<Mutex<Option<String>>>,
     pending_batch: Arc<Mutex<HashMap<(i64, i64), PendingBatch>>>,
+    unauth_reply_at: Arc<Mutex<HashMap<i64, Instant>>>,
 }
 
 impl BotRunner {
+    fn format_error(&self, err: impl std::fmt::Display, max_len: usize) -> String {
+        redact_secrets(
+            &err.to_string(),
+            &self.diagnostics.secrets,
+            false,
+            Some(max_len),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         tg: TgClient,
@@ -112,6 +122,7 @@ impl BotRunner {
             heartbeat_age_fn,
             bot_username: Arc::new(Mutex::new(None)),
             pending_batch: Arc::new(Mutex::new(HashMap::new())),
+            unauth_reply_at: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -119,6 +130,7 @@ impl BotRunner {
         configure_commands(&self.tg).await;
         configure_menu_buttons(&self.tg, self.users.admin_ids(), &self.miniapp_url).await;
         let mut offset = 0i64;
+        let update_sem = Arc::new(tokio::sync::Semaphore::new(16));
         info!("bot_polling_started");
 
         while !cancel.is_cancelled() {
@@ -130,8 +142,12 @@ impl BotRunner {
                 Ok(list) => {
                     for u in list {
                         offset = offset.max(u.update_id + 1);
+                        let Ok(permit) = update_sem.clone().acquire_owned().await else {
+                            break;
+                        };
                         let runner = self.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Some(msg) = u.message {
                                 runner.handle_message(msg).await;
                             } else if let Some(cb) = u.callback_query {
@@ -212,7 +228,11 @@ impl BotRunner {
                 Err(e) => {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, &format!("取消失败: {e}"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            &format!("取消失败: {}", self.format_error(&e, 150)),
+                            true,
+                        )
                         .await;
                 }
             }
@@ -237,7 +257,11 @@ impl BotRunner {
                 Err(e) => {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, &format!("取消失败: {e}"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            &format!("取消失败: {}", self.format_error(&e, 150)),
+                            true,
+                        )
                         .await;
                 }
             }
@@ -258,7 +282,11 @@ impl BotRunner {
                 Err(e) => {
                     let _ = self
                         .tg
-                        .answer_callback_query(&cb.id, &format!("重试失败: {e}"), true)
+                        .answer_callback_query(
+                            &cb.id,
+                            &format!("重试失败: {}", self.format_error(&e, 150)),
+                            true,
+                        )
                         .await;
                 }
             }
@@ -273,12 +301,28 @@ impl BotRunner {
         let chat_id = msg.chat.id;
         let user_id = user.id;
         if !self.users.is_admin(user_id) {
-            self.send_html(
-                chat_id,
-                "⚠️ 抱歉，本机器人为私有频道管理机器人，仅管理员可用。",
-                None,
-            )
-            .await;
+            let should_reply = {
+                let mut map = self.unauth_reply_at.lock().await;
+                let now = Instant::now();
+                map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(60));
+                if map.contains_key(&user_id) {
+                    false
+                } else {
+                    if map.len() >= 1024 {
+                        map.clear();
+                    }
+                    map.insert(user_id, now);
+                    true
+                }
+            };
+            if should_reply {
+                self.send_html(
+                    chat_id,
+                    "⚠️ 抱歉，本机器人为私有频道管理机器人，仅管理员可用。",
+                    None,
+                )
+                .await;
+            }
             return;
         }
         let Some(ref text) = msg.text else { return };
@@ -633,11 +677,21 @@ impl BotRunner {
             match t.as_str() {
                 "meta" | "metadata" | "json" | "元数据" => include_media = false,
                 "media" | "all" | "full" => include_media = true,
-                _ => {
-                    if let Ok(dir) = SyncDirection::parse_alias(&t) {
-                        direction = dir;
+                _ => match SyncDirection::parse_alias(&t) {
+                    Ok(dir) => direction = dir,
+                    Err(_) => {
+                        self.send_html(
+                            chat_id,
+                            &format!(
+                                "⚠️ 无法识别的同步参数：<code>{}</code>\n用法：<code>/sync [meta|media|all] [primary|bi|l2c|c2l]</code>",
+                                html_escape(raw)
+                            ),
+                            None,
+                        )
+                        .await;
+                        return;
                     }
-                }
+                },
             }
         }
         let Some(mid) = self
@@ -728,7 +782,10 @@ impl BotRunner {
                 }
                 lines.join("\n")
             }
-            Err(e) => format!("❌ <b>同步失败</b>\n原因：{}", html_escape(&e.to_string())),
+            Err(e) => format!(
+                "❌ <b>同步失败</b>\n原因：{}",
+                html_escape(&self.format_error(&e, 400))
+            ),
         };
         let _ = self
             .tg
@@ -748,6 +805,17 @@ impl BotRunner {
                 restore_db = true;
             } else if matches!(t.as_str(), "nobackup" | "media-only" | "only-media") {
                 include_backup = false;
+            } else {
+                self.send_html(
+                    chat_id,
+                    &format!(
+                        "⚠️ 无法识别的拉取参数：<code>{}</code>\n用法：<code>/pull [overwrite] [restore] [nobackup]</code>",
+                        html_escape(raw)
+                    ),
+                    None,
+                )
+                .await;
+                return;
             }
         }
         let Some(mid) = self
@@ -817,7 +885,10 @@ impl BotRunner {
                 }
                 lines.join("\n")
             }
-            Err(e) => format!("❌ <b>拉取失败</b>\n原因：{}", html_escape(&e.to_string())),
+            Err(e) => format!(
+                "❌ <b>拉取失败</b>\n原因：{}",
+                html_escape(&self.format_error(&e, 400))
+            ),
         };
         let _ = self
             .tg
@@ -871,7 +942,10 @@ impl BotRunner {
                 }
                 lines.join("\n")
             }
-            Err(e) => format!("❌ <b>备份失败</b>\n原因：{}", html_escape(&e.to_string())),
+            Err(e) => format!(
+                "❌ <b>备份失败</b>\n原因：{}",
+                html_escape(&self.format_error(&e, 400))
+            ),
         };
         let _ = self
             .tg
@@ -955,7 +1029,10 @@ impl BotRunner {
                     html_escape(v["key"].as_str().unwrap_or(""))
                 )
             }
-            Err(e) => format!("❌ <b>恢复失败</b>\n原因：{}", html_escape(&e.to_string())),
+            Err(e) => format!(
+                "❌ <b>恢复失败</b>\n原因：{}",
+                html_escape(&self.format_error(&e, 400))
+            ),
         };
         let _ = self
             .tg
@@ -1013,7 +1090,10 @@ impl BotRunner {
                     )
                 }
             },
-            Err(e) => format!("❌ <b>更新失败</b>\n原因：{}", html_escape(&e)),
+            Err(e) => format!(
+                "❌ <b>更新失败</b>\n原因：{}",
+                html_escape(&self.format_error(&e, 1500))
+            ),
         };
         let _ = self
             .tg
@@ -1056,7 +1136,14 @@ impl BotRunner {
                 t.status
             ));
             if !t.progress.is_empty() {
-                lines.push(format!("  └ <i>{}</i>", html_escape(&t.progress)));
+                let p_short: String = t.progress.chars().take(120).collect();
+                lines.push(format!("  └ <i>{}</i>", html_escape(&p_short)));
+            }
+            if let Some(ref err) = t.error {
+                if !err.is_empty() {
+                    let e_short = self.format_error(err, 120);
+                    lines.push(format!("  └ <code>{}</code>", html_escape(&e_short)));
+                }
             }
             buttons.push(vec![InlineKeyboardButton::callback(
                 format!("⏹ 取消 {short_id}"),
@@ -1069,10 +1156,16 @@ impl BotRunner {
                 &self.miniapp_url,
             )]);
         }
+        let mut body = lines.join("\n");
+        if ht_core::security::utf16_len(&body) > 3900 {
+            let cut = body.char_indices().nth(2500).map(|(i, _)| i).unwrap_or(body.len());
+            body.truncate(cut);
+            body.push_str("\n…（内容过长，请打开管理面板查看全部）");
+        }
         let markup = InlineKeyboardMarkup {
             inline_keyboard: buttons,
         };
-        self.send_html(chat_id, &lines.join("\n"), Some(&markup))
+        self.send_html(chat_id, &body, Some(&markup))
             .await;
     }
 
@@ -1097,7 +1190,7 @@ impl BotRunner {
                 "⏳ 已提交取消请求：<code>{}</code>",
                 html_escape(arg.trim())
             ),
-            Err(e) => format!("❌ 取消失败: {}", html_escape(&e.to_string())),
+            Err(e) => format!("❌ 取消失败: {}", html_escape(&self.format_error(&e, 300))),
         };
         self.send_html(chat_id, &text, None).await;
     }
@@ -1114,7 +1207,7 @@ impl BotRunner {
         }
         let text = match self.service.retry(arg.trim(), user_id) {
             Ok(nt) => format!("🔄 任务已重新入队：<code>{}</code>", html_escape(&nt.id)),
-            Err(e) => format!("❌ 重试失败: {}", html_escape(&e.to_string())),
+            Err(e) => format!("❌ 重试失败: {}", html_escape(&self.format_error(&e, 300))),
         };
         self.send_html(chat_id, &text, None).await;
     }
@@ -1200,7 +1293,7 @@ impl BotRunner {
             }
             Err(e) => format!(
                 "❌ <b>重新生成失败</b>\n原因：{}",
-                html_escape(&e.to_string())
+                html_escape(&self.format_error(&e, 400))
             ),
         };
         let _ = self
@@ -1275,7 +1368,10 @@ impl BotRunner {
                 }
                 lines.join("\n")
             }
-            Err(e) => format!("❌ <b>删除失败</b>\n原因：{}", html_escape(&e.to_string())),
+            Err(e) => format!(
+                "❌ <b>删除失败</b>\n原因：{}",
+                html_escape(&self.format_error(&e, 400))
+            ),
         };
         let _ = self
             .tg
@@ -1284,12 +1380,25 @@ impl BotRunner {
     }
 
     async fn cmd_list(&self, chat_id: i64, user_id: i64) {
-        let mangas = match self.service.list_library(user_id) {
-            Ok(m) => m,
+        let svc = self.service.clone();
+        let mangas = match tokio::task::spawn_blocking(move || svc.list_library(user_id)).await {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => {
+                self.send_html(
+                    chat_id,
+                    &format!(
+                        "❌ <b>查询失败</b>\n{}",
+                        html_escape(&self.format_error(&e, 300))
+                    ),
+                    None,
+                )
+                .await;
+                return;
+            }
             Err(e) => {
                 self.send_html(
                     chat_id,
-                    &format!("❌ <b>查询失败</b>\n{}", html_escape(&e.to_string())),
+                    &format!("❌ <b>查询失败</b>\n{}", html_escape(&self.format_error(&e, 200))),
                     None,
                 )
                 .await;
@@ -1326,7 +1435,7 @@ impl BotRunner {
                 chat_id,
                 &format!(
                     "❌ <b>发送导出表格失败</b>\n<code>{}</code>",
-                    html_escape(&redact_secrets(&e.to_string(), &[], false, Some(200)))
+                    html_escape(&self.format_error(&e, 200))
                 ),
                 None,
             )

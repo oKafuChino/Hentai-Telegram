@@ -115,6 +115,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       window.clearInterval(detailPollRef.current);
       detailPollRef.current = null;
     }
+    setDetail(null);
     setLoadingDetail(true);
     setEditing(false);
     setActiveJob(null);
@@ -179,6 +180,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
 
   const handleSaveEdit = async () => {
     if (!detail) return;
+    const expectedKey = `${detail.source}:${detail.source_id}`;
     setSavingEdit(true);
     try {
       const updated = await api.patchManga(detail.source, detail.source_id, {
@@ -186,16 +188,20 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
         authors: editAuthors.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean),
         tags: editTags.split(/[,，、\n]/).map((s) => s.trim()).filter(Boolean),
       });
-      setDetail(updated);
-      setEditing(false);
+      if (!mountedRef.current) return;
+      if (currentDetailKeyRef.current === expectedKey) {
+        setDetail(updated);
+        setEditing(false);
+      }
       hapticNotify("success");
       onToast("元数据已更新");
       loadList(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "保存失败");
     } finally {
-      setSavingEdit(false);
+      if (mountedRef.current) setSavingEdit(false);
     }
   };
 
@@ -237,20 +243,22 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
 
   const handleRedownload = async () => {
     if (!detail) return;
+    const targetSource = detail.source;
+    const targetId = detail.source_id;
+    const expectedKey = `${targetSource}:${targetId}`;
     hapticLight();
     try {
-      await api.redownloadManga(detail.source, detail.source_id);
+      await api.redownloadManga(targetSource, targetId);
+      if (!mountedRef.current) return;
       hapticNotify("success");
       onToast("已创建强制重新抓取任务");
-      const fresh = await api.getMangaDetail(detail.source, detail.source_id);
-      if (
-        mountedRef.current &&
-        currentDetailKeyRef.current === `${detail.source}:${detail.source_id}`
-      ) {
+      const fresh = await api.getMangaDetail(targetSource, targetId);
+      if (mountedRef.current && currentDetailKeyRef.current === expectedKey) {
         setDetail(fresh);
       }
       loadList(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "重下失败");
     }
@@ -305,6 +313,8 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
         if (finished.status === "COMPLETED") {
           hapticNotify("success");
           onToast("漫画库已全部清空");
+          closeDetail();
+          setPage(1);
           loadList();
         } else {
           hapticNotify("error");

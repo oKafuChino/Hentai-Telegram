@@ -73,13 +73,16 @@ fn validate_http_url(name: &str, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn env_f64(name: &str, default: f64, low: Option<f64>, high: Option<f64>) -> f64 {
+fn env_f64(name: &str, default: f64, low: Option<f64>, high: Option<f64>) -> Result<f64, String> {
     let mut val = match env::var(name) {
-        Ok(v) if !v.trim().is_empty() => v.trim().parse::<f64>().unwrap_or(default),
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("{name} 必须是数字"))?,
         _ => default,
     };
     if !val.is_finite() {
-        val = default;
+        return Err(format!("{name} 必须是有限数字"));
     }
     if let Some(lo) = low {
         val = val.max(lo);
@@ -87,7 +90,7 @@ fn env_f64(name: &str, default: f64, low: Option<f64>, high: Option<f64>) -> f64
     if let Some(hi) = high {
         val = val.min(hi);
     }
-    val
+    Ok(val)
 }
 
 pub fn normalize_worker_sources(raw: &str) -> Result<Vec<String>, String> {
@@ -331,6 +334,11 @@ impl Settings {
             && !s3_secret.is_empty();
         let storage_local_enabled = env_bool("STORAGE_LOCAL_ENABLED", true)?;
         let storage_cloud_enabled = env_bool("STORAGE_CLOUD_ENABLED", s3_is_configured)?;
+        if storage_cloud_enabled && !s3_is_configured {
+            return Err(
+                "已启用 STORAGE_CLOUD_ENABLED=true，但 S3/R2/B2 对象存储配置不完整".to_string(),
+            );
+        }
         if !storage_local_enabled && !storage_cloud_enabled {
             return Err(
                 "STORAGE_LOCAL_ENABLED 和 STORAGE_CLOUD_ENABLED 不能同时为 false".to_string(),
@@ -344,7 +352,14 @@ impl Settings {
                 "local".to_string()
             }
         } else {
-            normalize_storage_target(&raw_primary)?
+            let norm = normalize_storage_target(&raw_primary)?;
+            if norm == "local" && !storage_local_enabled {
+                return Err("STORAGE_PRIMARY=local 与 STORAGE_LOCAL_ENABLED=false 冲突".to_string());
+            }
+            if norm == "cloud" && !storage_cloud_enabled {
+                return Err("STORAGE_PRIMARY=cloud 与 STORAGE_CLOUD_ENABLED=false 冲突".to_string());
+            }
+            norm
         };
         let storage_backup_enabled = env_bool("STORAGE_BACKUP_ENABLED", true)?;
         let storage_backup_media = env_bool("STORAGE_BACKUP_MEDIA", false)?;
@@ -378,6 +393,9 @@ impl Settings {
         }
         if img_format == "JPG" {
             img_format = "JPEG".to_string();
+        }
+        if !matches!(img_format.as_str(), "WEBP" | "JPEG") {
+            return Err(format!("不支持的 IMAGE_FORMAT: {img_format}（仅支持 WEBP 或 JPEG）"));
         }
 
         let miniapp_enabled = env_bool("MINIAPP_ENABLED", false)?;
@@ -523,14 +541,14 @@ impl Settings {
                 15.0,
                 Some(0.0),
                 Some(120.0),
-            ),
+            )?,
             telegram_cache_chat_id: env_opt(&["TELEGRAM_CACHE_CHAT_ID", "TG_CACHE_CHAT_ID"]),
             instant_view_prewarm_delay: env_f64(
                 "INSTANT_VIEW_PREWARM_DELAY",
                 3.0,
                 Some(0.0),
                 Some(15.0),
-            ),
+            )?,
             catbox_userhash: env_str("CATBOX_USERHASH"),
             s3_endpoint_url: s3_endpoint,
             s3_bucket_name: s3_bucket,
@@ -556,7 +574,7 @@ impl Settings {
             max_slice_height: env_i64("MAX_SLICE_HEIGHT", 2400)?.max(0) as u32,
             quality_bw: env_i64("QUALITY_BW", 75)?.clamp(50, 95) as u8,
             quality_color: env_i64("QUALITY_COLOR", 80)?.clamp(50, 95) as u8,
-            grayscale_threshold: env_f64("GRAYSCALE_THRESHOLD", 3.5, Some(0.0), None) as f32,
+            grayscale_threshold: env_f64("GRAYSCALE_THRESHOLD", 3.5, Some(0.0), None)? as f32,
             miniapp_enabled,
             miniapp_host,
             miniapp_port: miniapp_port_i64 as u16,

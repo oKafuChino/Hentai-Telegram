@@ -176,7 +176,7 @@ impl NodeInspector {
             "git_revision": self.git_revision(),
             "current_task": cur_task_info,
             "pid": std::process::id(),
-            "image_format": "JPEG",
+            "image_format": self.settings.image_format,
             "image_optimize_enabled": self.settings.image_optimize_enabled,
             "runtime": "rust",
         });

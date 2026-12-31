@@ -106,9 +106,9 @@ fn resolve_task_tx(db: &Connection, task_id: &str) -> Result<Option<TaskRow>, Jo
     if !hex_prefix_re().is_match(clean) {
         return Ok(None);
     }
-    let prefix = format!("{}%", clean.to_ascii_lowercase());
+    let prefix = format!("{}*", clean.to_ascii_lowercase());
     let mut stmt = db
-        .prepare("SELECT * FROM tasks WHERE id LIKE ? ORDER BY created_at DESC LIMIT 2")
+        .prepare("SELECT * FROM tasks WHERE id GLOB ? ORDER BY created_at DESC LIMIT 2")
         .map_err(db_err)?;
     let matches = stmt
         .query_map([prefix], row_to_task)
@@ -437,11 +437,12 @@ impl Db {
             if matches!(
                 row.status.as_str(),
                 "QUEUED" | "RETRY_WAIT" | "PAUSED_DISK" | "READY_TO_PUBLISH"
-            ) {
+            ) || (row.is_sharded && row.status != "PUBLISHING")
+            {
                 db.execute(
                     "UPDATE tasks SET cancel_requested=1, status='CANCELLED', error_code='CANCELLED', \
                      error='任务已取消', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, \
-                     updated_at=? WHERE id=? AND status IN ('QUEUED','RETRY_WAIT','PAUSED_DISK','READY_TO_PUBLISH')",
+                     updated_at=? WHERE id=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED','PUBLISHING')",
                     params![now, row.id],
                 )
                 .map_err(db_err)?;
@@ -519,7 +520,8 @@ impl Db {
                         &format!(
                             "UPDATE tasks SET cancel_requested=1, status='CANCELLED', error_code='CANCELLED', \
                              error='任务已取消', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? \
-                             WHERE id IN ({ph}) AND status IN ('QUEUED','RETRY_WAIT','PAUSED_DISK','READY_TO_PUBLISH')"
+                             WHERE id IN ({ph}) AND (status IN ('QUEUED','RETRY_WAIT','PAUSED_DISK','READY_TO_PUBLISH') \
+                             OR (is_sharded=1 AND status NOT IN ('COMPLETED','FAILED','CANCELLED','PUBLISHING')))"
                         ),
                         params_from_iter(p1),
                     )

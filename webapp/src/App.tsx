@@ -39,6 +39,7 @@ export function App() {
   const [activeCount, setActiveCount] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -65,9 +66,11 @@ export function App() {
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     const cleanup = initTelegramApp();
     bootstrap();
     return () => {
+      mountedRef.current = false;
       cleanup();
       if (toastTimer.current !== null) {
         window.clearTimeout(toastTimer.current);
@@ -156,7 +159,11 @@ export function App() {
           <StoragePage
             onToast={showToast}
             onRefreshMe={() => {
-              api.getMe().then(setMe).catch(() => {});
+              api.getMe()
+                .then((p) => {
+                  if (mountedRef.current) setMe(p);
+                })
+                .catch(() => {});
             }}
           />
         )}

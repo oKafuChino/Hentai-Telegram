@@ -611,7 +611,7 @@ export function NodesPage({
           </div>
 
           <div class="top-sub" style={{ marginTop: "8px" }}>
-            设为 <code>0</code> 时按每章「在线节点数 × 2」自动切分。旧版未升级的 <code>agent-rs</code> 仍保持兼容（仅领取整本任务）；建议升级到 <code>v1.0.8+</code> 以参与分片并行下载。
+            设为 <code>0</code> 时按每章「在线节点数 × 2」自动切分；大章节自动限制单章上限（<code>min(64, max(16, 在线节点数 × 4))</code> 片）以降低调度压力。开启分片时新任务会预留 15 秒给规划器切分，避免被单节点抢走整单；旧版 <code>agent-rs</code> 仍保持兼容。
           </div>
           {!multiNodeEnabled && shardEnabled && (
             <div

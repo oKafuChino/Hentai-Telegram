@@ -29,9 +29,10 @@ pub async fn stream_response_to_file(
         }
     }
 
-    let mut file = File::create(destination)
+    let raw_file = File::create(destination)
         .await
         .map_err(|e| JobError::job("FILESYSTEM", format!("创建临时图片文件失败: {e}"), false))?;
+    let mut file = tokio::io::BufWriter::with_capacity(64 * 1024, raw_file);
 
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;

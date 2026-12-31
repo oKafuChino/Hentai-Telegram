@@ -105,8 +105,42 @@ impl LibrarySyncer {
         };
         let t0 = Instant::now();
         on_progress("正在导出数据库并同步漫画库元数据...");
-        let payload = db.export_library()?;
-        let metadata = self.storage.backup_payload(&payload).await;
+        let db_clone = db.clone();
+        let (encoded, manga_count, exported_at) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u64, f64), ht_core::JobError> {
+                let payload = db_clone.export_library()?;
+                let encoded = serde_json::to_vec(&payload).map_err(|e| {
+                    ht_core::JobError::job(
+                        "SYNC_FAILED",
+                        format!("序列化漫画库元数据失败: {e}"),
+                        false,
+                    )
+                })?;
+                if encoded.len() > crate::multi::MAX_BACKUP_BYTES {
+                    return Err(ht_core::JobError::job(
+                        "SIZE_LIMIT",
+                        "漫画库备份体积超出上限 (64 MiB)",
+                        false,
+                    ));
+                }
+                let manga_count = payload
+                    .get("manga_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let exported_at = payload
+                    .get("exported_at")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                Ok((encoded, manga_count, exported_at))
+            })
+            .await
+            .map_err(|e| {
+                ht_core::JobError::job("SYNC_FAILED", format!("导出漫画库线程异常: {e}"), false)
+            })??;
+        let metadata = self
+            .storage
+            .backup_encoded_payload(&encoded, manga_count, exported_at)
+            .await;
         let media = if include_media {
             Some(self.storage.sync_media(direction, &on_progress).await)
         } else {

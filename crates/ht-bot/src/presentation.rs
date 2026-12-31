@@ -45,18 +45,34 @@ fn single_line_field(value: &str, limit: usize, default: &str) -> String {
 }
 
 pub fn tail_logs_html(logs: &str) -> String {
-    let mut text = logs.to_string();
-    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-    if utf16.len() > 3800 {
-        utf16 = utf16[utf16.len() - 3800..].to_vec();
-        text = String::from_utf16_lossy(&utf16);
+    let mut text = logs;
+    let u16_total = utf16_len(text);
+    if u16_total > 3800 {
+        let mut drop_u16 = u16_total - 3800;
+        let mut start_byte = 0;
+        for (idx, c) in text.char_indices() {
+            let w = c.len_utf16();
+            if drop_u16 == 0 {
+                start_byte = idx;
+                break;
+            }
+            drop_u16 = drop_u16.saturating_sub(w);
+            start_byte = idx + c.len_utf8();
+        }
+        text = &text[start_byte..];
     }
-    let mut escaped = html_escape(&text);
-    while ht_core::security::utf16_len(&escaped) > 3900 && !text.is_empty() {
-        let chars: Vec<char> = text.chars().collect();
-        let cut = (chars.len() / 10).max(1);
-        text = chars[cut..].iter().collect();
-        escaped = html_escape(&text);
+    let mut owned = text.to_string();
+    let mut escaped = html_escape(&owned);
+    while utf16_len(&escaped) > 3900 && !owned.is_empty() {
+        let char_count = owned.chars().count();
+        let drop_chars = (char_count / 10).max(1);
+        let cut_byte = owned
+            .char_indices()
+            .nth(drop_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(owned.len());
+        owned.drain(..cut_byte);
+        escaped = html_escape(&owned);
     }
     escaped
 }

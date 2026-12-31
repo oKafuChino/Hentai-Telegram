@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 const MAX_SYNC_OBJECTS: usize = 50_000;
 const MAX_SYNC_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_BACKUP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SYNC_ERROR_SAMPLES: usize = 20;
 const ALLOWED_SYNC_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
@@ -290,6 +291,7 @@ pub struct MediaSyncResult {
     pub bytes_transferred: u64,
     pub skipped_existing: usize,
     pub failed_count: usize,
+    pub truncated: bool,
     pub errors: Vec<String>,
 }
 
@@ -428,52 +430,55 @@ impl MultiStorage {
             })
     }
 
-    pub fn effective_primary(&self) -> StorageTarget {
+    pub fn snapshot_config(&self) -> (StorageConfig, StorageTarget, Option<StorageTarget>) {
         let cfg = self.config();
         let cloud_ok = self.is_cloud_available();
-        if !self.is_local_available() && cloud_ok {
-            return StorageTarget::Cloud;
-        }
-        cfg.effective_primary(cloud_ok)
+        let local_ok = self.is_local_available();
+        let primary = if !local_ok && cloud_ok {
+            StorageTarget::Cloud
+        } else {
+            cfg.effective_primary(cloud_ok)
+        };
+        let backup = if !cfg.backup_enabled {
+            None
+        } else {
+            match primary {
+                StorageTarget::Local if cfg.cloud_enabled && cloud_ok => {
+                    Some(StorageTarget::Cloud)
+                }
+                StorageTarget::Cloud if cfg.local_enabled && local_ok => Some(StorageTarget::Local),
+                _ => None,
+            }
+        };
+        (cfg, primary, backup)
+    }
+
+    pub fn effective_primary(&self) -> StorageTarget {
+        self.snapshot_config().1
     }
 
     pub fn effective_backup(&self) -> Option<StorageTarget> {
-        let cfg = self.config();
-        if !cfg.backup_enabled {
-            return None;
-        }
-        let primary = self.effective_primary();
-        match primary {
-            StorageTarget::Local if cfg.cloud_enabled && self.is_cloud_available() => {
-                Some(StorageTarget::Cloud)
-            }
-            StorageTarget::Cloud if cfg.local_enabled && self.is_local_available() => {
-                Some(StorageTarget::Local)
-            }
-            _ => None,
-        }
+        self.snapshot_config().2
     }
 
     pub fn effective_order(&self) -> Vec<StorageTarget> {
+        let (cfg, primary, backup) = self.snapshot_config();
+        let local_ok = self.is_local_available();
+        let cloud_ok = self.is_cloud_available();
+        let usable = |target| match target {
+            StorageTarget::Local => cfg.local_enabled && local_ok,
+            StorageTarget::Cloud => cfg.cloud_enabled && cloud_ok,
+        };
         let mut out = Vec::new();
-        let primary = self.effective_primary();
-        if self.target_usable(primary) {
+        if usable(primary) {
             out.push(primary);
         }
-        if let Some(backup) = self.effective_backup() {
-            if self.target_usable(backup) {
-                out.push(backup);
+        if let Some(b) = backup {
+            if usable(b) {
+                out.push(b);
             }
         }
         out
-    }
-
-    fn target_usable(&self, target: StorageTarget) -> bool {
-        let cfg = self.config();
-        match target {
-            StorageTarget::Local => cfg.local_enabled && self.is_local_available(),
-            StorageTarget::Cloud => cfg.cloud_enabled && self.is_cloud_available(),
-        }
     }
 
     pub fn update_config(
@@ -522,9 +527,7 @@ impl MultiStorage {
     }
 
     pub fn status(&self) -> MultiStorageStatus {
-        let cfg = self.config();
-        let primary = self.effective_primary();
-        let backup = self.effective_backup();
+        let (cfg, primary, backup) = self.snapshot_config();
         let mode = match (primary, backup) {
             (_, Some(_)) => "dual",
             (StorageTarget::Cloud, None) => "cloud",
@@ -560,27 +563,34 @@ impl MultiStorage {
     }
 
     pub async fn scan_inventory(&self, include_cloud: bool) -> StorageScanReport {
-        let local_stats = self
-            .local
-            .as_ref()
-            .map(|l| l.inventory_stats())
-            .unwrap_or_default();
-        let local_entries = self
-            .local
-            .as_ref()
-            .map(|l| l.list_library_objects(MAX_SYNC_OBJECTS))
-            .unwrap_or_default();
-        let local_map: BTreeMap<String, u64> = local_entries
-            .into_iter()
-            .map(|e| (e.rel_key, e.size))
-            .collect();
-        let mut truncated = local_map.len() >= MAX_SYNC_OBJECTS;
+        let local_opt = self.local.clone();
+        let (local_file_count, local_total_bytes, local_manga_dirs, local_map, mut truncated) =
+            tokio::task::spawn_blocking(move || {
+                let Some(local) = local_opt else {
+                    return (0usize, 0u64, 0usize, BTreeMap::new(), false);
+                };
+                let entries = local.list_library_objects(MAX_SYNC_OBJECTS);
+                let trunc = entries.len() >= MAX_SYNC_OBJECTS;
+                let mut total_bytes = 0u64;
+                let mut manga_dirs = BTreeSet::new();
+                let mut map = BTreeMap::new();
+                for e in entries {
+                    total_bytes += e.size;
+                    if let Some((top, _)) = e.rel_key.split_once('/') {
+                        manga_dirs.insert(top.to_string());
+                    }
+                    map.insert(e.rel_key, e.size);
+                }
+                (map.len(), total_bytes, manga_dirs.len(), map, trunc)
+            })
+            .await
+            .unwrap_or_else(|_| (0, 0, 0, BTreeMap::new(), false));
 
         let mut report = StorageScanReport {
             scanned_at: unix_now(),
-            local_file_count: local_stats.file_count,
-            local_total_bytes: local_stats.total_bytes,
-            local_manga_dirs: local_stats.manga_dir_count,
+            local_file_count,
+            local_total_bytes,
+            local_manga_dirs,
             cloud_scanned: false,
             cloud_file_count: 0,
             cloud_total_bytes: 0,
@@ -590,7 +600,7 @@ impl MultiStorage {
             in_sync_count: 0,
             local_only_count: local_map.len(),
             cloud_only_count: 0,
-            local_only_bytes: local_map.values().sum(),
+            local_only_bytes: local_total_bytes,
             cloud_only_bytes: 0,
             truncated,
         };
@@ -688,6 +698,7 @@ impl MultiStorage {
             bytes_transferred: 0,
             skipped_existing: 0,
             failed_count: 0,
+            truncated: false,
             errors: Vec::new(),
         };
 
@@ -706,7 +717,14 @@ impl MultiStorage {
         }
 
         on_progress("正在扫描本地与云端图片清单...");
-        let local_entries = local.list_library_objects(MAX_SYNC_OBJECTS);
+        let local_clone = local.clone();
+        let local_entries =
+            tokio::task::spawn_blocking(move || local_clone.list_library_objects(MAX_SYNC_OBJECTS))
+                .await
+                .unwrap_or_default();
+        if local_entries.len() >= MAX_SYNC_OBJECTS {
+            res.truncated = true;
+        }
         let local_map: BTreeMap<String, u64> = local_entries
             .into_iter()
             .map(|e| (e.rel_key, e.size))
@@ -723,6 +741,9 @@ impl MultiStorage {
                 return res;
             }
         };
+        if cloud_entries.len() >= MAX_SYNC_OBJECTS {
+            res.truncated = true;
+        }
         let mut cloud_map: BTreeMap<String, (String, u64)> = BTreeMap::new();
         for entry in cloud_entries {
             if let Some(rel) = normalize_cloud_media_key(&entry.key, &prefix, &bak_key) {
@@ -777,7 +798,14 @@ impl MultiStorage {
             on_progress(&format!(
                 "正在上传缺失图片至云端 ({done_ops}/{total_ops}): {rel_key}"
             ));
-            let Some(local_path) = local.resolve_safe_media_path(&rel_key) else {
+            let local_clone = local.clone();
+            let rel_key_check = rel_key.clone();
+            let Some(local_path) = tokio::task::spawn_blocking(move || {
+                local_clone.resolve_safe_media_path(&rel_key_check)
+            })
+            .await
+            .ok()
+            .flatten() else {
                 res.failed_count += 1;
                 push_error_sample(&mut res.errors, format!("跳过非法本地路径: {rel_key}"));
                 continue;
@@ -866,13 +894,11 @@ impl MultiStorage {
         let mut backup_payload: Option<Value> = None;
         if include_backup {
             on_progress("正在检查并拉取云端漫画库元数据备份 (library.json)...");
-            match s3.download_json(&bak_key).await {
-                Ok(Some(payload)) => {
-                    match local.upload_json(&payload).await {
+            match s3.download_bytes(&bak_key, MAX_BACKUP_BYTES).await {
+                Ok(Some(bytes)) => {
+                    match local.upload_json_bytes(&bytes).await {
                         Ok(_) => {
-                            let sz = serde_json::to_vec(&payload)
-                                .map(|b| b.len() as u64)
-                                .unwrap_or(0);
+                            let sz = bytes.len() as u64;
                             res.backup_pulled = true;
                             res.backup_size_bytes = Some(sz);
                             res.bytes_transferred += sz;
@@ -885,7 +911,23 @@ impl MultiStorage {
                             );
                         }
                     }
-                    backup_payload = Some(payload);
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                        if parsed.is_object() {
+                            backup_payload = Some(parsed);
+                        } else {
+                            res.failed_count += 1;
+                            push_error_sample(
+                                &mut res.errors,
+                                "云端元数据备份根节点必须是 JSON 对象".to_string(),
+                            );
+                        }
+                    } else {
+                        res.failed_count += 1;
+                        push_error_sample(
+                            &mut res.errors,
+                            "云端元数据备份 JSON 格式无效".to_string(),
+                        );
+                    }
                 }
                 Ok(None) => {
                     // No cloud backup file present; still proceed to pull media files.
@@ -917,7 +959,14 @@ impl MultiStorage {
             return Ok((res, backup_payload));
         }
 
-        let local_entries = local.list_library_objects(MAX_SYNC_OBJECTS);
+        let local_clone = local.clone();
+        let local_entries =
+            tokio::task::spawn_blocking(move || local_clone.list_library_objects(MAX_SYNC_OBJECTS))
+                .await
+                .unwrap_or_default();
+        if local_entries.len() >= MAX_SYNC_OBJECTS {
+            res.truncated = true;
+        }
         let local_map: BTreeMap<String, u64> = local_entries
             .into_iter()
             .map(|e| (e.rel_key, e.size))
@@ -1023,9 +1072,45 @@ impl MultiStorage {
         manga_count: u64,
         exported_at: f64,
     ) -> BackupSyncResult {
-        let order = self.effective_order();
-        let primary = self.effective_primary();
-        let backup = self.effective_backup();
+        let (cfg, primary, backup) = self.snapshot_config();
+        let local_ok = self.is_local_available();
+        let cloud_ok = self.is_cloud_available();
+        let mut order = Vec::new();
+        if match primary {
+            StorageTarget::Local => cfg.local_enabled && local_ok,
+            StorageTarget::Cloud => cfg.cloud_enabled && cloud_ok,
+        } {
+            order.push(primary);
+        }
+        if let Some(b) = backup {
+            if match b {
+                StorageTarget::Local => cfg.local_enabled && local_ok,
+                StorageTarget::Cloud => cfg.cloud_enabled && cloud_ok,
+            } {
+                order.push(b);
+            }
+        }
+        if encoded.len() > MAX_BACKUP_BYTES {
+            warn!(size = encoded.len(), limit = MAX_BACKUP_BYTES, "library_backup_exceeds_limit");
+            return BackupSyncResult {
+                ok: false,
+                primary_ok: false,
+                backup_ok: None,
+                fallback_used: false,
+                primary,
+                backup,
+                key: String::new(),
+                manga_count,
+                exported_at,
+                results: vec![TargetSyncOutcome {
+                    target: primary,
+                    role: "primary".to_string(),
+                    ok: false,
+                    location: None,
+                    error: Some("漫画库备份体积超出上限 (64 MiB)".to_string()),
+                }],
+            };
+        }
 
         let mut results = Vec::with_capacity(order.len());
         let mut primary_ok = false;
@@ -1209,9 +1294,7 @@ impl MultiStorage {
         version: Option<&str>,
         s3_key: Option<&str>,
     ) -> Result<MediaUploadOutcome, JobError> {
-        let cfg = self.config();
-        let primary = self.effective_primary();
-        let backup = self.effective_backup();
+        let (cfg, primary, backup) = self.snapshot_config();
         let backup_media = cfg.backup_media && backup.is_some();
 
         let ext = local_src

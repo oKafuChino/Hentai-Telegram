@@ -47,6 +47,12 @@ fi
 "${SUDO[@]}" docker compose build "${build_args[@]}" app
 "${SUDO[@]}" docker compose run --rm --no-deps app check-config
 
+for dir_path in data data/app data/storage data/backups; do
+  if [[ -L "$dir_path" ]]; then
+    echo "Refusing symlink directory: $dir_path" >&2
+    exit 1
+  fi
+done
 backup_dir="data/backups/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 "${SUDO[@]}" install -d -m 700 "$backup_dir"
 printf '升级前提交：%s\n备份目录：%s\n' "$old_commit" "$backup_dir"
