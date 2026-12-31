@@ -780,25 +780,30 @@ async fn main() {
                 Err(e) => Err(e),
             }
         }
-        Commands::RestoreR2 { overwrite } => match S3Client::from_settings(&settings) {
-            Some(s3) => match s3.download_json(&s3.library_backup_key()).await {
-                Ok(Some(payload)) => match resolve_db_path(&settings)
-                    .and_then(|p| Db::open(&p))
-                    .and_then(|db| {
-                        db.import_library(&payload, overwrite)
-                            .map_err(|e| e.to_string())
-                    }) {
-                    Ok(stats) => {
-                        println!("{}", json!({ "ok": true, "stats": format!("{stats:?}") }));
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
+        Commands::RestoreR2 { overwrite } => {
+            match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
+                Err(e) => Err(e),
+                Ok(_lock) => match S3Client::from_settings(&settings) {
+                    Some(s3) => match s3.download_json(&s3.library_backup_key()).await {
+                        Ok(Some(payload)) => match resolve_db_path(&settings)
+                            .and_then(|p| Db::open(&p))
+                            .and_then(|db| {
+                                db.import_library(&payload, overwrite)
+                                    .map_err(|e| e.to_string())
+                            }) {
+                            Ok(stats) => {
+                                println!("{}", json!({ "ok": true, "stats": format!("{stats:?}") }));
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        },
+                        Ok(None) => Err("远端未找到备份文件".to_string()),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    None => Err("未配置 S3/R2/B2 对象存储".to_string()),
                 },
-                Ok(None) => Err("远端未找到备份文件".to_string()),
-                Err(e) => Err(e.to_string()),
-            },
-            None => Err("未配置 S3/R2/B2 对象存储".to_string()),
-        },
+            }
+        }
         Commands::BackupLibrary => {
             let s3 = S3Client::from_settings(&settings);
             match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
@@ -824,6 +829,13 @@ async fn main() {
             }
         }
         Commands::RestoreLibrary { target, overwrite } => {
+            let _lock = match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{}", redact_secrets(&e, &secrets, false, Some(800)));
+                    std::process::exit(1);
+                }
+            };
             let preferred = if target.trim().is_empty() || target.eq_ignore_ascii_case("auto") {
                 None
             } else {
@@ -898,6 +910,17 @@ async fn main() {
             skip_backup,
             restore_db,
         } => {
+            let _lock = if restore_db {
+                match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        eprintln!("{}", redact_secrets(&e, &secrets, false, Some(800)));
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
             let s3 = S3Client::from_settings(&settings);
             match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
                 Ok(db) => {

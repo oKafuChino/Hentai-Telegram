@@ -27,12 +27,18 @@ pub fn validate_storage_id(source_id: &str) -> Result<String, JobError> {
     if clean_id.is_empty()
         || clean_id == "."
         || clean_id == ".."
+        || clean_id.starts_with('.')
         || clean_id.ends_with('.')
+        || clean_id.ends_with(' ')
         || clean_id.contains('/')
         || clean_id.contains('\\')
         || clean_id.contains(':')
         || clean_id.contains('*')
         || clean_id.contains('?')
+        || clean_id.contains('<')
+        || clean_id.contains('>')
+        || clean_id.contains('"')
+        || clean_id.contains('|')
         || clean_id.contains("..")
         || clean_id.chars().any(char::is_control)
     {
@@ -205,7 +211,19 @@ impl LocalStore {
             match comp {
                 Component::Normal(seg) => {
                     let s = seg.to_string_lossy();
-                    if s.is_empty() || s.starts_with('.') {
+                    let upper = s.to_ascii_uppercase();
+                    let stem = upper.split('.').next().unwrap_or("");
+                    let reserved = matches!(stem, "CON" | "PRN" | "AUX" | "NUL")
+                        || (stem.len() == 4
+                            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                            && stem.as_bytes()[3].is_ascii_digit());
+                    if s.is_empty()
+                        || s.starts_with('.')
+                        || s.ends_with('.')
+                        || s.ends_with(' ')
+                        || s.contains(':')
+                        || reserved
+                    {
                         return Err(JobError::validation("本地存储键包含非法路径片段"));
                     }
                     out.push(seg);
@@ -541,7 +559,16 @@ impl LocalStore {
         if !ALLOWED_MEDIA_EXTS.contains(&ext.as_str()) {
             return None;
         }
-        let lib_dir = fs::canonicalize(self.library_dir()).ok()?;
+        let root_meta = fs::symlink_metadata(&self.root).ok()?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return None;
+        }
+        let lib_raw = self.library_dir();
+        let lib_meta = fs::symlink_metadata(&lib_raw).ok()?;
+        if lib_meta.file_type().is_symlink() || !lib_meta.is_dir() {
+            return None;
+        }
+        let lib_dir = fs::canonicalize(&lib_raw).ok()?;
         let candidate = lib_dir.join(&clean_rel);
         Self::ensure_no_symlinks_under(&lib_dir, &clean_rel).ok()?;
         let meta = fs::symlink_metadata(&candidate).ok()?;
@@ -809,11 +836,15 @@ fn collect_library_objects(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut paths: Vec<(std::ffi::OsString, PathBuf)> = entries
+        .flatten()
+        .map(|e| (e.file_name(), e.path()))
+        .collect();
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, p) in paths {
         if out.len() >= max_objects {
             return;
         }
-        let p = entry.path();
         let Ok(m) = fs::symlink_metadata(&p) else {
             continue;
         };

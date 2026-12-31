@@ -256,7 +256,21 @@ impl WorkerContext {
 
         match self.execute_single_node(&task).await {
             Ok(()) => {
-                let _ = self.db.finish_task(&task_id, "COMPLETED", None, None);
+                for wait_ms in [0u64, 150, 400] {
+                    if wait_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    }
+                    match self.db.finish_task(&task_id, "COMPLETED", None, None) {
+                        Ok(()) => break,
+                        Err(e) if e.retryable() && wait_ms < 400 => {
+                            warn!(task = %task_id, error = %e, "finish_task_completed_retrying");
+                        }
+                        Err(e) => {
+                            warn!(task = %task_id, error = %e, "finish_task_completed_failed");
+                            break;
+                        }
+                    }
+                }
                 self.syncer.sync_to_r2(&self.db).await;
             }
             Err(JobError::Cancelled) => {
@@ -341,21 +355,42 @@ impl WorkerContext {
                     _ = tokio::time::sleep(interval) => {
                         hb_ctx.touch_heartbeat();
                         match hb_ctx.db.renew_task_lease(&hb_tid, "local", &hb_tok, ttl, None, None, None) {
-                            Ok(res) if res.cancel_requested => break,
+                            Ok(res) if res.cancel_requested => {
+                                hb_stop.cancel();
+                                break;
+                            }
                             Ok(_) => {}
-                            Err(_) => break,
+                            Err(_) => {
+                                hb_stop.cancel();
+                                break;
+                            }
                         }
                     }
                 }
             }
         });
 
-        let res = self.download_and_upload(&task, Some(&lease_token)).await;
+        let res = self.download_and_upload(&task, Some(&lease_token), &hb_cancel).await;
         match res {
             Ok(()) => {
-                let _ = self
-                    .db
-                    .complete_task_download(&task_id, "local", &lease_token, None);
+                for wait_ms in [0u64, 150, 400] {
+                    if wait_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    }
+                    match self
+                        .db
+                        .complete_task_download(&task_id, "local", &lease_token, None)
+                    {
+                        Ok(_) => break,
+                        Err(e) if e.retryable() && wait_ms < 400 => {
+                            warn!(task = %task_id, error = %e, "complete_task_download_retrying");
+                        }
+                        Err(e) => {
+                            warn!(task = %task_id, error = %e, "complete_task_download_failed");
+                            break;
+                        }
+                    }
+                }
             }
             Err(JobError::LeaseConflict(_)) | Err(JobError::LeaseLost(_)) => {
                 warn!(task = %task_id, "local_lease_lost");
@@ -410,7 +445,8 @@ impl WorkerContext {
     }
 
     async fn execute_single_node(&self, task: &TaskRow) -> Result<(), JobError> {
-        self.download_and_upload(task, None).await?;
+        let cancel = CancellationToken::new();
+        self.download_and_upload(task, None, &cancel).await?;
         let manga = decode_manga(&task.snapshot)
             .map_err(|e| JobError::job("BAD_SNAPSHOT", format!("解析任务快照失败: {e}"), false))?;
         self.publish_manga_from_chapters(task, &manga).await
@@ -420,6 +456,7 @@ impl WorkerContext {
         &self,
         task: &TaskRow,
         lease_token: Option<&str>,
+        cancel_tok: &CancellationToken,
     ) -> Result<(), JobError> {
         let task_id = &task.id;
         self.check_task(task_id, lease_token)?;
@@ -586,7 +623,18 @@ impl WorkerContext {
                     Ok::<(u32, usize), JobError>((p_clone.number, segs))
                 });
             }
-            while let Some(joined) = join_set.join_next().await {
+            loop {
+                let next = tokio::select! {
+                    _ = cancel_tok.cancelled() => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(JobError::cancelled());
+                    }
+                    joined = join_set.join_next() => joined,
+                };
+                let Some(joined) = next else {
+                    break;
+                };
                 let res = joined.map_err(|e| {
                     JobError::job("INTERNAL", format!("下载任务异常中止: {e}"), true)
                 })??;
@@ -990,7 +1038,21 @@ impl WorkerContext {
             info!(task = %task_id, "master_publisher_started");
             match self.publish_manga_from_chapters(&task, &manga).await {
                 Ok(()) => {
-                    let _ = self.db.finish_task(&task_id, "COMPLETED", None, None);
+                    for wait_ms in [0u64, 150, 400] {
+                        if wait_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        }
+                        match self.db.finish_task(&task_id, "COMPLETED", None, None) {
+                            Ok(()) => break,
+                            Err(e) if e.retryable() && wait_ms < 400 => {
+                                warn!(task = %task_id, error = %e, "master_publisher_finish_retrying");
+                            }
+                            Err(e) => {
+                                warn!(task = %task_id, error = %e, "master_publisher_finish_failed");
+                                break;
+                            }
+                        }
+                    }
                     self.syncer.sync_to_r2(&self.db).await;
                 }
                 Err(JobError::Cancelled) => {
@@ -1073,15 +1135,10 @@ impl WorkerContext {
                         Err(e) => {
                             if !e.retryable() {
                                 warn!(task = %task.id, code = %e.code(), error = %e, "shard_plan_failed_permanently");
-                                let _ = self.db.update_task(
+                                let _ = self.db.fail_unsharded_queued_task(
                                     &task.id,
-                                    TaskPatch {
-                                        status: Some("FAILED".to_string()),
-                                        phase: Some("plan".to_string()),
-                                        error_code: Some(Some(e.code().to_string())),
-                                        error: Some(Some(e.to_string())),
-                                        ..Default::default()
-                                    },
+                                    e.code(),
+                                    &e.to_string(),
                                 );
                             } else {
                                 debug!(task = %task.id, error = %e, "shard_plan_skipped");
@@ -1183,21 +1240,42 @@ impl WorkerContext {
                     _ = tokio::time::sleep(interval) => {
                         hb_ctx.touch_heartbeat();
                         match hb_ctx.db.renew_shard_lease(&hb_sid, "local", &hb_tok, ttl) {
-                            Ok(res) if res.cancel_requested => break,
+                            Ok(res) if res.cancel_requested => {
+                                hb_stop.cancel();
+                                break;
+                            }
                             Ok(_) => {}
-                            Err(_) => break,
+                            Err(_) => {
+                                hb_stop.cancel();
+                                break;
+                            }
                         }
                     }
                 }
             }
         });
 
-        let res = self.run_local_shard(&bundle, &lease_token).await;
+        let res = self.run_local_shard(&bundle, &lease_token, &hb_cancel).await;
         match res {
             Ok(page_urls) => {
-                let _ = self
-                    .db
-                    .complete_shard(&shard_id, "local", &lease_token, &page_urls);
+                for wait_ms in [0u64, 150, 400] {
+                    if wait_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    }
+                    match self
+                        .db
+                        .complete_shard(&shard_id, "local", &lease_token, &page_urls)
+                    {
+                        Ok(_) => break,
+                        Err(e) if e.retryable() && wait_ms < 400 => {
+                            warn!(shard = %shard_id, error = %e, "complete_shard_retrying");
+                        }
+                        Err(e) => {
+                            warn!(shard = %shard_id, error = %e, "complete_shard_failed");
+                            break;
+                        }
+                    }
+                }
             }
             Err(JobError::LeaseConflict(_)) | Err(JobError::LeaseLost(_)) => {
                 warn!(shard = %shard_id, "local_shard_lease_lost");
@@ -1248,6 +1326,7 @@ impl WorkerContext {
         &self,
         bundle: &ClaimedShardBundle,
         lease_token: &str,
+        cancel_tok: &CancellationToken,
     ) -> Result<BTreeMap<u32, Vec<String>>, JobError> {
         let manga = decode_manga(&bundle.task.snapshot)
             .map_err(|e| JobError::job("BAD_SNAPSHOT", format!("解析任务快照失败: {e}"), false))?;
@@ -1294,7 +1373,18 @@ impl WorkerContext {
         }
 
         let mut segs_map: HashMap<u32, usize> = HashMap::new();
-        while let Some(joined) = join_set.join_next().await {
+        loop {
+            let next = tokio::select! {
+                _ = cancel_tok.cancelled() => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(JobError::cancelled());
+                }
+                joined = join_set.join_next() => joined,
+            };
+            let Some(joined) = next else {
+                break;
+            };
             let (pg, segs) = joined
                 .map_err(|e| JobError::job("INTERNAL", format!("分片下载异常: {e}"), true))??;
             if segs > 1 {

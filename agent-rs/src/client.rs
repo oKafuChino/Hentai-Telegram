@@ -461,10 +461,16 @@ impl MasterClient {
                     }
 
                     let msg = envelope
-                        .and_then(|e| e.error)
+                        .as_ref()
+                        .and_then(|e| e.error.clone())
                         .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                    let err_code = envelope
+                        .as_ref()
+                        .and_then(|e| e.code.as_deref())
+                        .unwrap_or("");
                     let is_busy = status.as_u16() == 429;
-                    let retryable = status.is_server_error() || is_busy;
+                    let is_offload_toggle = err_code == "OFFLOAD_DISABLED";
+                    let retryable = status.is_server_error() || is_busy || is_offload_toggle;
                     if is_busy && busy_retries < 12 {
                         busy_retries += 1;
                         let base_ms = retry_after_secs

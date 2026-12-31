@@ -62,7 +62,7 @@ pub fn detect_image_ext(
     let ext = sniff_image_magic(path)?;
 
     if max_pixels > 0 {
-        let (w, h) = read_dimensions_by_content(path)?;
+        let (w, h) = read_dimensions_by_content_bounded(path, max_pixels)?;
         if (w as u64).saturating_mul(h as u64) > max_pixels || w == 0 || h == 0 {
             return Err(JobError::job("IMAGE_LIMIT", "图片分辨率超出限制", false));
         }
@@ -395,12 +395,12 @@ fn open_image_by_content(path: &Path, max_pixels: u64) -> Result<DynamicImage, J
         .map_err(|e| JobError::job("BAD_IMAGE", format!("解码图片失败: {e}"), false))
 }
 
-fn read_dimensions_by_content(path: &Path) -> Result<(u32, u32), JobError> {
+fn read_dimensions_by_content_bounded(path: &Path, max_pixels: u64) -> Result<(u32, u32), JobError> {
     let mut reader = ImageReader::open(path)
         .map_err(|e| JobError::job("BAD_IMAGE", format!("打开图片失败: {e}"), false))?
         .with_guessed_format()
         .map_err(|e| JobError::job("BAD_IMAGE", format!("识别图片格式失败: {e}"), false))?;
-    reader.limits(make_image_limits(0));
+    reader.limits(make_image_limits(max_pixels));
     reader
         .into_dimensions()
         .map_err(|e| JobError::job("BAD_IMAGE", format!("解析图片尺寸失败: {e}"), false))
@@ -435,6 +435,13 @@ pub fn optimize_and_slice_page(
     let out_ext = if want_webp { ".webp" } else { ".jpg" };
 
     if orig_ext == ".gif" && descramble_segments == 0 {
+        let (gw, gh) = read_dimensions_by_content_bounded(input_path, policy.max_pixels)?;
+        if gw == 0
+            || gh == 0
+            || (policy.max_pixels > 0 && (gw as u64).saturating_mul(gh as u64) > policy.max_pixels)
+        {
+            return Err(JobError::job("IMAGE_LIMIT", "图片分辨率超出限制", false));
+        }
         let out = output_dir.join(format!("{stem}.gif"));
         if out != input_path {
             fs::rename(input_path, &out)
@@ -456,7 +463,7 @@ pub fn optimize_and_slice_page(
     } else {
         matches!(orig_ext.as_str(), ".jpg" | ".jpeg")
     };
-    let (w0, h0) = read_dimensions_by_content(input_path)?;
+    let (w0, h0) = read_dimensions_by_content_bounded(input_path, policy.max_pixels)?;
     if w0 == 0
         || h0 == 0
         || (policy.max_pixels > 0 && (w0 as u64).saturating_mul(h0 as u64) > policy.max_pixels)
@@ -470,9 +477,15 @@ pub fn optimize_and_slice_page(
         && orig_size < policy.image_min_compress_bytes
         && same_format
     {
-        let needs_slice = (policy.max_slice_height > 0 && h0 > policy.max_slice_height)
+        let strip_threshold = if policy.max_slice_height > 0 {
+            policy.max_slice_height.max(4000)
+        } else {
+            8000
+        };
+        let ratio0 = h0 as f64 / w0.max(1) as f64;
+        let needs_slice = (policy.max_slice_height > 0 && h0 > strip_threshold && ratio0 > 3.5)
             || (w0 + h0 > 9500)
-            || (w0 > 0 && (h0 as f64 / w0 as f64) > 18.0);
+            || (ratio0 > 18.0);
         if !needs_slice {
             return Ok(vec![input_path.to_path_buf()]);
         }
@@ -495,17 +508,18 @@ pub fn optimize_and_slice_page(
         (policy.max_width_color, policy.quality_color)
     };
 
+    // Convert grayscale to Luma8 BEFORE resizing to cut resize CPU and RAM by 3x.
+    if grayscale && img.as_luma8().is_none() {
+        img = DynamicImage::ImageLuma8(img.to_luma8());
+    } else if !grayscale && img.as_rgb8().is_none() {
+        img = DynamicImage::ImageRgb8(img.to_rgb8());
+    }
+
     if target_w > 0 && img.width() > target_w {
         let new_h = ((img.height() as f64) * (target_w as f64 / img.width() as f64))
             .round()
             .max(1.0) as u32;
         img = img.resize_exact(target_w, new_h, FilterType::Triangle);
-    }
-
-    if grayscale && img.as_luma8().is_none() {
-        img = DynamicImage::ImageLuma8(img.to_luma8());
-    } else if !grayscale && img.as_rgb8().is_none() {
-        img = DynamicImage::ImageRgb8(img.to_rgb8());
     }
 
     let (w, h) = img.dimensions();

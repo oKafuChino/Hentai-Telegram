@@ -456,7 +456,7 @@ impl BotRunner {
             Ok(m) => describe_manga(&m),
             Err(e) => format!(
                 "❌ <b>检查失败</b>\n{}",
-                html_escape(&e.to_string().chars().take(500).collect::<String>())
+                html_escape(&self.format_error(&e, 500))
             ),
         };
         let _ = self
@@ -492,7 +492,7 @@ impl BotRunner {
             }
             Err(e) => format!(
                 "❌ <b>频道检查失败</b>\n\n原因：{}",
-                html_escape(&e.to_string())
+                html_escape(&self.format_error(&e, 400))
             ),
         };
         let _ = self
@@ -576,7 +576,7 @@ impl BotRunner {
                     chat_id,
                     &format!(
                         "❌ <b>修改存储配置失败</b>\n原因：{}",
-                        html_escape(&e.to_string())
+                        html_escape(&self.format_error(&e, 300))
                     ),
                     None,
                 )
@@ -585,7 +585,19 @@ impl BotRunner {
             }
         }
 
-        let st = self.service.syncer.storage().status();
+        let storage_for_status = self.service.syncer.storage().clone();
+        let st = match tokio::task::spawn_blocking(move || storage_for_status.status()).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.send_html(
+                    chat_id,
+                    &format!("❌ 读取存储状态失败：{}", html_escape(&self.format_error(&e, 200))),
+                    None,
+                )
+                .await;
+                return;
+            }
+        };
         let mode_label = match st.mode.as_str() {
             "dual" => "双库共用（主备自动备份）",
             "cloud" => "仅云端对象存储",
@@ -1116,7 +1128,10 @@ impl BotRunner {
             .await;
             return;
         }
-        let mut lines = vec![format!("📋 <b>当前活动任务 ({})</b>\n", tasks.len())];
+        let header = format!("📋 <b>当前活动任务 ({})</b>\n", tasks.len());
+        let mut body = header;
+        let mut used_u16 = ht_core::security::utf16_len(&body);
+        let mut omitted = 0usize;
         let mut buttons = Vec::new();
         for t in tasks {
             let sid = manga_display_id(
@@ -1127,40 +1142,47 @@ impl BotRunner {
                 .assigned_node_name
                 .as_deref()
                 .or(t.assigned_node_id.as_deref())
-                .map(|n| format!(" | 节点: {}", html_escape(n)))
+                .map(|n| {
+                    let ns: String = n.chars().take(48).collect();
+                    format!(" | 节点: {}", html_escape(&ns))
+                })
                 .unwrap_or_default();
             let short_id: String = t.id.chars().take(8).collect();
-            lines.push(format!(
-                "• <code>{short_id}</code> | {} | {}{node_tag}",
+            let mut entry = format!(
+                "\n• <code>{short_id}</code> | {} | {}{node_tag}",
                 html_escape(&sid),
                 t.status
-            ));
+            );
             if !t.progress.is_empty() {
                 let p_short: String = t.progress.chars().take(120).collect();
-                lines.push(format!("  └ <i>{}</i>", html_escape(&p_short)));
+                entry.push_str(&format!("\n  └ <i>{}</i>", html_escape(&p_short)));
             }
             if let Some(ref err) = t.error {
                 if !err.is_empty() {
                     let e_short = self.format_error(err, 120);
-                    lines.push(format!("  └ <code>{}</code>", html_escape(&e_short)));
+                    entry.push_str(&format!("\n  └ <code>{}</code>", html_escape(&e_short)));
                 }
             }
+            let entry_u16 = ht_core::security::utf16_len(&entry);
+            if used_u16 + entry_u16 > 3800 {
+                omitted += 1;
+                continue;
+            }
+            body.push_str(&entry);
+            used_u16 += entry_u16;
             buttons.push(vec![InlineKeyboardButton::callback(
                 format!("⏹ 取消 {short_id}"),
                 format!("cancel:{}", t.id),
             )]);
+        }
+        if omitted > 0 {
+            body.push_str(&format!("\n\n…另有 {omitted} 个任务未展开，请打开管理面板查看全部"));
         }
         if !self.miniapp_url.is_empty() {
             buttons.push(vec![InlineKeyboardButton::web_app(
                 "🖥 打开管理面板",
                 &self.miniapp_url,
             )]);
-        }
-        let mut body = lines.join("\n");
-        if ht_core::security::utf16_len(&body) > 3900 {
-            let cut = body.char_indices().nth(2500).map(|(i, _)| i).unwrap_or(body.len());
-            body.truncate(cut);
-            body.push_str("\n…（内容过长，请打开管理面板查看全部）");
         }
         let markup = InlineKeyboardMarkup {
             inline_keyboard: buttons,
@@ -1663,7 +1685,10 @@ impl BotRunner {
                     .await;
             }
             Err(e) => {
-                let text = format!("❌ <b>提交失败</b>\n{}", html_escape(&e.to_string()));
+                let text = format!(
+                    "❌ <b>提交失败</b>\n{}",
+                    html_escape(&self.format_error(&e, 400))
+                );
                 let _ = self
                     .tg
                     .edit_message_text(chat_id, mid, &text, Some("HTML"), None)
@@ -1713,7 +1738,7 @@ impl BotRunner {
                     "raw": raw.chars().take(120).collect::<String>(),
                     "source": gallery_source.unwrap_or(""),
                     "source_id": "", "title": "", "state": "failed",
-                    "task_id": Value::Null, "reason": e.chars().take(200).collect::<String>(),
+                    "task_id": Value::Null, "reason": self.format_error(&e, 200),
                 })),
                 Ok((src, sid, canon)) => {
                     let key = (src.clone(), sid.clone());
@@ -1755,7 +1780,7 @@ impl BotRunner {
                             Err(e) => batch_items.push(json!({
                                 "raw": raw.chars().take(120).collect::<String>(),
                                 "source": src, "source_id": sid, "title": "",
-                                "state": "failed", "task_id": Value::Null, "reason": e.to_string().chars().take(200).collect::<String>(),
+                                "state": "failed", "task_id": Value::Null, "reason": self.format_error(&e, 200),
                             })),
                         }
                     }

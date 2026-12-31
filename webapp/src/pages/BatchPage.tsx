@@ -103,6 +103,7 @@ export function BatchPage({
       onToast("请先输入要下载的漫画 ID 或链接");
       return;
     }
+    previewReqIdRef.current += 1;
     hapticLight();
     setSubmitting(true);
     try {
@@ -147,6 +148,7 @@ export function BatchPage({
       onToast("该批次暂无失败条目");
       return;
     }
+    previewReqIdRef.current += 1;
     setRawText(failedLines.join("\n"));
     setPreview(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -192,6 +194,7 @@ export function BatchPage({
           class="textarea"
           value={rawText}
           onInput={(e) => {
+            previewReqIdRef.current += 1;
             setRawText((e.target as HTMLTextAreaElement).value);
             if (preview) setPreview(null);
           }}
@@ -209,6 +212,7 @@ export function BatchPage({
               class="select"
               value={gallerySource}
               onChange={(e) => {
+                previewReqIdRef.current += 1;
                 setGallerySource((e.target as HTMLSelectElement).value);
                 setPreview(null);
               }}

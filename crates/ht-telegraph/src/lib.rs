@@ -602,8 +602,12 @@ impl TelegraphClient {
         }
         if let Some(ref p) = self.token_file {
             if let Ok(m) = tokio::fs::symlink_metadata(p).await {
-                if !m.file_type().is_symlink() && m.is_file() && m.len() > 0 {
-                    return true;
+                if !m.file_type().is_symlink() && m.is_file() && m.len() > 0 && m.len() <= 4096 {
+                    if let Ok(s) = tokio::fs::read_to_string(p).await {
+                        if !s.trim().is_empty() {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -878,13 +882,14 @@ impl TelegraphClient {
                             tokio::time::sleep(Duration::from_secs(wait)).await;
                             continue;
                         }
+                        let retryable = status == 429 || status >= 500;
                         return Err(JobError::job(
                             "TELEGRAPH_ERROR",
                             format!(
                                 "Telegraph 操作失败: HTTP {status}: {}",
                                 text.chars().take(200).collect::<String>()
                             ),
-                            true,
+                            retryable,
                         ));
                     }
                     let data: Value = serde_json::from_slice(&body).map_err(|e| {

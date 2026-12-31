@@ -275,18 +275,31 @@ pub async fn upload_telegraph_proxy(
                         if src.starts_with("http://") || src.starts_with("https://") {
                             return Ok(src.to_string());
                         }
-                        if !src.starts_with('/') {
+                        if !src.starts_with('/') || src.starts_with("//") {
                             return Err(JobError::job(
                                 "UPLOAD_ERROR",
                                 "代理上传返回的相对路径无效",
                                 true,
                             ));
                         }
-                        let base = if let Some((scheme, rest)) = url.split_once("://") {
-                            let host = rest.split('/').next().unwrap_or("telegra.ph");
-                            format!("{scheme}://{host}")
-                        } else {
-                            "https://telegra.ph".to_string()
+                        let base = match reqwest::Url::parse(url) {
+                            Ok(u)
+                                if matches!(u.scheme(), "http" | "https")
+                                    && u.host_str().is_some() =>
+                            {
+                                let mut origin = format!("{}://{}", u.scheme(), u.host_str().unwrap());
+                                if let Some(p) = u.port() {
+                                    origin.push_str(&format!(":{p}"));
+                                }
+                                origin
+                            }
+                            _ => {
+                                return Err(JobError::job(
+                                    "UPLOAD_ERROR",
+                                    "代理上传地址无效",
+                                    false,
+                                ));
+                            }
                         };
                         return Ok(format!("{base}{src}"));
                     }

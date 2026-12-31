@@ -414,6 +414,18 @@ impl Db {
                 }
             }
             if matches!(status, "COMPLETED" | "FAILED" | "CANCELLED") {
+                let mut sn_stmt = db
+                    .prepare(
+                        "SELECT DISTINCT assigned_node_id FROM task_shards \
+                         WHERE task_id=? AND status='RUNNING' AND assigned_node_id IS NOT NULL",
+                    )
+                    .map_err(db_err)?;
+                let shard_nodes = sn_stmt
+                    .query_map([task_id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(sn_stmt);
                 db.execute(
                     "UPDATE task_shards SET status='CANCELLED', assigned_node_id=NULL, \
                      lease_token=NULL, lease_expires_at=NULL, updated_at=? \
@@ -421,8 +433,32 @@ impl Db {
                     params![now, task_id],
                 )
                 .map_err(db_err)?;
+                for nid in shard_nodes {
+                    refresh_node_active_count_tx(db, &nid, now)?;
+                }
             }
             Ok(())
+        })
+    }
+
+    pub fn fail_unsharded_queued_task(
+        &self,
+        task_id: &str,
+        error_code: &str,
+        error: &str,
+    ) -> Result<bool, JobError> {
+        let now = unix_now();
+        self.with_tx(|db| {
+            let changed = db
+                .execute(
+                    "UPDATE tasks SET status='FAILED', phase='plan', error_code=?, error=?, \
+                     updated_at=? \
+                     WHERE id=? AND status='QUEUED' AND is_sharded=0 \
+                     AND assigned_node_id IS NULL AND cancel_requested=0",
+                    params![error_code, error, now, task_id],
+                )
+                .map_err(db_err)?;
+            Ok(changed > 0)
         })
     }
 
@@ -615,8 +651,20 @@ impl Db {
                 .map_err(db_err)?;
                 db.execute(
                     "UPDATE tasks SET status='QUEUED', phase='queued', progress='正在准备重新处理', \
-                     assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                     is_sharded=0, assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? \
                      WHERE status IN ('DOWNLOADING','UPLOADING','READY_TO_PUBLISH','PUBLISHING','CANCEL_REQUESTED')",
+                    [now],
+                )
+                .map_err(db_err)?;
+                db.execute(
+                    "UPDATE task_shards SET status='CANCELLED', assigned_node_id=NULL, \
+                     lease_token=NULL, lease_expires_at=NULL, updated_at=? \
+                     WHERE status IN ('PENDING','RUNNING')",
+                    [now],
+                )
+                .map_err(db_err)?;
+                db.execute(
+                    "UPDATE nodes SET active_tasks=0, updated_at=? WHERE active_tasks != 0",
                     [now],
                 )
                 .map_err(db_err)?;
@@ -979,6 +1027,19 @@ impl Db {
                 Some(m) => m,
                 None => return Ok(None),
             };
+            let active_cnt: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE manga_id=? \
+                     AND status NOT IN ('COMPLETED','FAILED','CANCELLED')",
+                    [manga.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if active_cnt > 0 {
+                return Err(JobError::validation(
+                    "该漫画存在未结束的下载或发布任务，请先取消后再删除",
+                ));
+            }
             let mut ch_stmt = db
                 .prepare("SELECT * FROM chapters WHERE manga_id=?")
                 .map_err(db_err)?;

@@ -23,12 +23,20 @@ fn sanitize_excel(val: &str) -> String {
     } else {
         cleaned.into_owned()
     };
-    if let Some((byte_idx, _)) = neutralized.char_indices().nth(31999) {
-        if neutralized.char_indices().nth(32000).is_some() {
-            let mut s = neutralized[..byte_idx].to_string();
-            s.push('…');
-            return s;
+    let mut u16_acc = 0usize;
+    let mut cut_byte = None;
+    for (idx, c) in neutralized.char_indices() {
+        let w = c.len_utf16();
+        if u16_acc + w > 32000 {
+            cut_byte = Some(idx);
+            break;
         }
+        u16_acc += w;
+    }
+    if let Some(byte_idx) = cut_byte {
+        let mut s = neutralized[..byte_idx].to_string();
+        s.push('…');
+        return s;
     }
     neutralized
 }

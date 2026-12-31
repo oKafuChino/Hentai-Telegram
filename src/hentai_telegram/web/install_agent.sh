@@ -18,6 +18,7 @@ BIN_URL="${BIN_URL:-}"
 BIN_SHA256="${BIN_SHA256:-}"
 DOWNLOAD_CONCURRENCY="${DOWNLOAD_CONCURRENCY:-2}"
 KEEP_BUILD_DEPS=0
+ALLOW_UNVERIFIED=0
 SERVICE_NAME="hentai-telegram-agent"
 TMP_BUILD=""
 TMP_BIN=""
@@ -74,6 +75,7 @@ usage() {
     [--cache-dir /var/lib/hentai-telegram-agent] \
     [--bin-url https://.../hentai-telegram-agent] \
     [--sha256 <64-hex-sha256>] \
+    [--allow-unverified] \
     [--repo https://github.com/oKafuChino/Hentai-Telegram.git] \
     [--branch main]
 EOF
@@ -102,6 +104,7 @@ while [ "$#" -gt 0 ]; do
     --sha256) require_value "$1" "${2:-}"; BIN_SHA256="$2"; shift 2 ;;
     --concurrency) require_value "$1" "${2:-}"; DOWNLOAD_CONCURRENCY="$2"; shift 2 ;;
     --keep-build-deps) KEEP_BUILD_DEPS=1; shift ;;
+    --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage; exit 2 ;;
   esac
@@ -215,7 +218,8 @@ chmod 700 "$CONFIG_DIR"
 
 OLD_UMASK="$(umask)"
 umask 077
-cat > "$ENV_FILE" <<EOF
+TMP_ENV="$(mktemp "$CONFIG_DIR/.agent.env.XXXXXX")"
+cat > "$TMP_ENV" <<EOF
 MASTER_URL=$MASTER_URL
 WORKER_TOKEN=$WORKER_TOKEN
 WORKER_SOURCES=$WORKER_SOURCES
@@ -227,8 +231,9 @@ EXHENTAI_COOKIE=$EXHENTAI_COOKIE
 NHENTAI_API_KEY=$NHENTAI_API_KEY
 JM_API_DOMAINS=$JM_API_DOMAINS
 EOF
+chmod 600 "$TMP_ENV"
+mv -f "$TMP_ENV" "$ENV_FILE"
 umask "$OLD_UMASK"
-chmod 600 "$ENV_FILE"
 
 echo "[1/3] 检测到系统: ${OS_FAMILY} (${ARCH})，正在准备原生 Rust Agent..."
 
@@ -307,8 +312,13 @@ download_binary() {
         return 1
       fi
       echo "已通过 SHA-256 完整性校验。"
+    elif [ "$ALLOW_UNVERIFIED" -eq 1 ]; then
+      echo "警告: 未提供 --sha256 且远端未找到 .sha256 校验文件，因指定 --allow-unverified 跳过完整性校验。" >&2
     else
-      echo "警告: 未提供 --sha256 且远端未找到 .sha256 校验文件，跳过完整性校验。" >&2
+      echo "错误: 未提供 --sha256 且远端未找到 .sha256 校验文件，拒绝安装未校验的二进制（如需强制跳过请传入 --allow-unverified）。" >&2
+      rm -f "$TMP_BIN"
+      TMP_BIN=""
+      return 1
     fi
     chmod 0755 "$TMP_BIN"
     mv -f "$TMP_BIN" "$BIN_PATH"
@@ -419,8 +429,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=$ENV_FILE
-ExecStart=$BIN_PATH
+ExecStart=/bin/sh "$RUN_WRAPPER" "$ENV_FILE" "$BIN_PATH"
 Restart=always
 RestartSec=5
 MemoryMax=128M
@@ -430,7 +439,7 @@ ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
 CapabilityBoundingSet=
-ReadWritePaths=$CACHE_DIR
+ReadWritePaths="$CACHE_DIR"
 
 [Install]
 WantedBy=multi-user.target

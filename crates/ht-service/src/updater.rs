@@ -114,22 +114,59 @@ impl SelfUpdater {
             }
             self.syncer.sync_to_r2(&self.db).await;
             on_progress("⏳ 正在执行自定义更新命令...");
-            let output = tokio::time::timeout(
-                Duration::from_secs(300),
-                Command::new(&args[0])
-                    .args(&args[1..])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .map_err(|_| "自定义更新命令执行超时".to_string())?
-            .map_err(|e| format!("自定义更新命令启动失败: {e}"))?;
+            let mut child = Command::new(&args[0])
+                .args(&args[1..])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("自定义更新命令启动失败: {e}"))?;
 
-            let out_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let err_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if !output.status.success() {
+            async fn read_tail<R: tokio::io::AsyncRead + Unpin>(
+                mut reader: Option<R>,
+                max_bytes: usize,
+            ) -> Vec<u8> {
+                use tokio::io::AsyncReadExt;
+                let Some(mut r) = reader.take() else {
+                    return Vec::new();
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = r.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > max_bytes * 2 {
+                        let drop_n = buf.len() - max_bytes;
+                        buf.drain(..drop_n);
+                    }
+                }
+                if buf.len() > max_bytes {
+                    let drop_n = buf.len() - max_bytes;
+                    buf.drain(..drop_n);
+                }
+                buf
+            }
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let wait_res = tokio::time::timeout(Duration::from_secs(300), async {
+                let (status, out_buf, err_buf) = tokio::join!(
+                    child.wait(),
+                    read_tail(stdout, 16 * 1024),
+                    read_tail(stderr, 16 * 1024),
+                );
+                status.map(|s| (s, out_buf, err_buf))
+            })
+            .await;
+            let (status, out_buf, err_buf) = wait_res
+                .map_err(|_| "自定义更新命令执行超时".to_string())?
+                .map_err(|e| format!("自定义更新命令等待失败: {e}"))?;
+
+            let out_str = String::from_utf8_lossy(&out_buf).trim().to_string();
+            let err_str = String::from_utf8_lossy(&err_buf).trim().to_string();
+            if !status.success() {
                 let raw = if !err_str.is_empty() {
                     err_str
                 } else {
@@ -204,11 +241,20 @@ impl SelfUpdater {
         .chars()
         .take(12)
         .collect();
-        if tokio::fs::symlink_metadata(&run_file)
-            .await
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-        {
-            return Err("已有宿主机更新任务正在执行，请稍后再试".to_string());
+        if let Ok(meta) = tokio::fs::symlink_metadata(&run_file).await {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+                    .is_some_and(|age| age > Duration::from_secs(1380));
+                if stale {
+                    tracing::warn!("removing_stale_update_running_file");
+                    let _ = tokio::fs::remove_file(&run_file).await;
+                } else {
+                    return Err("已有宿主机更新任务正在执行，请稍后再试".to_string());
+                }
+            }
         }
         let _ = tokio::fs::remove_file(&status_file).await;
         self.syncer.sync_to_r2(&self.db).await;

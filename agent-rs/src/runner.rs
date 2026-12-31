@@ -356,16 +356,36 @@ impl AgentRunner {
 
         match result {
             Ok((chapters_payload, shard_page_urls)) => {
-                let finish_res = if let Some(sid) = shard_id.as_deref() {
-                    self.client
-                        .complete_shard(&task_id, sid, &lease_token, &shard_page_urls)
-                        .await
-                } else {
-                    self.client
-                        .complete_task(&task_id, &lease_token, &chapters_payload)
-                        .await
-                };
-                if let Err(err) = finish_res {
+                let mut last_err = None;
+                for attempt in 0..4u32 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                    }
+                    let finish_res = if let Some(sid) = shard_id.as_deref() {
+                        self.client
+                            .complete_shard(&task_id, sid, &lease_token, &shard_page_urls)
+                            .await
+                    } else {
+                        self.client
+                            .complete_task(&task_id, &lease_token, &chapters_payload)
+                            .await
+                    };
+                    match finish_res {
+                        Ok(()) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(err) => {
+                            let retryable = !matches!(err, AgentError::LeaseLost(_))
+                                && err.retryable();
+                            last_err = Some(err);
+                            if !retryable {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
                     let log = serde_json::json!({
                         "level": "WARNING",
                         "event": "complete_failed",
@@ -467,6 +487,13 @@ impl AgentRunner {
         let mut shard_page_urls: BTreeMap<u32, Vec<String>> = BTreeMap::new();
         let mut last_progress_at = Instant::now() - Duration::from_secs(10);
 
+        let min_ordinal = claimed
+            .task
+            .snapshot
+            .chapters
+            .iter()
+            .map(|c| c.ordinal)
+            .min();
         for (ch_idx, chapter) in claimed.chapters.iter().enumerate() {
             self.check_guards(cancel, lost)?;
 
@@ -497,7 +524,7 @@ impl AgentRunner {
                         "章节 {}/{total_chapters}: 正在获取分页信息",
                         chapter.ordinal
                     );
-                    let res = self
+                    let p_res = self
                         .client
                         .report_progress(
                             task_id,
@@ -507,10 +534,25 @@ impl AgentRunner {
                             Some("download"),
                             Some(&msg),
                         )
-                        .await?;
-                    if res.cancel_requested {
-                        cancel.store(true, Ordering::SeqCst);
-                        return Err(AgentError::Cancelled);
+                        .await;
+                    match p_res {
+                        Ok(r) if r.cancel_requested => {
+                            cancel.store(true, Ordering::SeqCst);
+                            return Err(AgentError::Cancelled);
+                        }
+                        Ok(_) => {}
+                        Err(AgentError::LeaseLost(e)) => return Err(AgentError::LeaseLost(e)),
+                        Err(e) if e.retryable() => {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({
+                                    "level": "WARNING",
+                                    "event": "report_progress_transient_error",
+                                    "error": e.to_string(),
+                                })
+                            );
+                        }
+                        Err(e) => return Err(e),
                     }
                     let fetched = provider.get_pages(&chapter.source_id).await?;
                     if fetched.is_empty() || fetched.len() > policy.max_chapter_pages {
@@ -564,7 +606,7 @@ impl AgentRunner {
                     pages.len()
                 )
             };
-            let res = self
+            match self
                 .client
                 .report_progress(
                     task_id,
@@ -574,10 +616,25 @@ impl AgentRunner {
                     Some("download"),
                     Some(&msg),
                 )
-                .await?;
-            if res.cancel_requested {
-                cancel.store(true, Ordering::SeqCst);
-                return Err(AgentError::Cancelled);
+                .await
+            {
+                Ok(r) if r.cancel_requested => {
+                    cancel.store(true, Ordering::SeqCst);
+                    return Err(AgentError::Cancelled);
+                }
+                Ok(_) => {}
+                Err(AgentError::LeaseLost(e)) => return Err(AgentError::LeaseLost(e)),
+                Err(e) if e.retryable() => {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "level": "WARNING",
+                            "event": "report_progress_transient_error",
+                            "error": e.to_string(),
+                        })
+                    );
+                }
+                Err(e) => return Err(e),
             }
 
             // Download chapter pages concurrently with bounded Semaphore
@@ -713,7 +770,7 @@ impl AgentRunner {
                         AgentError::job("BAD_IMAGE", format!("缺少图片 {}", page.number), false)
                     })?;
                     let is_first_image = if is_shard {
-                        chapter.ordinal == 1 && page.number == 1
+                        min_ordinal.unwrap_or(1) == chapter.ordinal && page.number == 1
                     } else {
                         ch_idx == 0 && page.number == 1
                     };
@@ -926,7 +983,7 @@ impl AgentRunner {
                 })?;
 
                 let is_first_image = if is_shard {
-                    chapter.ordinal == 1 && page.number == 1
+                    min_ordinal.unwrap_or(1) == chapter.ordinal && page.number == 1
                 } else {
                     ch_idx == 0 && page.number == 1
                 };
@@ -1009,7 +1066,7 @@ impl AgentRunner {
                             image_urls.extend(urls);
                         } else {
                             let page_token = if total_slices == 1 {
-                                page.number.to_string()
+                                format!("{:04}", page.number)
                             } else {
                                 format!("{:04}_{:02}", page.number, slice_idx + 1)
                             };
@@ -1076,7 +1133,7 @@ impl AgentRunner {
                             chapter.ordinal
                         )
                     };
-                    let res = self
+                    match self
                         .client
                         .report_progress(
                             task_id,
@@ -1086,10 +1143,25 @@ impl AgentRunner {
                             Some("upload"),
                             Some(&msg),
                         )
-                        .await?;
-                    if res.cancel_requested {
-                        cancel.store(true, Ordering::SeqCst);
-                        return Err(AgentError::Cancelled);
+                        .await
+                    {
+                        Ok(r) if r.cancel_requested => {
+                            cancel.store(true, Ordering::SeqCst);
+                            return Err(AgentError::Cancelled);
+                        }
+                        Ok(_) => {}
+                        Err(AgentError::LeaseLost(e)) => return Err(AgentError::LeaseLost(e)),
+                        Err(e) if e.retryable() => {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({
+                                    "level": "WARNING",
+                                    "event": "report_progress_transient_error",
+                                    "error": e.to_string(),
+                                })
+                            );
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             }

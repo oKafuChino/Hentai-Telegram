@@ -146,10 +146,12 @@ pub fn describe_task(task: &TaskRow, channel_id: &str) -> String {
         .as_ref()
         .or(task.assigned_node_id.as_ref())
     {
-        lines.push(format!("🖥 执行节点：{}", html_escape(node)));
+        let n_short: String = node.chars().take(64).collect();
+        lines.push(format!("🖥 执行节点：{}", html_escape(&n_short)));
     }
     if !task.progress.is_empty() {
-        lines.push(format!("⚡ 进度：{}", html_escape(&task.progress)));
+        let p_short: String = task.progress.chars().take(240).collect();
+        lines.push(format!("⚡ 进度：{}", html_escape(&p_short)));
     }
     if let Some(c_mid) = task.channel_message_id {
         if !channel_id.trim().is_empty() {
@@ -161,7 +163,8 @@ pub fn describe_task(task: &TaskRow, channel_id: &str) -> String {
         }
     }
     if let Some(ref err) = task.error {
-        lines.push(format!("⚠️ 提示：{}", html_escape(err)));
+        let e_short: String = ht_core::security::redact_secrets(err, &[], false, Some(240));
+        lines.push(format!("⚠️ 提示：{}", html_escape(&e_short)));
     }
     lines.push(String::new());
     lines.push(format!(

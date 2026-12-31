@@ -42,8 +42,17 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   const controller = new AbortController();
-  const timeoutMs =
-    init.method === "POST" || init.method === "PATCH" || init.method === "DELETE" ? 45000 : 25000;
+  const isLongOp =
+    path.includes("/scan") ||
+    path.includes("/backup") ||
+    path.includes("/restore") ||
+    path.includes("/probes") ||
+    init.method === "DELETE";
+  const timeoutMs = isLongOp
+    ? 90000
+    : init.method === "POST" || init.method === "PATCH"
+      ? 45000
+      : 25000;
   const timer = init.signal ? null : window.setTimeout(() => controller.abort(), timeoutMs);
   let resp: Response;
   try {

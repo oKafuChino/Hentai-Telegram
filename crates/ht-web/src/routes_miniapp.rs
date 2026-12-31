@@ -1838,9 +1838,17 @@ pub async fn sync_library_job(
         Err(e) => return json_err(e, StatusCode::BAD_REQUEST, "BAD_REQUEST"),
     };
 
-    let job = state
-        .jobs
-        .create("sync_library", sess.user_id, "正在准备同步漫画库...");
+    let Some(job) = state.jobs.try_create_exclusive(
+        "sync_library",
+        sess.user_id,
+        "正在准备同步漫画库...",
+    ) else {
+        return json_err(
+            "已有同步任务正在运行中，请稍候",
+            StatusCode::CONFLICT,
+            "CONFLICT",
+        );
+    };
     let jid = job.id.clone();
     let st = state.clone();
     let uid = sess.user_id;
@@ -1930,11 +1938,17 @@ pub async fn pull_cloud_job(
         }
     };
 
-    let job = state.jobs.create(
+    let Some(job) = state.jobs.try_create_exclusive(
         "pull_cloud",
         sess.user_id,
         "正在准备从云端拉取全部漫画文件...",
-    );
+    ) else {
+        return json_err(
+            "已有云端拉取任务正在运行中，请稍候",
+            StatusCode::CONFLICT,
+            "CONFLICT",
+        );
+    };
     let jid = job.id.clone();
     let st = state.clone();
     let uid = sess.user_id;
@@ -2161,11 +2175,17 @@ pub async fn delete_all(
             "CONFIRM_REQUIRED",
         );
     }
-    let job = state.jobs.create(
+    let Some(job) = state.jobs.try_create_exclusive(
         "delete_all",
         sess.user_id,
         "正在清理全部漫画、缓存、R2 对象、Telegraph 页面与频道消息...",
-    );
+    ) else {
+        return json_err(
+            "已有清空任务正在运行中，请稍候",
+            StatusCode::CONFLICT,
+            "CONFLICT",
+        );
+    };
     let jid = job.id.clone();
     let st = state.clone();
     let uid = sess.user_id;

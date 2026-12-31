@@ -33,38 +33,37 @@ pub(crate) fn reclaim_expired_leases_tx(db: &Connection, now: f64) -> Result<usi
         .map_err(db_err)?;
     drop(stmt);
 
-    if expired.is_empty() {
-        return Ok(0);
-    }
-    let mut affected = BTreeSet::new();
-    for (tid, nid, cancel_req) in &expired {
-        if let Some(n) = nid {
-            affected.insert(n.clone());
+    if !expired.is_empty() {
+        let mut affected = BTreeSet::new();
+        for (tid, nid, cancel_req) in &expired {
+            if let Some(n) = nid {
+                affected.insert(n.clone());
+            }
+            if *cancel_req {
+                db.execute(
+                    "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', \
+                     error='任务已取消（节点租约超时）', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    params![now, tid],
+                )
+                .map_err(db_err)?;
+            } else {
+                db.execute(
+                    "UPDATE tasks SET \
+                     attempts = attempts + 1, \
+                     status = CASE WHEN attempts + 1 >= 5 THEN 'FAILED' ELSE 'QUEUED' END, \
+                     phase = CASE WHEN attempts + 1 >= 5 THEN phase ELSE 'queued' END, \
+                     error_code = CASE WHEN attempts + 1 >= 5 THEN 'LEASE_TIMEOUT' ELSE error_code END, \
+                     error = CASE WHEN attempts + 1 >= 5 THEN '节点租约多次超时，任务已失败' ELSE error END, \
+                     progress = CASE WHEN attempts + 1 >= 5 THEN '节点租约多次超时，任务失败' ELSE '节点租约超时，已重新排队' END, \
+                     assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
+                    params![now, tid],
+                )
+                .map_err(db_err)?;
+            }
         }
-        if *cancel_req {
-            db.execute(
-                "UPDATE tasks SET status='CANCELLED', error_code='CANCELLED', \
-                 error='任务已取消（节点租约超时）', assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
-                params![now, tid],
-            )
-            .map_err(db_err)?;
-        } else {
-            db.execute(
-                "UPDATE tasks SET \
-                 attempts = attempts + 1, \
-                 status = CASE WHEN attempts + 1 >= 5 THEN 'FAILED' ELSE 'QUEUED' END, \
-                 phase = CASE WHEN attempts + 1 >= 5 THEN phase ELSE 'queued' END, \
-                 error_code = CASE WHEN attempts + 1 >= 5 THEN 'LEASE_TIMEOUT' ELSE error_code END, \
-                 error = CASE WHEN attempts + 1 >= 5 THEN '节点租约多次超时，任务已失败' ELSE error END, \
-                 progress = CASE WHEN attempts + 1 >= 5 THEN '节点租约多次超时，任务失败' ELSE '节点租约超时，已重新排队' END, \
-                 assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
-                params![now, tid],
-            )
-            .map_err(db_err)?;
+        for nid in affected {
+            refresh_node_active_count_tx(db, &nid, now)?;
         }
-    }
-    for nid in affected {
-        refresh_node_active_count_tx(db, &nid, now)?;
     }
     let shard_reclaimed = crate::shards::reclaim_expired_shards_tx(db, now)?;
     Ok(expired.len() + shard_reclaimed)

@@ -2,6 +2,7 @@
 # Executed on the host by systemd when data/app/update.request appears.
 set -Eeuo pipefail
 
+main() {
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd -- "$REPO_DIR"
 
@@ -128,6 +129,10 @@ finally:
         os.close(fd)
 
 if os.path.isdir(run_path) and not os.path.islink(run_path):
+    try:
+        os.unlink(req_path)
+    except OSError:
+        pass
     print("dir_conflict")
     raise SystemExit(1)
 
@@ -198,3 +203,6 @@ else
     write_status 0 0 "$prefix" ""
   fi
 fi
+}
+
+main "$@"

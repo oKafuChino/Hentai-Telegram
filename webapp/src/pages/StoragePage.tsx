@@ -72,6 +72,9 @@ export function StoragePage({
   const syncPollRef = useRef<number | null>(null);
   const pullPollRef = useRef<number | null>(null);
   const storageReqIdRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const startingSyncRef = useRef(false);
+  const startingPullRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -89,14 +92,17 @@ export function StoragePage({
     };
   }, []);
 
-  const loadStorage = async (silent = false) => {
+  const loadStorage = async (silent = false, forceResetDraft = false) => {
     const reqId = ++storageReqIdRef.current;
     if (!silent) setLoading(true);
     try {
       const res = await api.getStorage();
       if (!mountedRef.current || reqId !== storageReqIdRef.current) return;
       setStatus(res);
-      setDraft({ ...res.config });
+      if (forceResetDraft || !dirtyRef.current) {
+        setDraft({ ...res.config });
+        dirtyRef.current = false;
+      }
     } catch (err) {
       if (mountedRef.current && reqId === storageReqIdRef.current && !silent) {
         onToast(err instanceof Error ? err.message : "加载存储信息失败");
@@ -118,6 +124,7 @@ export function StoragePage({
       const res = await api.updateStorage(draft);
       setStatus(res);
       setDraft({ ...res.config });
+      dirtyRef.current = false;
       hapticNotify("success");
       onToast(
         res.effective_backup
@@ -162,6 +169,8 @@ export function StoragePage({
   };
 
   const handleOneClickSync = async () => {
+    if (startingSyncRef.current || syncJob?.status === "RUNNING") return;
+    startingSyncRef.current = true;
     hapticLight();
     try {
       const job = await api.syncLibrary({
@@ -215,10 +224,14 @@ export function StoragePage({
     } catch (err) {
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "启动同步失败");
+    } finally {
+      startingSyncRef.current = false;
     }
   };
 
   const handlePullAllFromCloud = async () => {
+    if (startingPullRef.current || pullJob?.status === "RUNNING") return;
+    startingPullRef.current = true;
     hapticLight();
     try {
       const job = await api.pullAllFromCloud({
@@ -273,22 +286,30 @@ export function StoragePage({
     } catch (err) {
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "启动拉取失败");
+    } finally {
+      startingPullRef.current = false;
     }
   };
 
   const handleQuickBackup = async () => {
+    if (backingUp) return;
     hapticLight();
     setBackingUp(true);
     try {
       const res = await api.backupR2();
-      hapticNotify("success");
       const summary =
         Array.isArray(res.results) && res.results.length > 0
           ? res.results
               .map((r) => `${r.target === "cloud" ? "云端" : "本地"}${r.ok ? "✓" : "✗"}`)
               .join(" / ")
           : res.key;
-      onToast(`元数据备份完成：${res.manga_count} 本（${summary}）`);
+      if (res.ok === false) {
+        hapticNotify("error");
+        onToast(`元数据备份失败（${summary}）`);
+      } else {
+        hapticNotify("success");
+        onToast(`元数据备份完成：${res.manga_count} 本（${summary}）`);
+      }
       loadStorage(true);
     } catch (err) {
       hapticNotify("error");
@@ -738,7 +759,7 @@ export function StoragePage({
           <h2 class="card-title">多库共用与主备策略</h2>
           <button
             class="btn btn-sm"
-            onClick={() => loadStorage()}
+            onClick={() => loadStorage(false, true)}
           >
             刷新
           </button>
@@ -758,6 +779,7 @@ export function StoragePage({
                 checked={draft.local_enabled}
                 disabled={!status.local_available || (!draft.cloud_enabled && draft.local_enabled)}
                 onChange={(e) => {
+                  dirtyRef.current = true;
                   const checked = (e.target as HTMLInputElement).checked;
                   setDraft((prev) => {
                     if (!prev) return prev;
@@ -804,6 +826,7 @@ export function StoragePage({
                 checked={draft.cloud_enabled}
                 disabled={!status.cloud_available || (!draft.local_enabled && draft.cloud_enabled)}
                 onChange={(e) => {
+                  dirtyRef.current = true;
                   const checked = (e.target as HTMLInputElement).checked;
                   setDraft((prev) => {
                     if (!prev) return prev;
@@ -843,7 +866,10 @@ export function StoragePage({
                 type="button"
                 class={draft.primary === "local" ? "active" : ""}
                 disabled={!draft.local_enabled}
-                onClick={() => setDraft((prev) => (prev ? { ...prev, primary: "local" } : prev))}
+                onClick={() => {
+                  dirtyRef.current = true;
+                  setDraft((prev) => (prev ? { ...prev, primary: "local" } : prev));
+                }}
               >
                 本地存储
               </button>
@@ -851,7 +877,10 @@ export function StoragePage({
                 type="button"
                 class={draft.primary === "cloud" ? "active" : ""}
                 disabled={!draft.cloud_enabled || !status.cloud_available}
-                onClick={() => setDraft((prev) => (prev ? { ...prev, primary: "cloud" } : prev))}
+                onClick={() => {
+                  dirtyRef.current = true;
+                  setDraft((prev) => (prev ? { ...prev, primary: "cloud" } : prev));
+                }}
               >
                 云端对象存储
               </button>
@@ -868,11 +897,12 @@ export function StoragePage({
             <input
               type="checkbox"
               checked={draft.backup_enabled}
-              onChange={(e) =>
+              onChange={(e) => {
+                dirtyRef.current = true;
                 setDraft((prev) =>
                   prev ? { ...prev, backup_enabled: (e.target as HTMLInputElement).checked } : prev,
-                )
-              }
+                );
+              }}
             />
           </label>
           <label class="switch-row">
@@ -883,11 +913,12 @@ export function StoragePage({
             <input
               type="checkbox"
               checked={draft.backup_media}
-              onChange={(e) =>
+              onChange={(e) => {
+                dirtyRef.current = true;
                 setDraft((prev) =>
                   prev ? { ...prev, backup_media: (e.target as HTMLInputElement).checked } : prev,
-                )
-              }
+                );
+              }}
             />
           </label>
         </div>

@@ -115,4 +115,39 @@ impl JobTracker {
             .get(job_id)
             .cloned()
     }
+
+    pub fn try_create_exclusive(&self, kind: &str, user_id: i64, progress: &str) -> Option<AdminJob> {
+        let now = unix_now();
+        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if st.jobs.values().any(|j| j.kind == kind && j.status == "RUNNING") {
+            return None;
+        }
+        let job = AdminJob {
+            id: Uuid::new_v4().simple().to_string(),
+            kind: kind.to_string(),
+            user_id,
+            status: "RUNNING".to_string(),
+            progress: progress.chars().take(300).collect(),
+            result: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        st.jobs.insert(job.id.clone(), job.clone());
+        st.order.push_back(job.id.clone());
+        while st.jobs.len() > self.max_jobs {
+            let Some(remove_idx) = st.order.iter().position(|id| {
+                st.jobs
+                    .get(id)
+                    .map(|j| j.status != "RUNNING")
+                    .unwrap_or(true)
+            }) else {
+                break;
+            };
+            if let Some(removed) = st.order.remove(remove_idx) {
+                st.jobs.remove(&removed);
+            }
+        }
+        Some(job)
+    }
 }

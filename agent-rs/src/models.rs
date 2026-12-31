@@ -119,6 +119,8 @@ pub struct ApiEnvelope<T> {
     #[serde(default = "default_none")]
     pub data: Option<T>,
     #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 

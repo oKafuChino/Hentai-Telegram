@@ -5,6 +5,25 @@ use serde_json::{json, Value};
 use std::fmt;
 use std::time::Duration;
 
+const MAX_TG_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TG_UPLOAD_RESPONSE_BYTES: usize = 256 * 1024;
+
+async fn read_bytes_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!("response body exceeds limit ({max_bytes} bytes)"));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(b) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if out.len().saturating_add(b.len()) > max_bytes {
+            return Err(format!("response body exceeds limit ({max_bytes} bytes)"));
+        }
+        out.extend_from_slice(&b);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct TgError {
     pub code: i64,
@@ -33,7 +52,10 @@ impl TgError {
 
     pub fn is_cant_edit(&self) -> bool {
         let low = self.description.to_ascii_lowercase();
-        low.contains("message can't be edited") || low.contains("chat not found")
+        low.contains("message can't be edited")
+            || low.contains("chat not found")
+            || low.contains("message is too long")
+            || low.contains("can't parse entities")
     }
 }
 
@@ -176,6 +198,7 @@ pub struct BotCommandDef {
 pub struct TgClient {
     http: Client,
     base_url: String,
+    token: String,
 }
 
 impl TgClient {
@@ -186,9 +209,20 @@ impl TgClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
+        let trimmed = token.trim().to_string();
         Self {
             http,
-            base_url: format!("https://api.telegram.org/bot{}", token.trim()),
+            base_url: format!("https://api.telegram.org/bot{trimmed}"),
+            token: trimmed,
+        }
+    }
+
+    fn redact(&self, s: &str) -> String {
+        let out = s.replace(&self.base_url, "[TELEGRAM_API]");
+        if self.token.len() >= 8 {
+            out.replace(&self.token, "[REDACTED]")
+        } else {
+            out
         }
     }
 
@@ -207,29 +241,36 @@ impl TgClient {
             .await
             .map_err(|e| TgError {
                 code: -1,
-                description: e
-                    .without_url()
-                    .to_string()
-                    .replace(&self.base_url, "[TELEGRAM_API]"),
+                description: self.redact(&e.without_url().to_string()),
                 retry_after: None,
             })?;
-        let env: Value = resp.json().await.map_err(|e| TgError {
-            code: -1,
+        let http_status = resp.status();
+        let raw = read_bytes_bounded(resp, MAX_TG_RESPONSE_BYTES)
+            .await
+            .map_err(|e| TgError {
+                code: http_status.as_u16() as i64,
+                description: self.redact(&e),
+                retry_after: None,
+            })?;
+        let env: Value = serde_json::from_slice(&raw).map_err(|e| TgError {
+            code: http_status.as_u16() as i64,
             description: format!(
-                "invalid json response: {}",
-                e.without_url()
-                    .to_string()
-                    .replace(&self.base_url, "[TELEGRAM_API]")
+                "invalid json response (HTTP {}): {}",
+                http_status.as_u16(),
+                self.redact(&e.to_string())
             ),
             retry_after: None,
         })?;
         if !env.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let code = env.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1);
-            let desc = env
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error")
-                .to_string();
+            let code = env
+                .get("error_code")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(http_status.as_u16() as i64);
+            let desc = self.redact(
+                env.get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error"),
+            );
             let retry_after = env
                 .get("parameters")
                 .and_then(|p| p.get("retry_after"))
@@ -243,7 +284,7 @@ impl TgClient {
         let result = env.get("result").cloned().unwrap_or(Value::Null);
         serde_json::from_value(result).map_err(|e| TgError {
             code: -1,
-            description: format!("failed to decode result: {e}"),
+            description: format!("failed to decode result: {}", self.redact(&e.to_string())),
             retry_after: None,
         })
     }
@@ -359,28 +400,37 @@ impl TgClient {
             .await
             .map_err(|e| TgError {
                 code: -1,
-                description: e
-                    .without_url()
-                    .to_string()
-                    .replace(&self.base_url, "[TELEGRAM_API]"),
+                description: self.redact(&e.without_url().to_string()),
                 retry_after: None,
             })?;
-        let env: Value = resp.json().await.map_err(|e| TgError {
-            code: -1,
-            description: e
-                .without_url()
-                .to_string()
-                .replace(&self.base_url, "[TELEGRAM_API]"),
+        let http_status = resp.status();
+        let raw = read_bytes_bounded(resp, MAX_TG_UPLOAD_RESPONSE_BYTES)
+            .await
+            .map_err(|e| TgError {
+                code: http_status.as_u16() as i64,
+                description: self.redact(&e),
+                retry_after: None,
+            })?;
+        let env: Value = serde_json::from_slice(&raw).map_err(|e| TgError {
+            code: http_status.as_u16() as i64,
+            description: format!(
+                "invalid json response (HTTP {}): {}",
+                http_status.as_u16(),
+                self.redact(&e.to_string())
+            ),
             retry_after: None,
         })?;
         if !env.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             return Err(TgError {
-                code: env.get("error_code").and_then(|v| v.as_i64()).unwrap_or(-1),
-                description: env
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("sendDocument failed")
-                    .to_string(),
+                code: env
+                    .get("error_code")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(http_status.as_u16() as i64),
+                description: self.redact(
+                    env.get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("sendDocument failed"),
+                ),
                 retry_after: env
                     .get("parameters")
                     .and_then(|p| p.get("retry_after"))
@@ -389,7 +439,7 @@ impl TgClient {
         }
         serde_json::from_value(env["result"].clone()).map_err(|e| TgError {
             code: -1,
-            description: e.to_string(),
+            description: self.redact(&e.to_string()),
             retry_after: None,
         })
     }

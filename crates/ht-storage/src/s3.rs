@@ -190,6 +190,7 @@ impl S3Client {
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
 
@@ -333,6 +334,7 @@ impl S3Client {
         }
         let identity = self.credentials().into();
         let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = aws_sigv4::http_request::PercentEncodingMode::Single;
         settings.payload_checksum_kind = aws_sigv4::http_request::PayloadChecksumKind::XAmzSha256;
         let params = v4::SigningParams::builder()
             .identity(&identity)
@@ -362,10 +364,11 @@ impl S3Client {
             .body(())
             .map_err(|e| JobError::job("S3_SIGN", format!("构建 HTTP 头失败: {e}"), false))?;
         for (k, v) in headers {
-            req.headers_mut().insert(
-                http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                http::HeaderValue::from_str(v).unwrap(),
-            );
+            let name = http::header::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| JobError::job("S3_SIGN", format!("无效请求头名称 {k}: {e}"), false))?;
+            let val = http::HeaderValue::from_str(v)
+                .map_err(|e| JobError::job("S3_SIGN", format!("无效请求头值 {k}: {e}"), false))?;
+            req.headers_mut().insert(name, val);
         }
         instructions.apply_to_request_http1x(&mut req);
         Ok(req.into_parts().0.headers)
@@ -699,6 +702,7 @@ impl S3Client {
 
         let identity = self.credentials().into();
         let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = aws_sigv4::http_request::PercentEncodingMode::Single;
         settings.signature_location = SignatureLocation::QueryParams;
         settings.expires_in = Some(Duration::from_secs(ttl));
         settings.payload_checksum_kind = aws_sigv4::http_request::PayloadChecksumKind::NoHeader;
@@ -846,14 +850,17 @@ impl S3Client {
         let resp_xml = read_text_bounded(resp, MAX_XML_BODY_BYTES, false)
             .await
             .unwrap_or_default();
-        if resp_xml.contains("<Error>") {
+        let (deleted, errors) = count_delete_result_tags(&resp_xml);
+        if errors > 0 {
             warn!(
                 bucket = %self.bucket_name,
                 requested = keys.len(),
+                deleted = deleted,
+                errors = errors,
                 "s3_delete_batch_partial_errors"
             );
         }
-        Ok(count_deleted_tags(&resp_xml))
+        Ok(deleted)
     }
 }
 
@@ -971,19 +978,24 @@ pub(crate) fn parse_list_objects_with_size_xml(
     Ok((entries, next))
 }
 
-fn count_deleted_tags(xml: &str) -> usize {
+fn count_delete_result_tags(xml: &str) -> (usize, usize) {
     let mut reader = Reader::from_str(xml);
-    let mut count = 0usize;
+    let mut deleted = 0usize;
+    let mut errors = 0usize;
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == b"Deleted" => count += 1,
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                b"Deleted" => deleted += 1,
+                b"Error" => errors += 1,
+                _ => {}
+            },
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
     }
-    count
+    (deleted, errors)
 }
 
 #[cfg(test)]

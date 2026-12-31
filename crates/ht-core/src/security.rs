@@ -211,6 +211,7 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let oct = v4.octets();
+            let is_this_network = oct[0] == 0;
             let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
             let is_bench = oct[0] == 198 && (oct[1] & 0xFE) == 18;
             let is_doc = (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
@@ -223,6 +224,7 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_unspecified()
+                || is_this_network
                 || is_cgnat
                 || is_bench
                 || is_doc
@@ -235,13 +237,33 @@ pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
             let seg = v6.segments();
             let is_ula = (seg[0] & 0xFE00) == 0xFC00;
             let is_link_local = (seg[0] & 0xFFC0) == 0xFE80;
+            let is_site_local = (seg[0] & 0xFFC0) == 0xFEC0;
             let is_doc = seg[0] == 0x2001 && seg[1] == 0x0DB8;
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            let is_6to4 = seg[0] == 0x2002;
+            let is_nat64_well_known = seg[0] == 0x0064
+                && seg[1] == 0xFF9B
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0;
+            let is_nat64_local = seg[0] == 0x0064 && seg[1] == 0xFF9B && seg[2] == 0x0001;
+            let is_discard = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
+            let is_ipv4_compat =
+                seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0;
             !(v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unspecified()
                 || is_ula
                 || is_link_local
-                || is_doc)
+                || is_site_local
+                || is_doc
+                || is_teredo
+                || is_6to4
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_discard
+                || is_ipv4_compat)
         }
     }
 }

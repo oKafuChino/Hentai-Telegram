@@ -130,11 +130,19 @@ pub fn parse_gallery_html(html: &str) -> ParsedGalleryPage {
         }
     }
 
-    // Collect /s/... links inside the gallery HTML
-    let search_slice = if let Some(idx) = html.find("id=\"gdt\"") {
-        &html[idx..]
-    } else if let Some(idx) = html.find("id='gdt'") {
-        &html[idx..]
+    // Collect /s/... links strictly inside the #gdt gallery container (stop before comments/footer).
+    let search_slice = if let Some(idx) = html
+        .find("id=\"gdt\"")
+        .or_else(|| html.find("id='gdt'"))
+    {
+        let tail = &html[idx..];
+        let end = tail
+            .find("id=\"cdiv\"")
+            .or_else(|| tail.find("id='cdiv'"))
+            .or_else(|| tail.find("class=\"gtb\""))
+            .or_else(|| tail.find("class='gtb'"))
+            .unwrap_or(tail.len());
+        &tail[..end]
     } else {
         html
     };

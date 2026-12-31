@@ -423,7 +423,19 @@ impl NHentaiProvider {
             };
             let status = resp.status().as_u16();
             if status == 429 {
-                return Err(JobError::job("RATE_LIMIT", "nHentai 图片请求被限流", true));
+                let delay = resp
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|d| d.min(86400) as f64)
+                    .unwrap_or(0.0);
+                return Err(JobError::job_delay(
+                    "RATE_LIMIT",
+                    "nHentai 图片请求被限流",
+                    true,
+                    delay,
+                ));
             }
             if status >= 500 {
                 last_err = JobError::job("SERVER_ERROR", "nHentai 图片服务暂时不可用", true);

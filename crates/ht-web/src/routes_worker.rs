@@ -780,6 +780,19 @@ pub async fn presign_upload(
                 )
             }
         };
+        let mut parts = page_token.split('_');
+        let base_page = parts.next().and_then(|s| s.parse::<i64>().ok());
+        let slice_idx = parts.next().and_then(|s| s.parse::<u32>().ok());
+        if parts.next().is_some()
+            || !base_page.is_some_and(|p| p >= 1 && p <= state.settings.max_chapter_pages as i64)
+            || (page_token.contains('_') && !slice_idx.is_some_and(|s| (1..=64).contains(&s)))
+        {
+            return json_err(
+                "预签名参数无效: page_token 超出有效范围",
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            );
+        }
         if let Some(ref shard) = shard_opt {
             if ordinal != shard.chapter_ordinal {
                 return json_err(
@@ -788,10 +801,6 @@ pub async fn presign_upload(
                     "BAD_REQUEST",
                 );
             }
-            let base_page = page_token
-                .split('_')
-                .next()
-                .and_then(|s| s.parse::<i64>().ok());
             match base_page {
                 Some(p) if p >= shard.start_page && p <= shard.end_page => {}
                 _ => {
@@ -872,6 +881,14 @@ pub async fn upload_raw_page(
     {
         return json_err(
             "宿主机未启用 WORKER_COMPRESS_ON_MASTER 卸载压缩",
+            StatusCode::FORBIDDEN,
+            "OFFLOAD_DISABLED",
+        );
+    }
+
+    if node.compress_enabled == Some(false) {
+        return json_err(
+            "该节点已配置为由宿主机压缩，禁止直接上传压缩图",
             StatusCode::FORBIDDEN,
             "OFFLOAD_DISABLED",
         );
@@ -1078,7 +1095,18 @@ pub async fn upload_raw_page(
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
     let read_res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while let Some(chunk_res) = stream.next().await {
+        while let Some(chunk_res) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            stream.next(),
+        )
+        .await
+        .map_err(|_| {
+            (
+                "读取节点上传图片数据空闲超时".to_string(),
+                StatusCode::REQUEST_TIMEOUT,
+                "TIMEOUT",
+            )
+        })? {
             let chunk = chunk_res.map_err(|e| {
                 (
                     format!("读取节点上传图片流失败: {e}"),
@@ -1311,6 +1339,14 @@ pub async fn upload_compressed_page(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if node.compress_enabled == Some(false) {
+        return json_err(
+            "该节点已配置为由宿主机压缩，禁止直接上传压缩图",
+            StatusCode::FORBIDDEN,
+            "OFFLOAD_DISABLED",
+        );
+    }
+
     let lease_token = headers
         .get("x-lease-token")
         .and_then(|v| v.to_str().ok())
@@ -1525,7 +1561,18 @@ pub async fn upload_compressed_page(
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
     let read_res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while let Some(chunk_res) = stream.next().await {
+        while let Some(chunk_res) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            stream.next(),
+        )
+        .await
+        .map_err(|_| {
+            (
+                "读取节点上传图片数据空闲超时".to_string(),
+                StatusCode::REQUEST_TIMEOUT,
+                "TIMEOUT",
+            )
+        })? {
             let chunk = chunk_res.map_err(|e| {
                 (
                     format!("读取节点上传压缩图流失败: {e}"),
@@ -1576,46 +1623,10 @@ pub async fn upload_compressed_page(
     drop(file);
     drop(io_permit);
 
-    let master_compress_limit = state
-        .db
-        .get_node("local")
-        .ok()
-        .flatten()
-        .and_then(|n| n.compress_threads)
-        .unwrap_or(state.settings.worker_compress_concurrency as i64)
-        .clamp(1, 16) as usize;
-    let permit = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        state
-            .raw_upload_limiter
-            .clone()
-            .acquire_limit(master_compress_limit),
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::TOO_MANY_REQUESTS)
-                .header(header::RETRY_AFTER, "3")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::to_string(&json!({
-                        "ok": false,
-                        "code": "BUSY",
-                        "error": "宿主机图片校验队列繁忙，请稍后重试"
-                    }))
-                    .unwrap_or_default(),
-                ))
-                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
-        }
-    };
-
     let max_pixels = state.settings.max_pixels;
     let dir_for_check = job_dir.clone();
     let stem_for_check = stem.clone();
     let (img_path, ext, _cleanup) = match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let guard = cleanup;
         let ext = detect_image_ext(&part_path, max_bytes, max_pixels)?;
         let final_path = dir_for_check.join(format!("{stem_for_check}{ext}"));

@@ -35,11 +35,14 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
   const [savingEdit, setSavingEdit] = useState(false);
 
   const [activeJob, setActiveJob] = useState<AdminJob | null>(null);
+  const [startingRepublish, setStartingRepublish] = useState(false);
+  const [redownloading, setRedownloading] = useState(false);
   const [confirmDeleteOne, setConfirmDeleteOne] = useState<MangaDetailPayload | null>(null);
   const [deletingOne, setDeletingOne] = useState(false);
 
   const [showDangerZone, setShowDangerZone] = useState(false);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [startingDeleteAll, setStartingDeleteAll] = useState(false);
   const [deleteAllJob, setDeleteAllJob] = useState<AdminJob | null>(null);
   const listReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
@@ -144,6 +147,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
   ) => {
     if (timerRef.current !== null) window.clearInterval(timerRef.current);
     onUpdate(job);
+    let pollErrs = 0;
     timerRef.current = window.setInterval(async () => {
       if (!mountedRef.current || (expectedKey && currentDetailKeyRef.current !== expectedKey)) {
         if (timerRef.current !== null) {
@@ -154,6 +158,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       }
       try {
         const latest = await api.getJob(job.id);
+        pollErrs = 0;
         if (!mountedRef.current || (expectedKey && currentDetailKeyRef.current !== expectedKey)) {
           if (timerRef.current !== null) {
             window.clearInterval(timerRef.current);
@@ -170,9 +175,16 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
           onDone(latest);
         }
       } catch {
-        if (timerRef.current !== null) {
-          window.clearInterval(timerRef.current);
-          timerRef.current = null;
+        pollErrs += 1;
+        if (pollErrs >= 3) {
+          if (timerRef.current !== null) {
+            window.clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
+          if (mountedRef.current) {
+            onUpdate({ ...job, status: "FAILED", error: "进度轮询中断，请刷新查看结果" });
+            onToast("进度轮询中断，请稍后刷新查看");
+          }
         }
       }
     }, 1500);
@@ -206,11 +218,12 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
   };
 
   const handleRepublish = async () => {
-    if (!detail) return;
+    if (!detail || startingRepublish || activeJob?.status === "RUNNING") return;
     const targetSource = detail.source;
     const targetId = detail.source_id;
     const targetKey = `${targetSource}:${targetId}`;
     hapticLight();
+    setStartingRepublish(true);
     try {
       const job = await api.republishManga(targetSource, targetId);
       pollJob(
@@ -238,15 +251,18 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : "启动重发任务失败");
+    } finally {
+      if (mountedRef.current) setStartingRepublish(false);
     }
   };
 
   const handleRedownload = async () => {
-    if (!detail) return;
+    if (!detail || redownloading) return;
     const targetSource = detail.source;
     const targetId = detail.source_id;
     const expectedKey = `${targetSource}:${targetId}`;
     hapticLight();
+    setRedownloading(true);
     try {
       await api.redownloadManga(targetSource, targetId);
       if (!mountedRef.current) return;
@@ -261,6 +277,8 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "重下失败");
+    } finally {
+      if (mountedRef.current) setRedownloading(false);
     }
   };
 
@@ -306,6 +324,8 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
   };
 
   const handleDeleteAll = async (phrase: string) => {
+    if (startingDeleteAll || deleteAllJob?.status === "RUNNING") return;
+    setStartingDeleteAll(true);
     try {
       const job = await api.deleteAll(phrase);
       setConfirmDeleteAll(false);
@@ -324,6 +344,8 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
     } catch (err) {
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "清空操作失败");
+    } finally {
+      if (mountedRef.current) setStartingDeleteAll(false);
     }
   };
 
@@ -762,6 +784,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
           message="此操作将删除数据库中的所有漫画、缓存、R2 对象、Telegraph 页面及频道消息，且无法恢复！"
           confirmText="确认全部清空"
           danger
+          busy={startingDeleteAll}
           requiredPhrase="DELETE ALL"
           onConfirm={handleDeleteAll}
           onCancel={() => setConfirmDeleteAll(false)}

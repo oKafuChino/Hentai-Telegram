@@ -764,7 +764,7 @@ impl MultiStorage {
         let to_upload: Vec<(String, u64)> = if push_to_cloud {
             local_map
                 .iter()
-                .filter(|(k, _)| !cloud_map.contains_key(*k))
+                .filter(|(k, sz)| cloud_map.get(*k).map(|(_, cs)| cs) != Some(*sz))
                 .map(|(k, s)| (k.clone(), *s))
                 .collect()
         } else {
@@ -773,7 +773,7 @@ impl MultiStorage {
         let to_download: Vec<(String, String, u64)> = if pull_to_local {
             cloud_map
                 .iter()
-                .filter(|(k, _)| !local_map.contains_key(*k))
+                .filter(|(k, (_, cs))| local_map.get(*k) != Some(cs))
                 .map(|(k, (full_key, s))| (k.clone(), full_key.clone(), *s))
                 .collect()
         } else {
@@ -895,40 +895,40 @@ impl MultiStorage {
         if include_backup {
             on_progress("正在检查并拉取云端漫画库元数据备份 (library.json)...");
             match s3.download_bytes(&bak_key, MAX_BACKUP_BYTES).await {
-                Ok(Some(bytes)) => {
-                    match local.upload_json_bytes(&bytes).await {
-                        Ok(_) => {
-                            let sz = bytes.len() as u64;
-                            res.backup_pulled = true;
-                            res.backup_size_bytes = Some(sz);
-                            res.bytes_transferred += sz;
+                Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(parsed) if parsed.is_object() => {
+                        match local.upload_json_bytes(&bytes).await {
+                            Ok(_) => {
+                                let sz = bytes.len() as u64;
+                                res.backup_pulled = true;
+                                res.backup_size_bytes = Some(sz);
+                                res.bytes_transferred += sz;
+                            }
+                            Err(e) => {
+                                res.failed_count += 1;
+                                push_error_sample(
+                                    &mut res.errors,
+                                    format!("保存云端元数据备份到本地失败: {e}"),
+                                );
+                            }
                         }
-                        Err(e) => {
-                            res.failed_count += 1;
-                            push_error_sample(
-                                &mut res.errors,
-                                format!("保存云端元数据备份到本地失败: {e}"),
-                            );
-                        }
+                        backup_payload = Some(parsed);
                     }
-                    if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
-                        if parsed.is_object() {
-                            backup_payload = Some(parsed);
-                        } else {
-                            res.failed_count += 1;
-                            push_error_sample(
-                                &mut res.errors,
-                                "云端元数据备份根节点必须是 JSON 对象".to_string(),
-                            );
-                        }
-                    } else {
+                    Ok(_) => {
                         res.failed_count += 1;
                         push_error_sample(
                             &mut res.errors,
-                            "云端元数据备份 JSON 格式无效".to_string(),
+                            "云端元数据备份根节点必须是 JSON 对象".to_string(),
                         );
                     }
-                }
+                    Err(_) => {
+                        res.failed_count += 1;
+                        push_error_sample(
+                            &mut res.errors,
+                            "云端元数据备份 JSON 格式无效（已保留原有本地备份）".to_string(),
+                        );
+                    }
+                },
                 Ok(None) => {
                     // No cloud backup file present; still proceed to pull media files.
                 }

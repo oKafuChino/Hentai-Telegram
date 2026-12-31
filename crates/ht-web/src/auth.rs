@@ -9,7 +9,9 @@ use ht_core::security::unix_now;
 use ht_db::NodeRow;
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
+use sha2::Digest;
 use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -257,6 +259,22 @@ pub async fn worker_auth_middleware(
             "UNAUTHORIZED",
         );
     }
+    let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    static NEG_CACHE: OnceLock<Mutex<HashMap<[u8; 32], f64>>> = OnceLock::new();
+    let cache = NEG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = unix_now();
+    if cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token_hash)
+        .is_some_and(|exp| *exp > now)
+    {
+        return json_err(
+            "Worker Token 无效",
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+        );
+    }
     let db = state.db.clone();
     let token_check = token.clone();
     let node: Option<NodeRow> =
@@ -275,6 +293,14 @@ pub async fn worker_auth_middleware(
             }
         };
     let Some(node) = node else {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 4096 {
+            map.retain(|_, exp| *exp > now);
+            if map.len() >= 4096 {
+                map.clear();
+            }
+        }
+        map.insert(token_hash, now + 5.0);
         return json_err(
             "Worker Token 无效",
             StatusCode::UNAUTHORIZED,

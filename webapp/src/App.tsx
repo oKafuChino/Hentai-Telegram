@@ -80,7 +80,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!me) return;
+    if (!me || tab === "overview") return;
     let cancelled = false;
     const pollActive = async () => {
       if (document.visibilityState !== "visible") return;
@@ -99,7 +99,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [me]);
+  }, [me, tab]);
 
   const handleSelectTab = (next: TabKey) => {
     if (next !== tab) {

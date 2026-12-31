@@ -69,8 +69,8 @@ pub(crate) fn refresh_node_active_count_tx(
         .map_err(db_err)?;
     let cnt = task_cnt + shard_cnt;
     db.execute(
-        "UPDATE nodes SET active_tasks=?, updated_at=? WHERE id=?",
-        params![cnt, now, node_id],
+        "UPDATE nodes SET active_tasks=?, updated_at=? WHERE id=? AND active_tasks != ?",
+        params![cnt, now, node_id, cnt],
     )
     .map_err(db_err)?;
     Ok(cnt)

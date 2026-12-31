@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run from the project directory: bash update.sh
 set -Eeuo pipefail
+
+main() {
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 trap 'echo "更新未完成（行 $LINENO）。配置和数据未删除；请检查错误后重新运行。" >&2' ERR
 [[ $(uname -s) == Linux ]] || { echo '仅支持 Linux VPS。' >&2; exit 1; }
@@ -72,26 +74,37 @@ write_app_meta() {
   local target="$1"
   local content="$2"
   "${SUDO[@]}" python3 - "$target" "$content" "$APP_UID" "$APP_GID" <<'PY'
-import os, sys, tempfile
+import os, secrets, sys
 from pathlib import Path
 
 target = Path(sys.argv[1])
 content = sys.argv[2]
 uid, gid = int(sys.argv[3]), int(sys.argv[4])
-fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+dfd = os.open(target.parent, dir_flags)
+tmp_name = f".{target.name}.{secrets.token_hex(8)}"
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(content)
-        fh.flush()
-        os.fchmod(fh.fileno(), 0o644)
-        os.fchown(fh.fileno(), uid, gid)
-    os.replace(tmp, target)
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_name, open_flags, 0o644, dir_fd=dfd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o644)
+            os.fchown(fh.fileno(), uid, gid)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    os.replace(tmp_name, target.name, src_dir_fd=dfd, dst_dir_fd=dfd)
 except BaseException:
     try:
-        os.unlink(tmp)
+        os.unlink(tmp_name, dir_fd=dfd)
     except OSError:
         pass
     raise
+finally:
+    os.close(dfd)
 PY
 }
 
@@ -105,10 +118,13 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet hentai-te
 fi
 for directory in data/app data/storage; do
   "${SUDO[@]}" install -d -m 750 -o "$APP_UID" -g "$APP_GID" "$directory"
-  "${SUDO[@]}" chown -R "$APP_UID:$APP_GID" "$directory"
+  "${SUDO[@]}" chown -RP "$APP_UID:$APP_GID" "$directory"
 done
 
 "${SUDO[@]}" docker compose up -d --no-deps app
 "${SUDO[@]}" docker compose ps
 echo 'Hentai-Telegram 更新完成！'
 echo '日志：sudo docker compose logs --tail 100 app'
+}
+
+main "$@"

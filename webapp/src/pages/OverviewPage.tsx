@@ -27,6 +27,8 @@ export function OverviewPage({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmUpdate, setConfirmUpdate] = useState(false);
   const updatePollRef = useRef<number | null>(null);
+  const syncPollRef = useRef<number | null>(null);
+  const busyTaskIdsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   const loadReqIdRef = useRef(0);
 
@@ -37,6 +39,10 @@ export function OverviewPage({
       if (updatePollRef.current !== null) {
         window.clearInterval(updatePollRef.current);
         updatePollRef.current = null;
+      }
+      if (syncPollRef.current !== null) {
+        window.clearInterval(syncPollRef.current);
+        syncPollRef.current = null;
       }
     };
   }, []);
@@ -75,6 +81,7 @@ export function OverviewPage({
   }, [data?.stats.active_tasks, data?.stats.active_batches]);
 
   const handleQuickSync = async () => {
+    if (busyAction) return;
     hapticLight();
     setBusyAction("sync");
     try {
@@ -83,16 +90,18 @@ export function OverviewPage({
         direction: "primary_to_backup",
       });
       onToast(job.progress || "已启动一键同步漫画库...");
-      if (updatePollRef.current !== null) {
-        window.clearInterval(updatePollRef.current);
+      if (syncPollRef.current !== null) {
+        window.clearInterval(syncPollRef.current);
       }
-      updatePollRef.current = window.setInterval(async () => {
+      let pollErrs = 0;
+      syncPollRef.current = window.setInterval(async () => {
         try {
           const latest = await api.getJob(job.id);
+          pollErrs = 0;
           if (latest.status !== "RUNNING") {
-            if (updatePollRef.current !== null) {
-              window.clearInterval(updatePollRef.current);
-              updatePollRef.current = null;
+            if (syncPollRef.current !== null) {
+              window.clearInterval(syncPollRef.current);
+              syncPollRef.current = null;
             }
             if (!mountedRef.current) return;
             setBusyAction(null);
@@ -105,11 +114,17 @@ export function OverviewPage({
             }
           }
         } catch {
-          if (updatePollRef.current !== null) {
-            window.clearInterval(updatePollRef.current);
-            updatePollRef.current = null;
+          pollErrs += 1;
+          if (pollErrs >= 3) {
+            if (syncPollRef.current !== null) {
+              window.clearInterval(syncPollRef.current);
+              syncPollRef.current = null;
+            }
+            if (mountedRef.current) {
+              setBusyAction(null);
+              onToast("同步进度查询中断，请稍后刷新查看");
+            }
           }
-          if (mountedRef.current) setBusyAction(null);
         }
       }, 1000);
     } catch (err) {
@@ -120,17 +135,23 @@ export function OverviewPage({
   };
 
   const handleBackup = async () => {
+    if (busyAction) return;
     hapticLight();
     setBusyAction("backup");
     try {
       const res = await api.backupR2();
-      hapticNotify("success");
       const summary = Array.isArray(res.results) && res.results.length > 0
         ? res.results
             .map((r) => `${r.target === "cloud" ? "云端" : "本地"}${r.ok ? "✓" : "✗"}`)
             .join(" / ")
         : res.key;
-      onToast(`漫画库备份完成：${res.manga_count} 本（${summary}）`);
+      if (res.ok === false) {
+        hapticNotify("error");
+        onToast(`漫画库备份失败（${summary}）`);
+      } else {
+        hapticNotify("success");
+        onToast(`漫画库备份完成：${res.manga_count} 本（${summary}）`);
+      }
     } catch (err) {
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "备份失败");
@@ -210,6 +231,8 @@ export function OverviewPage({
   };
 
   const handleCancelTask = async (taskId: string) => {
+    if (busyTaskIdsRef.current.has(taskId)) return;
+    busyTaskIdsRef.current.add(taskId);
     hapticLight();
     try {
       await api.cancelTask(taskId);
@@ -217,10 +240,14 @@ export function OverviewPage({
       load(true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "取消失败");
+    } finally {
+      busyTaskIdsRef.current.delete(taskId);
     }
   };
 
   const handleRetryTask = async (taskId: string) => {
+    if (busyTaskIdsRef.current.has(taskId)) return;
+    busyTaskIdsRef.current.add(taskId);
     hapticLight();
     try {
       await api.retryTask(taskId);
@@ -229,6 +256,8 @@ export function OverviewPage({
       load(true);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "重试失败");
+    } finally {
+      busyTaskIdsRef.current.delete(taskId);
     }
   };
 

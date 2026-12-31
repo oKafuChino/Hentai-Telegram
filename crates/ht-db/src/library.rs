@@ -388,30 +388,28 @@ impl Db {
         };
 
         self.with_conn(|db| {
-            let total: i64 = db
-                .query_row(
-                    &format!("{cte} SELECT COUNT(*) {base_from} {where_sql}"),
-                    params_from_iter(vals.clone()),
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-
             let safe_page = page.clamp(1, 1_000_000);
             let safe_size = page_size.clamp(1, 100);
             let offset = safe_page.saturating_sub(1).saturating_mul(safe_size);
-            let mut row_vals = vals;
+            let mut row_vals = vals.clone();
             row_vals.push(safe_size.into());
             row_vals.push(offset.into());
 
             let sql = format!(
                 "{cte} SELECT m.id, m.source, m.source_id, m.title, m.authors, m.tags, m.cover_url, m.index_url, m.created_at, \
                  COALESCE(cs.chapter_count, 0), COALESCE(cs.uploaded_chapter_count, 0), cs.first_telegraph_url, cm.latest_channel_message_id, \
-                 lt.id, lt.status, lt.phase, lt.progress, lt.error_code, lt.error, lt.channel_message_id, lt.updated_at \
+                 lt.id, lt.status, lt.phase, lt.progress, lt.error_code, lt.error, lt.channel_message_id, lt.updated_at, \
+                 COUNT(*) OVER() \
                  {base_from} {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
             );
             let mut stmt = db.prepare(&sql).map_err(db_err)?;
+            let mut total_from_window: Option<i64> = None;
             let raw_rows = stmt
                 .query_map(params_from_iter(row_vals), |r| {
+                    let row_total: i64 = r.get(21)?;
+                    if total_from_window.is_none() {
+                        total_from_window = Some(row_total);
+                    }
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
@@ -440,6 +438,18 @@ impl Db {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
             drop(stmt);
+
+            let total: i64 = match total_from_window {
+                Some(t) => t,
+                None if offset > 0 => db
+                    .query_row(
+                        &format!("{cte} SELECT COUNT(*) {base_from} {where_sql}"),
+                        params_from_iter(vals),
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?,
+                None => 0,
+            };
 
             let manga_ids: Vec<i64> = raw_rows.iter().map(|r| r.0).collect();
             let mut pages_by_manga: BTreeMap<i64, i64> = BTreeMap::new();

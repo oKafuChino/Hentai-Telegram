@@ -78,7 +78,7 @@ function isSafeHttpUrl(raw: string): boolean {
 export function openExternalUrl(url: string): void {
   if (!isSafeHttpUrl(url)) return;
   const tg = getWebApp();
-  if (url.startsWith("https://t.me/") && tg?.openTelegramLink) {
+  if (/^https:\/\/t\.me\//i.test(url) && tg?.openTelegramLink) {
     tg.openTelegramLink(url);
     return;
   }

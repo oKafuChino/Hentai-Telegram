@@ -157,12 +157,12 @@ impl TaskService {
     }
 
     fn ensure_not_busy(&self, source: &str, source_id: &str) -> Result<(), JobError> {
-        if self.deleting_all.load(Ordering::SeqCst) {
-            return Err(JobError::validation("正在清空漫画库，请稍后重试"));
-        }
         let key = (source.to_string(), source_id.to_string());
         let del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
         let rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.deleting_all.load(Ordering::SeqCst) {
+            return Err(JobError::validation("正在清空漫画库，请稍后重试"));
+        }
         if del_guard.contains(&key) {
             return Err(JobError::validation("该漫画正在删除，请稍后重试"));
         }
@@ -180,12 +180,12 @@ impl TaskService {
         source_id: &str,
         for_republish: bool,
     ) -> Result<BusyGuard<'_>, JobError> {
-        if self.deleting_all.load(Ordering::SeqCst) {
-            return Err(JobError::validation("正在清空漫画库，请稍后重试"));
-        }
         let key = (source.to_string(), source_id.to_string());
         let mut del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
         let mut rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.deleting_all.load(Ordering::SeqCst) {
+            return Err(JobError::validation("正在清空漫画库，请稍后重试"));
+        }
         if del_guard.contains(&key) {
             return Err(JobError::validation("该漫画正在删除，请稍后重试"));
         }
@@ -237,7 +237,11 @@ impl TaskService {
                 return p.get_manga(&url).await;
             }
         }
-        if reference.trim().len() > 2 && reference.trim()[..2].eq_ignore_ascii_case("nh") {
+        if reference
+            .trim()
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case("nh"))
+        {
             if let Ok((_, url)) = parse_gallery_reference(reference, "nhentai", true) {
                 let p = self.provider_for("nhentai")?;
                 return p.get_manga(&url).await;
