@@ -301,6 +301,12 @@ download_binary() {
     expected_sha="$BIN_SHA256"
     if [ -z "$expected_sha" ]; then
       fetched_sha="$(curl --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 -fsSL -- "${url}.sha256" 2>/dev/null | awk '{print $1; exit}' || true)"
+      if [ -z "$fetched_sha" ]; then
+        _url_clean="${url%%\?*}"
+        _base_url="${_url_clean%/*}"
+        _file_name="${_url_clean##*/}"
+        fetched_sha="$(curl --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 -fsSL -- "${_base_url}/SHA256SUMS" 2>/dev/null | awk -v name="$_file_name" '$2 == name || $2 == ("*" name) {print $1; exit}' || true)"
+      fi
       if [ -n "$fetched_sha" ]; then
         expected_sha="$fetched_sha"
       fi

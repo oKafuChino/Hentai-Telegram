@@ -72,10 +72,15 @@ jobs:
         with:
           merge-multiple: true
       - name: Generate SHA256SUMS
-        run: sha256sum hentai-telegram-agent-linux-*-musl > SHA256SUMS
+        run: |
+          sha256sum hentai-telegram-agent-linux-*-musl > SHA256SUMS
+          for f in hentai-telegram-agent-linux-*-musl; do
+            sha256sum "$f" > "${f}.sha256"
+          done
       - uses: softprops/action-gh-release@v2
         with:
           fail_on_unmatched_files: true
           files: |
             hentai-telegram-agent-linux-*-musl
+            hentai-telegram-agent-linux-*-musl.sha256
             SHA256SUMS
