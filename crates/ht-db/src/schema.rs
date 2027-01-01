@@ -340,5 +340,24 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
         tx.commit();
     }
+
+    if version < 29 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut tx = RollbackGuard::new(conn);
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS task_shards_manga ON task_shards(manga_id);
+             CREATE INDEX IF NOT EXISTS task_shards_chapter ON task_shards(chapter_id);
+             CREATE INDEX IF NOT EXISTS tasks_lease_reclaim ON tasks(lease_expires_at)
+                 WHERE status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED') AND lease_expires_at IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS task_shards_running_lease ON task_shards(lease_expires_at)
+                 WHERE status='RUNNING' AND lease_expires_at IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS tasks_queued_claim ON tasks(created_at)
+                 WHERE status='QUEUED' AND assigned_node_id IS NULL AND cancel_requested=0;
+             CREATE INDEX IF NOT EXISTS manga_created_desc ON manga(created_at DESC, id DESC);
+             PRAGMA user_version = 29;
+             COMMIT;",
+        )?;
+        tx.commit();
+    }
     Ok(())
 }

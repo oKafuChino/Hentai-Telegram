@@ -116,11 +116,34 @@ pub fn normalize_worker_sources(raw: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+pub fn parse_default_tags(raw: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    for part in raw.split([',', '，', ';', '；', '\n', '\r']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pieces: Vec<&str> = if trimmed.matches('#').count() > 1 {
+            trimmed.split('#').collect()
+        } else {
+            vec![trimmed]
+        };
+        for piece in pieces {
+            let clean = piece.trim().trim_start_matches('#').trim();
+            if !clean.is_empty() {
+                candidates.push(clean.to_string());
+            }
+        }
+    }
+    crate::models::normalize_tags(candidates)
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub telegram_bot_token: String,
     pub allowed_user_ids: BTreeSet<i64>,
     pub telegram_channel_id: String,
+    pub channel_default_tags: Vec<String>,
     pub database_url: String,
     pub storage_root: String,
     pub download_concurrency: usize,
@@ -198,6 +221,7 @@ impl fmt::Debug for Settings {
             .field("telegram_bot_token", &"<redacted>")
             .field("allowed_user_ids", &self.allowed_user_ids)
             .field("telegram_channel_id", &self.telegram_channel_id)
+            .field("channel_default_tags", &self.channel_default_tags)
             .field("database_url", &self.database_url)
             .field("storage_root", &self.storage_root)
             .field("s3_bucket_name", &self.s3_bucket_name)
@@ -468,6 +492,7 @@ impl Settings {
             telegram_bot_token: token,
             allowed_user_ids: allowed,
             telegram_channel_id: env_str("TELEGRAM_CHANNEL_ID"),
+            channel_default_tags: parse_default_tags(&env_str("CHANNEL_DEFAULT_TAGS")),
             database_url: {
                 let u = env_str("DATABASE_URL");
                 if u.is_empty() {
@@ -647,5 +672,21 @@ impl Settings {
             image_min_compress_bytes: self.image_min_compress_bytes,
             telegraph_cover_jpeg: self.telegraph_cover_jpeg,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_default_tags;
+
+    #[test]
+    fn parse_default_tags_handles_common_separators() {
+        assert_eq!(
+            parse_default_tags("#原创, 汉化，全彩; 搬运\n#原创"),
+            vec!["原创", "汉化", "全彩", "搬运"]
+        );
+        assert_eq!(parse_default_tags("#a #b  #c"), vec!["a", "b", "c"]);
+        assert_eq!(parse_default_tags("  blue archive ,  c104 "), vec!["blue archive", "c104"]);
+        assert!(parse_default_tags(" , ; # ").is_empty());
     }
 }

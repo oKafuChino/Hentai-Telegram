@@ -62,7 +62,8 @@ pub fn compute_shard_chunk_size(page_count: usize, shard_pages: usize, online_no
 pub(crate) fn reclaim_expired_shards_tx(db: &Connection, now: f64) -> Result<usize, JobError> {
     let mut stmt = db
         .prepare(
-            "SELECT s.id, s.task_id, s.assigned_node_id, s.attempts, t.cancel_requested \
+            "SELECT s.id, s.task_id, s.assigned_node_id, s.attempts, \
+             (t.cancel_requested != 0 OR t.status IN ('COMPLETED','FAILED','CANCELLED')) \
              FROM task_shards s JOIN tasks t ON t.id = s.task_id \
              WHERE s.status='RUNNING' AND s.lease_expires_at IS NOT NULL AND s.lease_expires_at <= ?",
         )
@@ -112,7 +113,7 @@ pub(crate) fn reclaim_expired_shards_tx(db: &Connection, now: f64) -> Result<usi
             db.execute(
                 "UPDATE task_shards SET status='PENDING', attempts=attempts+1, next_at=?, \
                  assigned_node_id=NULL, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?",
-                params![now, now, sid],
+                params![now + 2.0, now, sid],
             )
             .map_err(db_err)?;
         }
@@ -317,17 +318,29 @@ impl Db {
         exclude_ids: &[String],
     ) -> Result<Option<crate::types::TaskRow>, JobError> {
         self.with_conn(|db| {
-            let mut stmt = db
-                .prepare(
-                    "SELECT t.*, m.source, m.source_id AS jm_id, m.title \
-                     FROM tasks t JOIN manga m ON m.id = t.manga_id \
-                     WHERE t.status='QUEUED' AND t.is_sharded=0 AND t.assigned_node_id IS NULL \
-                     AND t.cancel_requested=0 \
-                     ORDER BY t.created_at ASC, t.rowid ASC LIMIT 50",
-                )
-                .map_err(db_err)?;
+            let sql_excludes = if exclude_ids.len() <= 500 {
+                exclude_ids
+            } else {
+                &exclude_ids[..500]
+            };
+            let not_in = if sql_excludes.is_empty() {
+                String::new()
+            } else {
+                let ph = vec!["?"; sql_excludes.len()].join(",");
+                format!("AND t.id NOT IN ({ph}) ")
+            };
+            let sql = format!(
+                "SELECT t.*, m.source, m.source_id AS jm_id, m.title \
+                 FROM tasks t JOIN manga m ON m.id = t.manga_id \
+                 WHERE t.status='QUEUED' AND t.is_sharded=0 AND t.assigned_node_id IS NULL \
+                 AND t.cancel_requested=0 {not_in}\
+                 ORDER BY t.created_at ASC, t.rowid ASC LIMIT 50"
+            );
+            let mut stmt = db.prepare(&sql).map_err(db_err)?;
+            let params_vec: Vec<rusqlite::types::Value> =
+                sql_excludes.iter().cloned().map(Into::into).collect();
             let rows = stmt
-                .query_map([], row_to_task)
+                .query_map(params_from_iter(params_vec), row_to_task)
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
@@ -374,11 +387,18 @@ impl Db {
                 }
                 let pages_json =
                     serde_json::to_string(&ch.pages).unwrap_or_else(|_| "[]".to_string());
-                db.execute(
-                    "UPDATE chapters SET pages=? WHERE id=? AND manga_id=?",
-                    params![pages_json, ch.chapter_id, task.manga_id],
-                )
-                .map_err(db_err)?;
+                let updated = db
+                    .execute(
+                        "UPDATE chapters SET pages=? WHERE id=? AND manga_id=?",
+                        params![pages_json, ch.chapter_id, task.manga_id],
+                    )
+                    .map_err(db_err)?;
+                if updated != 1 {
+                    return Err(JobError::validation(format!(
+                        "章节 {} 不属于当前任务",
+                        ch.chapter_id
+                    )));
+                }
 
                 total_pages += ch.pages.len();
                 let chunk_size =
@@ -436,8 +456,49 @@ impl Db {
     ) -> Result<Option<ClaimedShardBundle>, JobError> {
         let now = unix_now();
         let lease_ttl = lease_seconds.max(30.0);
+        let has_work = self.with_conn(|db| {
+            let expired_shard: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM task_shards WHERE status='RUNNING' \
+                     AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? LIMIT 1",
+                    [now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if expired_shard.is_some() {
+                return Ok(true);
+            }
+            let expired_task: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED') \
+                     AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? LIMIT 1",
+                    [now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if expired_task.is_some() {
+                return Ok(true);
+            }
+            let ready: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM task_shards s JOIN tasks t ON t.id = s.task_id \
+                     WHERE s.status='PENDING' AND s.next_at <= ? AND t.cancel_requested=0 \
+                     AND t.status NOT IN ('COMPLETED','FAILED','CANCELLED') LIMIT 1",
+                    [now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(ready.is_some())
+        })?;
+        if !has_work {
+            return Ok(None);
+        }
+
         self.with_tx(|db| {
-            reclaim_expired_shards_tx(db, now)?;
+            crate::dispatch::reclaim_expired_leases_tx(db, now)?;
 
             let node = match db
                 .query_row("SELECT * FROM nodes WHERE id=?", [node_id], row_to_node)
@@ -737,13 +798,20 @@ impl Db {
                 let mut merged_by_chapter: BTreeMap<i64, BTreeMap<u32, Vec<String>>> =
                     BTreeMap::new();
                 for (cid, raw_opt) in rows {
-                    if let Some(raw) = raw_opt {
-                        let map: BTreeMap<u32, Vec<String>> =
-                            serde_json::from_str(&raw).unwrap_or_default();
-                        let entry = merged_by_chapter.entry(cid).or_default();
-                        for (pg, urls) in map {
-                            entry.insert(pg, urls);
-                        }
+                    let raw = raw_opt.ok_or_else(|| {
+                        JobError::job("INTERNAL", format!("分片结果缺失 (chapter_id={cid})"), false)
+                    })?;
+                    let map: BTreeMap<u32, Vec<String>> =
+                        serde_json::from_str(&raw).map_err(|e| {
+                            JobError::job(
+                                "INTERNAL",
+                                format!("分片结果解析失败 (chapter_id={cid}): {e}"),
+                                false,
+                            )
+                        })?;
+                    let entry = merged_by_chapter.entry(cid).or_default();
+                    for (pg, urls) in map {
+                        entry.insert(pg, urls);
                     }
                 }
 

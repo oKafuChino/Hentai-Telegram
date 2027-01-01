@@ -5,6 +5,7 @@ import type {
   BatchesListPayload,
   BatchPreviewPayload,
   BatchRecord,
+  ChannelTagsSetting,
   MangaDetailPayload,
   MangaListPayload,
   MePayload,
@@ -275,4 +276,10 @@ export const api = {
       body: JSON.stringify({ confirm_phrase: confirmPhrase }),
     }),
   getJob: (jobId: string) => request<AdminJob>(`/api/v1/jobs/${encodeURIComponent(jobId)}`),
+  getChannelTags: () => request<ChannelTagsSetting>("/api/v1/settings/channel-tags"),
+  updateChannelTags: (raw: string) =>
+    request<ChannelTagsSetting>("/api/v1/settings/channel-tags", {
+      method: "PATCH",
+      body: JSON.stringify({ raw }),
+    }),
 };

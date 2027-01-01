@@ -143,6 +143,33 @@ impl Db {
         })
     }
 
+    pub const CHANNEL_DEFAULT_TAGS_DB_KEY: &'static str = "channel_default_tags";
+
+    /// Returns runtime default tags attached when publishing to the Telegram channel.
+    /// Falls back to `default` (typically from `CHANNEL_DEFAULT_TAGS` env) when unset.
+    /// An explicitly saved empty array (`[]`) clears default tags.
+    pub fn get_channel_default_tags(&self, default: &[String]) -> Vec<String> {
+        let raw = self
+            .get_setting(Self::CHANNEL_DEFAULT_TAGS_DB_KEY)
+            .unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return ht_core::normalize_tags(default.iter().map(|s| s.trim_start_matches('#')));
+        }
+        match serde_json::from_str::<Vec<String>>(trimmed) {
+            Ok(list) => ht_core::normalize_tags(list.iter().map(|s| s.trim_start_matches('#'))),
+            Err(_) => ht_core::parse_default_tags(trimmed),
+        }
+    }
+
+    pub fn set_channel_default_tags(&self, tags: &[String]) -> Result<Vec<String>, JobError> {
+        let clean = ht_core::normalize_tags(tags.iter().map(|s| s.trim_start_matches('#')));
+        let json = serde_json::to_string(&clean)
+            .map_err(|e| JobError::job("DB_ERROR", format!("序列化默认标签失败: {e}"), false))?;
+        self.set_setting(Self::CHANNEL_DEFAULT_TAGS_DB_KEY, &json)?;
+        Ok(clean)
+    }
+
     pub fn task_status_counts(&self) -> Result<Vec<(String, i64)>, JobError> {
         self.with_conn(|db| {
             let mut stmt = db
@@ -176,4 +203,39 @@ pub fn sha256_hex(input: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(input.as_bytes());
     hex::encode(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Db;
+
+    #[test]
+    fn channel_default_tags_setting_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let env_default = vec!["原创".to_string(), "#汉化".to_string()];
+
+        // Unset falls back to env default
+        assert_eq!(
+            db.get_channel_default_tags(&env_default),
+            vec!["原创", "汉化"]
+        );
+
+        // Save custom tags
+        let saved = db
+            .set_channel_default_tags(&[
+                "#全彩".to_string(),
+                "纯爱".to_string(),
+                "全彩".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(saved, vec!["全彩", "纯爱"]);
+        assert_eq!(
+            db.get_channel_default_tags(&env_default),
+            vec!["全彩", "纯爱"]
+        );
+
+        // Explicitly clearing overrides env default
+        assert!(db.set_channel_default_tags(&[]).unwrap().is_empty());
+        assert!(db.get_channel_default_tags(&env_default).is_empty());
+    }
 }

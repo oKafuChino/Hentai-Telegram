@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 struct HeartbeatState {
     sent_at: Instant,
@@ -43,6 +43,7 @@ impl AgentRunner {
             .connect_timeout(Duration::from_secs(15.min(cfg.operation_timeout_secs)))
             .pool_max_idle_per_host(4)
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(ht_providers::PublicIpResolver))
             .build()
             .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
@@ -155,7 +156,11 @@ impl AgentRunner {
             self.cfg.master_url, caps
         );
 
-        let shutdown = async {
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
+        let sf = shutdown_flag.clone();
+        let sn = shutdown_notify.clone();
+        tokio::spawn(async move {
             #[cfg(unix)]
             {
                 use tokio::signal::unix::{signal, SignalKind};
@@ -164,32 +169,39 @@ impl AgentRunner {
                         _ = tokio::signal::ctrl_c() => {}
                         _ = term.recv() => {}
                     }
+                    sf.store(true, Ordering::SeqCst);
+                    sn.notify_waiters();
                     return;
                 }
             }
             let _ = tokio::signal::ctrl_c().await;
-        };
-        tokio::pin!(shutdown);
+            sf.store(true, Ordering::SeqCst);
+            sn.notify_waiters();
+        });
 
         loop {
-            tokio::select! {
-                _ = &mut shutdown => {
-                    eprintln!("{{\"level\":\"INFO\",\"event\":\"rust_agent_shutdown\"}}");
-                    break;
-                }
-                did_work = self.run_once() => {
-                    if !did_work {
-                        tokio::select! {
-                            _ = &mut shutdown => break,
-                            _ = tokio::time::sleep(Duration::from_secs(self.cfg.poll_interval_secs)) => {}
-                        }
+            if shutdown_flag.load(Ordering::SeqCst) {
+                eprintln!("{{\"level\":\"INFO\",\"event\":\"rust_agent_shutdown\"}}");
+                break;
+            }
+            let did_work = self.run_once(&shutdown_flag).await;
+            if shutdown_flag.load(Ordering::SeqCst) {
+                eprintln!("{{\"level\":\"INFO\",\"event\":\"rust_agent_shutdown\"}}");
+                break;
+            }
+            if !did_work {
+                tokio::select! {
+                    _ = shutdown_notify.notified() => {
+                        eprintln!("{{\"level\":\"INFO\",\"event\":\"rust_agent_shutdown\"}}");
+                        break;
                     }
+                    _ = tokio::time::sleep(Duration::from_secs(self.cfg.poll_interval_secs)) => {}
                 }
             }
         }
     }
 
-    pub async fn run_once(&self) -> bool {
+    pub async fn run_once(&self, shutdown: &Arc<AtomicBool>) -> bool {
         let caps = self.effective_capabilities();
         if caps.is_empty() {
             return false;
@@ -270,13 +282,13 @@ impl AgentRunner {
             }
         };
 
-        self.execute_claimed(claimed).await;
+        self.execute_claimed(claimed, shutdown).await;
         // Force a fresh heartbeat on the next tick so Master sees idle state promptly.
         *self.hb_state.lock().await = None;
         true
     }
 
-    async fn execute_claimed(&self, claimed: ClaimResponse) {
+    async fn execute_claimed(&self, claimed: ClaimResponse, shutdown: &Arc<AtomicBool>) {
         let task_id = claimed.task.id.clone();
         let lease_token = claimed.task.lease_token.clone();
         let shard_id = claimed.shard.as_ref().map(|s| s.id.clone());
@@ -347,7 +359,7 @@ impl AgentRunner {
         });
 
         let result = self
-            .process_book(&claimed, &task_stage, &cancel_flag, &lease_lost_flag)
+            .process_book(&claimed, &task_stage, &cancel_flag, &lease_lost_flag, shutdown)
             .await;
 
         keepalive.abort();
@@ -422,6 +434,8 @@ impl AgentRunner {
                     .await;
             }
             Err(err) => {
+                let is_shutdown = err.code() == "AGENT_SHUTDOWN";
+                let delay = if is_shutdown { 1.0 } else { err.delay() };
                 let _ = self
                     .client
                     .fail_task(
@@ -431,7 +445,7 @@ impl AgentRunner {
                         err.code(),
                         &err.to_string(),
                         err.retryable(),
-                        err.delay(),
+                        delay,
                         false,
                     )
                     .await;
@@ -439,7 +453,19 @@ impl AgentRunner {
         }
     }
 
-    fn check_guards(&self, cancel: &AtomicBool, lost: &AtomicBool) -> Result<(), AgentError> {
+    fn check_guards(
+        &self,
+        cancel: &AtomicBool,
+        lost: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> Result<(), AgentError> {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(AgentError::job(
+                "AGENT_SHUTDOWN",
+                "节点正在关闭，任务重新排队",
+                true,
+            ));
+        }
         if cancel.load(Ordering::SeqCst) {
             return Err(AgentError::Cancelled);
         }
@@ -458,6 +484,7 @@ impl AgentRunner {
         task_stage: &Path,
         cancel: &Arc<AtomicBool>,
         lost: &Arc<AtomicBool>,
+        shutdown: &Arc<AtomicBool>,
     ) -> Result<(Vec<CompleteChapterPayload>, BTreeMap<u32, Vec<String>>), AgentError> {
         let task_id = &claimed.task.id;
         let lease_token = &claimed.task.lease_token;
@@ -495,7 +522,7 @@ impl AgentRunner {
             .map(|c| c.ordinal)
             .min();
         for (ch_idx, chapter) in claimed.chapters.iter().enumerate() {
-            self.check_guards(cancel, lost)?;
+            self.check_guards(cancel, lost, shutdown)?;
 
             // Skip already published chapters
             if chapter
@@ -938,6 +965,21 @@ impl AgentRunner {
                                         return Err(AgentError::Cancelled);
                                     }
                                     Ok(_) => {}
+                                    Err(AgentError::LeaseLost(e)) => {
+                                        comp_set.abort_all();
+                                        while comp_set.join_next().await.is_some() {}
+                                        return Err(AgentError::LeaseLost(e));
+                                    }
+                                    Err(e) if e.retryable() => {
+                                        eprintln!(
+                                            "{}",
+                                            serde_json::json!({
+                                                "level": "WARNING",
+                                                "event": "report_progress_transient_error",
+                                                "error": e.to_string(),
+                                            })
+                                        );
+                                    }
                                     Err(e) => {
                                         comp_set.abort_all();
                                         while comp_set.join_next().await.is_some() {}
@@ -977,7 +1019,7 @@ impl AgentRunner {
                 }
             } else {
             for (page_idx, page) in pages.iter().enumerate() {
-                self.check_guards(cancel, lost)?;
+                self.check_guards(cancel, lost, shutdown)?;
                 let img_path = find_staged_page(&chapter_stage, page.number).ok_or_else(|| {
                     AgentError::job("BAD_IMAGE", format!("缺少图片 {}", page.number), false)
                 })?;

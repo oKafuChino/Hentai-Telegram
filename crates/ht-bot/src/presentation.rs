@@ -120,6 +120,10 @@ pub fn describe_manga(manga: &Manga) -> String {
 }
 
 pub fn describe_task(task: &TaskRow, channel_id: &str) -> String {
+    describe_task_with_secrets(task, channel_id, &[])
+}
+
+pub fn describe_task_with_secrets(task: &TaskRow, channel_id: &str, secrets: &[String]) -> String {
     let snap: Value = serde_json::from_str(&task.snapshot).unwrap_or_default();
     let title = snap
         .get("title")
@@ -150,7 +154,7 @@ pub fn describe_task(task: &TaskRow, channel_id: &str) -> String {
         lines.push(format!("🖥 执行节点：{}", html_escape(&n_short)));
     }
     if !task.progress.is_empty() {
-        let p_short: String = task.progress.chars().take(240).collect();
+        let p_short = ht_core::security::redact_secrets(&task.progress, secrets, false, Some(240));
         lines.push(format!("⚡ 进度：{}", html_escape(&p_short)));
     }
     if let Some(c_mid) = task.channel_message_id {
@@ -163,7 +167,7 @@ pub fn describe_task(task: &TaskRow, channel_id: &str) -> String {
         }
     }
     if let Some(ref err) = task.error {
-        let e_short: String = ht_core::security::redact_secrets(err, &[], false, Some(240));
+        let e_short = ht_core::security::redact_secrets(err, secrets, false, Some(240));
         lines.push(format!("⚠️ 提示：{}", html_escape(&e_short)));
     }
     lines.push(String::new());
@@ -191,18 +195,24 @@ fn batch_status_emoji(status: &str) -> &'static str {
     }
 }
 
-fn fits_telegram_html(text: &str) -> bool {
-    if text.chars().count() > 4000 {
-        return false;
-    }
-    let plain = html_tag_re().replace_all(text, "");
-    utf16_len(&plain) <= 3800
+fn plain_utf16_len(html: &str) -> usize {
+    let plain = html_tag_re().replace_all(html, "");
+    utf16_len(&plain)
 }
 
 pub fn describe_batch(
     items: &[Value],
     tasks_by_id: &BTreeMap<String, TaskRow>,
     channel_id: &str,
+) -> (String, bool) {
+    describe_batch_with_secrets(items, tasks_by_id, channel_id, &[])
+}
+
+pub fn describe_batch_with_secrets(
+    items: &[Value],
+    tasks_by_id: &BTreeMap<String, TaskRow>,
+    channel_id: &str,
+    secrets: &[String],
 ) -> (String, bool) {
     let total = items.len();
     let mut queued = 0usize;
@@ -334,8 +344,13 @@ pub fn describe_batch(
             }
             "FAILED" => {
                 failed_task += 1;
-                let err =
-                    single_line_field(task.error.as_deref().unwrap_or("任务失败"), 60, "任务失败");
+                let safe_err = ht_core::security::redact_secrets(
+                    task.error.as_deref().unwrap_or("任务失败"),
+                    secrets,
+                    false,
+                    Some(60),
+                );
+                let err = single_line_field(&safe_err, 60, "任务失败");
                 entries.push((0, idx, format!("{idx}. ❌ {id_html}{title_part} — {err}")));
             }
             "CANCELLED" => {
@@ -357,12 +372,12 @@ pub fn describe_batch(
                         .or(task.assigned_node_id.as_deref())
                         .map(|n| format!("[{n}] "))
                         .unwrap_or_default();
-                    let prog = if !task.progress.is_empty() {
-                        task.progress.as_str()
+                    let raw_prog = if !task.progress.is_empty() {
+                        ht_core::security::redact_secrets(&task.progress, secrets, false, Some(60))
                     } else {
-                        TaskStatus::status_label(st)
+                        TaskStatus::status_label(st).to_string()
                     };
-                    single_line_field(&format!("{node_prefix}{prog}"), 60, st)
+                    single_line_field(&format!("{node_prefix}{raw_prog}"), 60, st)
                 };
                 let prio = if st == "QUEUED" { 1 } else { 0 };
                 entries.push((
@@ -414,43 +429,47 @@ pub fn describe_batch(
         header.push(format!("• <b>执行进度</b>：{}", exec.join(" | ")));
     }
     let header_block = header.join("\n");
-    let full = if entries.is_empty() {
-        header_block.clone()
-    } else {
-        format!(
-            "{header_block}\n\n{}",
-            entries
-                .iter()
-                .map(|e| e.2.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    };
-    if fits_telegram_html(&full) {
+    let header_len = plain_utf16_len(&header_block);
+    let mut ranked: Vec<(usize, usize, usize, String)> = entries
+        .into_iter()
+        .map(|(prio, idx, line)| {
+            let line_len = plain_utf16_len(&line);
+            (prio, idx, line_len, line)
+        })
+        .collect();
+    let total_entries_len: usize = ranked.iter().map(|e| e.2 + 1).sum();
+    if header_len + 1 + total_entries_len <= 3800 {
+        ranked.sort_by_key(|e| e.1);
+        let full = if ranked.is_empty() {
+            header_block
+        } else {
+            format!(
+                "{header_block}\n\n{}",
+                ranked
+                    .iter()
+                    .map(|e| e.3.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
         return (full, has_active);
     }
 
-    entries.sort_by_key(|e| (e.0, e.1));
+    ranked.sort_by_key(|e| (e.0, e.1));
     let mut chosen: Vec<(usize, String)> = Vec::new();
-    for (_, idx, line) in entries {
-        let mut trial = chosen.clone();
-        trial.push((idx, line.clone()));
-        trial.sort_by_key(|e| e.0);
-        let omitted = total.saturating_sub(trial.len());
-        let footer = if omitted > 0 {
-            format!("\n\n<i>…另有 {omitted} 项未展开，请使用 /tasks 或 /list 查看</i>")
+    let mut used_len = header_len + 2;
+    for (_, idx, line_len, line) in ranked {
+        let next_omitted = total.saturating_sub(chosen.len() + 1);
+        let footer_len = if next_omitted > 0 {
+            plain_utf16_len(&format!(
+                "\n\n<i>…另有 {next_omitted} 项未展开，请使用 /tasks 或 /list 查看</i>"
+            ))
         } else {
-            String::new()
+            0
         };
-        let cand = format!(
-            "{header_block}\n\n{}{footer}",
-            trial
-                .iter()
-                .map(|e| e.1.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        if fits_telegram_html(&cand) {
+        let sep = usize::from(!chosen.is_empty());
+        if used_len + sep + line_len + footer_len <= 3800 {
+            used_len += sep + line_len;
             chosen.push((idx, line));
         }
     }

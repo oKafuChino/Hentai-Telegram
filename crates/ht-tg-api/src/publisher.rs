@@ -65,9 +65,14 @@ fn bound_text(value: &str, limit: usize, default: &str) -> String {
     }
 }
 
-fn format_tags(tags: &[String], limit: usize, max_len: usize) -> String {
+fn format_tags_with_defaults(
+    default_tags: &[String],
+    tags: &[String],
+    limit: usize,
+    max_len: usize,
+) -> String {
     let mut formatted = Vec::new();
-    for raw in tags {
+    for raw in default_tags.iter().chain(tags.iter()) {
         let clean = raw
             .trim()
             .trim_start_matches('#')
@@ -112,6 +117,7 @@ pub struct ChannelPublisher {
     pub channel_id: String,
     pub cache_chat_id: String,
     pub prewarm_delay: f64,
+    pub default_tags: Vec<String>,
 }
 
 impl ChannelPublisher {
@@ -121,7 +127,13 @@ impl ChannelPublisher {
             channel_id: channel_id.trim().to_string(),
             cache_chat_id: cache_chat_id.trim().to_string(),
             prewarm_delay: prewarm_delay.max(0.0),
+            default_tags: Vec::new(),
         }
+    }
+
+    pub fn with_default_tags(mut self, tags: Vec<String>) -> Self {
+        self.default_tags = tags;
+        self
     }
 
     pub async fn verify_channel(&self) -> Result<ChannelInfo, JobError> {
@@ -187,7 +199,12 @@ impl ChannelPublisher {
         };
 
         let authors_text = html_escape(&bound_text(&manga.authors.join(", "), 150, "未知"));
-        let tags_text = html_escape(&format_tags(&manga.tags, 15, 250));
+        let tags_text = html_escape(&format_tags_with_defaults(
+            &self.default_tags,
+            &manga.tags,
+            15,
+            250,
+        ));
         let title_text = html_escape(&bound_text(&manga.title, 200, "未知标题"));
         let id_text = html_escape(&manga_display_id(&source, &manga.source_id));
 
@@ -395,5 +412,39 @@ impl ChannelPublisher {
             "发布到频道失败",
             true,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tags_with_defaults;
+
+    #[test]
+    fn default_tags_applied_when_manga_has_none() {
+        let defaults = vec!["原创".to_string(), "#汉化".to_string()];
+        assert_eq!(format_tags_with_defaults(&defaults, &[], 15, 250), "#原创 #汉化");
+    }
+
+    #[test]
+    fn default_tags_prepended_and_deduplicated() {
+        let defaults = vec!["全彩".to_string(), "blue archive".to_string()];
+        let manga = vec![
+            "全彩".to_string(),
+            "blue_archive".to_string(),
+            "纯爱".to_string(),
+        ];
+        assert_eq!(
+            format_tags_with_defaults(&defaults, &manga, 15, 250),
+            "#全彩 #blue_archive #纯爱"
+        );
+    }
+
+    #[test]
+    fn default_tags_not_dropped_by_limit() {
+        let defaults = vec!["频道精选".to_string()];
+        let manga: Vec<String> = (1..=20).map(|i| format!("t{i}")).collect();
+        let out = format_tags_with_defaults(&defaults, &manga, 15, 250);
+        assert!(out.starts_with("#频道精选 "));
+        assert_eq!(out.split_whitespace().count(), 15);
     }
 }

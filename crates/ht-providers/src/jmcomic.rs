@@ -33,6 +33,7 @@ const CHAPTER_CACHE_TTL: Duration = Duration::from_secs(600);
 const CHAPTER_CACHE_MAX: usize = 32;
 const DOMAIN_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
 const SETTING_REFRESH_COOLDOWN: Duration = Duration::from_secs(600);
+const SETTING_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
 
 const APP_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 13; SM-G991B Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.196 Mobile Safari/537.36";
@@ -95,12 +96,23 @@ pub fn normalize_domain(raw: &str) -> Option<String> {
     if authority.contains('@') {
         return None;
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_end_matches('.');
+    let host = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty()
+                || port_str.contains(':')
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            match port_str.parse::<u16>() {
+                Ok(p) if p > 0 => h,
+                _ => return None,
+            }
+        }
+        None => authority,
+    }
+    .trim()
+    .trim_end_matches('.');
     if host.is_empty()
         || host.len() > 253
         || !host.contains('.')
@@ -581,7 +593,7 @@ struct JmState {
     api_domains: Vec<String>,
     image_domains: Vec<String>,
     last_domain_refresh: Option<Instant>,
-    last_setting_check: Option<Instant>,
+    next_setting_check: Option<Instant>,
     photo_cache: HashMap<u64, Arc<PhotoDetail>>,
 }
 
@@ -622,7 +634,7 @@ impl JmProvider {
                 api_domains,
                 image_domains,
                 last_domain_refresh: None,
-                last_setting_check: None,
+                next_setting_check: None,
                 photo_cache: HashMap::new(),
             }),
         }
@@ -709,6 +721,7 @@ impl JmProvider {
         let resp = self
             .http
             .get(&url)
+            .timeout(Duration::from_secs(20))
             .header("User-Agent", APP_USER_AGENT)
             .header("Accept-Encoding", "identity")
             .header("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
@@ -887,16 +900,13 @@ impl JmProvider {
 
     async fn ensure_image_host(&self) {
         {
-            let st = self.state.lock().await;
-            if let Some(last) = st.last_setting_check {
-                if last.elapsed() < SETTING_REFRESH_COOLDOWN {
-                    return;
-                }
-            }
-        }
-        {
             let mut st = self.state.lock().await;
-            st.last_setting_check = Some(Instant::now());
+            let now = Instant::now();
+            if st.next_setting_check.is_some_and(|next| now < next) {
+                return;
+            }
+            // Reserve a short retry window while in-flight to prevent stampede and avoid a 600s lockout on failure.
+            st.next_setting_check = Some(now + SETTING_RETRY_COOLDOWN);
         }
         if let Ok(setting) = self.api_get_json("/setting").await {
             if let Some(host) = setting.get("img_host").and_then(|v| v.as_str()) {
@@ -905,6 +915,7 @@ impl JmProvider {
                     st.image_domains.retain(|d| d != &norm);
                     st.image_domains.insert(0, norm);
                     st.image_domains.truncate(16);
+                    st.next_setting_check = Some(Instant::now() + SETTING_REFRESH_COOLDOWN);
                 }
             }
         }
@@ -1004,14 +1015,11 @@ impl JmProvider {
     }
 
     async fn verify_public_image_url(&self, url: &Url) -> Result<(), JobError> {
-        let port_ok = matches!(
-            (url.scheme(), url.port()),
-            ("https", None | Some(443)) | ("http", None | Some(80))
-        );
+        let port_ok = matches!((url.scheme(), url.port()), ("https", None | Some(443)));
         let Some(host_str) = url.host_str().and_then(normalize_domain) else {
             return Err(JobError::job("NETWORK", "JMComic 图片域名不安全", true));
         };
-        if !matches!(url.scheme(), "http" | "https")
+        if url.scheme() != "https"
             || !url.username().is_empty()
             || url.password().is_some()
             || !port_ok
@@ -1050,6 +1058,7 @@ impl JmProvider {
             let resp = self
                 .http
                 .get(current.clone())
+                .timeout(Duration::from_secs(60))
                 .header("User-Agent", APP_USER_AGENT)
                 .header("Accept-Encoding", "identity")
                 .header(

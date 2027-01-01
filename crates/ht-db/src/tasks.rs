@@ -891,6 +891,45 @@ impl Db {
         })
     }
 
+    pub fn apply_republish_updates(
+        &self,
+        manga_id: i64,
+        chapter_updates: &[(i64, String, Vec<String>)],
+        new_index_url: Option<&str>,
+        target_task_id: Option<&str>,
+        new_msg_id: i64,
+    ) -> Result<(), JobError> {
+        let now = unix_now();
+        self.with_tx(|db| {
+            for (cid, primary, all) in chapter_updates {
+                let tg_urls_json = if all.len() > 1 {
+                    Some(serde_json::to_string(all).unwrap_or_default())
+                } else {
+                    None
+                };
+                db.execute(
+                    "UPDATE chapters SET telegraph_url=?, telegraph_urls=?, status='COMPLETED' \
+                     WHERE id=? AND manga_id=?",
+                    params![primary, tg_urls_json, cid, manga_id],
+                )
+                .map_err(db_err)?;
+            }
+            db.execute(
+                "UPDATE manga SET index_url=? WHERE id=?",
+                params![new_index_url, manga_id],
+            )
+            .map_err(db_err)?;
+            if let Some(tid) = target_task_id {
+                db.execute(
+                    "UPDATE tasks SET channel_message_id=?, updated_at=? WHERE id=? AND manga_id=?",
+                    params![new_msg_id, now, tid, manga_id],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn count_manga(&self) -> Result<i64, JobError> {
         self.with_conn(|db| {
             db.query_row("SELECT COUNT(*) FROM manga", [], |r| r.get(0))

@@ -44,7 +44,7 @@ export function StatusBadge({ status }: { status?: string | null }) {
 }
 
 export function formatDuration(seconds?: number | null): string {
-  if (seconds == null || seconds < 0) return "--";
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "--";
   const s = Math.floor(seconds);
   const d = Math.floor(s / 86400);
   const h = Math.floor((s % 86400) / 3600);

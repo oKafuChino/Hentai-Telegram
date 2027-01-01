@@ -424,9 +424,17 @@ impl MasterClient {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<u64>().ok());
-                    let text = read_text_bounded(r, MAX_API_RESP_BYTES)
-                        .await
-                        .unwrap_or_default();
+                    let text = match read_text_bounded(r, MAX_API_RESP_BYTES).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if attempt < 4 {
+                                attempt += 1;
+                                tokio::time::sleep(Duration::from_secs(1 + attempt as u64)).await;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    };
                     let envelope: Option<ApiEnvelope<RawUploadResponse>> =
                         serde_json::from_str(&text).ok();
 
@@ -485,6 +493,13 @@ impl MasterClient {
                         let jitter_ms = jitter_seed % 1000;
                         tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
                         continue;
+                    }
+                    if is_offload_toggle {
+                        return Err(AgentError::job(
+                            "OFFLOAD_DISABLED",
+                            format!("主控已关闭远程压缩/直传策略 ({}): {msg}", status.as_u16()),
+                            true,
+                        ));
                     }
                     if retryable && !is_busy && attempt < 4 {
                         attempt += 1;

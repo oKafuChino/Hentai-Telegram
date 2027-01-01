@@ -42,12 +42,91 @@ fn img_src_re() -> &'static Regex {
 }
 
 fn unescape_basic(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&amp;", "&")
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&i| i > 0 && i <= 10) {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                "nbsp" => Some(' '),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => u32::from_str_radix(&ent[2..], 16)
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .and_then(char::from_u32),
+                _ if ent.starts_with('#') => ent[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SafeWarmResolver;
+
+impl reqwest::dns::Resolve for SafeWarmResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let mut out = Vec::new();
+            for addr in addrs {
+                if !ht_core::security::is_public_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("拒绝连接到非公网地址: {}", addr.ip()),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                out.push(addr);
+            }
+            if out.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("域名无可用解析结果: {host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(out.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn safe_warm_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(4)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafeWarmResolver))
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
 }
 
 pub fn extract_telegraph_path(path_or_url: &str) -> String {
@@ -420,7 +499,8 @@ async fn get_safe_with_redirects(
     None
 }
 
-pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
+pub async fn warm_telegraph_preview(_http: &Client, page_url: &str) -> bool {
+    let http = safe_warm_client();
     let mut page_ok = false;
     let mut og_image: Option<String> = None;
     let mut html_text = String::new();
@@ -459,6 +539,10 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if status != 200 || !(ct.is_empty() || ct.starts_with("image/")) {
+                    if attempt < retries {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
                     warn!(url = %url, status = status, content_type = %ct, "warm_telegraph_image_bad_response");
                     return false;
                 }
@@ -486,6 +570,7 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
         .into_iter()
         .filter(|u| Some(u) != og_image.as_ref())
         .collect();
+    let mut extras_ok = true;
     if !extra.is_empty() {
         let sem = Arc::new(Semaphore::new(8));
         let mut join_set = tokio::task::JoinSet::new();
@@ -499,12 +584,11 @@ pub async fn warm_telegraph_preview(http: &Client, page_url: &str) -> bool {
         }
         while let Some(res) = join_set.join_next().await {
             if let Ok(Some(false)) = res {
-                join_set.abort_all();
-                return false;
+                extras_ok = false;
             }
         }
     }
-    cover_ok
+    cover_ok && extras_ok
 }
 
 #[derive(Debug, Clone)]
@@ -666,6 +750,7 @@ impl TelegraphClient {
                     true,
                 )
             })?;
+        let status = resp.status();
         let body = read_bounded(resp, 64 * 1024).await.map_err(|e| {
             JobError::job(
                 "TELEGRAPH_ERROR",
@@ -673,6 +758,18 @@ impl TelegraphClient {
                 true,
             )
         })?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&body);
+            let retryable = status.as_u16() == 429 || status.is_server_error();
+            return Err(JobError::job(
+                "TELEGRAPH_ERROR",
+                format!(
+                    "创建 Telegraph 账号失败 HTTP {status}: {}",
+                    text.chars().take(200).collect::<String>()
+                ),
+                retryable,
+            ));
+        }
         let data: Value = serde_json::from_slice(&body).map_err(|e| {
             JobError::job(
                 "TELEGRAPH_ERROR",
@@ -883,13 +980,19 @@ impl TelegraphClient {
                             continue;
                         }
                         let retryable = status == 429 || status >= 500;
-                        return Err(JobError::job(
+                        let delay = if status == 429 {
+                            retry_after_hdr.unwrap_or(5).clamp(1, 120) as f64
+                        } else {
+                            0.0
+                        };
+                        return Err(JobError::job_delay(
                             "TELEGRAPH_ERROR",
                             format!(
                                 "Telegraph 操作失败: HTTP {status}: {}",
                                 text.chars().take(200).collect::<String>()
                             ),
                             retryable,
+                            delay,
                         ));
                     }
                     let data: Value = serde_json::from_slice(&body).map_err(|e| {
@@ -908,7 +1011,8 @@ impl TelegraphClient {
                             debug!(endpoint = %endpoint, error = %err_msg, "telegraph_error_skipped");
                             return Ok(None);
                         }
-                        if let Some(wait) = flood_wait_seconds(err_msg, attempt) {
+                        let flood_wait = flood_wait_seconds(err_msg, attempt);
+                        if let Some(wait) = flood_wait {
                             if attempt < 2 {
                                 info!(endpoint = %endpoint, wait = wait, "telegraph_flood_wait");
                                 tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -916,11 +1020,12 @@ impl TelegraphClient {
                             }
                         }
                         let retryable = retryable_on_error
-                            .unwrap_or_else(|| err_msg.to_ascii_uppercase().contains("FLOOD_WAIT"));
-                        return Err(JobError::job(
+                            .unwrap_or_else(|| flood_wait.is_some());
+                        return Err(JobError::job_delay(
                             "TELEGRAPH_ERROR",
                             format!("Telegraph {action_label}失败: {err_msg}"),
                             retryable,
+                            flood_wait.unwrap_or(0) as f64,
                         ));
                     }
                     return Ok(Some(data));
@@ -1081,9 +1186,9 @@ impl TelegraphClient {
             .take(512)
             .collect();
         let final_title: String = {
-            let t = title.chars().take(250).collect::<String>();
+            let t = title.trim().chars().take(250).collect::<String>();
             if t.is_empty() {
-                "已删除".to_string()
+                "Manga".to_string()
             } else {
                 t
             }
@@ -1285,6 +1390,9 @@ impl TelegraphClient {
                     }
                     return Err(e);
                 }
+            }
+            if idx + 1 < num_pages {
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
 

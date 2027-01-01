@@ -168,20 +168,27 @@ pub fn build_library_excel(
             .collect();
         let total_pages: u32 = ch_counts.iter().copied().sum();
         all_page_counts.push(ch_counts);
-        let tg_cell = if let Some(ref idx_u) = m.manga.index_url {
-            idx_u.clone()
+        let tg_cell = if let Some(idx_u) = m.manga.index_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            idx_u.to_string()
         } else if uploaded.len() == 1 {
             uploaded[0].to_string()
         } else {
             uploaded.join("\n")
         };
         let (status_label, status_code, latest_tid, note) = match m.tasks.first() {
-            Some(t) => (
-                TaskStatus::status_label(&t.status).to_string(),
-                t.status.clone(),
-                t.id.clone(),
-                t.error.clone().unwrap_or_else(|| t.progress.clone()),
-            ),
+            Some(t) => {
+                let raw_note = t
+                    .error
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&t.progress);
+                (
+                    TaskStatus::status_label(&t.status).to_string(),
+                    t.status.clone(),
+                    t.id.clone(),
+                    ht_core::security::redact_secrets(raw_note, &[], false, None),
+                )
+            }
             None => (
                 "无任务记录".to_string(),
                 String::new(),
@@ -229,7 +236,7 @@ pub fn build_library_excel(
             m_widths[col as usize] = m_widths[col as usize].max(display_width(&s));
             if is_link
                 && (s.starts_with("http://") || s.starts_with("https://"))
-                && !s.contains('\n')
+                && !s.contains(['\n', '\r', '\t'])
                 && s.len() <= 2000
             {
                 if ws_m.write_url_with_text(row, col, s.as_str(), &s).is_err() {
@@ -269,7 +276,7 @@ pub fn build_library_excel(
                 c_widths[col as usize] = c_widths[col as usize].max(display_width(&s));
                 if is_link
                     && (s.starts_with("http://") || s.starts_with("https://"))
-                    && !s.contains('\n')
+                    && !s.contains(['\n', '\r', '\t'])
                     && s.len() <= 2000
                 {
                     if ws_c.write_url_with_text(crow, col, s.as_str(), &s).is_err() {

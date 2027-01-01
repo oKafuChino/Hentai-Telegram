@@ -273,7 +273,7 @@ fn encode_jpeg_to_vec(
 }
 
 #[cfg(feature = "webp-lossy")]
-fn encode_webp_lossy(img: &DynamicImage, quality: u8, dest: &Path) -> Result<u64, String> {
+fn encode_webp_to_mem(img: &DynamicImage, quality: u8) -> Result<webp::WebPMemory, String> {
     if img.width() > 16_383 || img.height() > 16_383 {
         return Err("image dimensions exceed libwebp limit (16383px)".to_string());
     }
@@ -286,18 +286,13 @@ fn encode_webp_lossy(img: &DynamicImage, quality: u8, dest: &Path) -> Result<u64
         }
     };
     let encoder = webp::Encoder::from_rgb(rgb_ref.as_raw(), rgb_ref.width(), rgb_ref.height());
-    let mem = encoder
+    encoder
         .encode_simple(false, quality as f32)
-        .map_err(|e| format!("webp encode failed: {e:?}"))?;
-    let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
-    file.write_all(&mem)
-        .map_err(|e| format!("webp write failed: {e}"))?;
-    file.flush().map_err(|e| format!("flush failed: {e}"))?;
-    Ok(mem.len() as u64)
+        .map_err(|e| format!("webp encode failed: {e:?}"))
 }
 
 #[cfg(not(feature = "webp-lossy"))]
-fn encode_webp_lossy(_img: &DynamicImage, _quality: u8, _dest: &Path) -> Result<u64, String> {
+fn encode_webp_to_mem(_img: &DynamicImage, _quality: u8) -> Result<Vec<u8>, String> {
     Err("webp-lossy feature not enabled".to_string())
 }
 
@@ -308,64 +303,71 @@ fn encode_bounded_image(
     want_webp: bool,
     dest: &Path,
 ) -> Result<u64, String> {
-    let rgb_for_webp = if want_webp && grayscale {
-        Some(DynamicImage::ImageRgb8(img.to_rgb8()))
-    } else {
-        None
-    };
-    let webp_source = rgb_for_webp.as_ref().unwrap_or(img);
     let mut jpeg_buf = Vec::new();
+    #[cfg(feature = "webp-lossy")]
+    let mut webp_buf: Option<webp::WebPMemory> = None;
+    #[cfg(not(feature = "webp-lossy"))]
+    let mut webp_buf: Option<Vec<u8>> = None;
+
     let mut encode_once = |target: &DynamicImage, q: u8| -> Result<u64, String> {
         if want_webp {
-            encode_webp_lossy(target, q, dest)
+            let mem = encode_webp_to_mem(target, q)?;
+            let len = mem.len() as u64;
+            webp_buf = Some(mem);
+            Ok(len)
         } else {
             encode_jpeg_to_vec(target, grayscale, q, &mut jpeg_buf)
         }
     };
-    let mut q = base_q.clamp(50, 95);
-    let mut size = encode_once(if want_webp { webp_source } else { img }, q)?;
-    while size > MAX_TELEGRAPH_IMAGE_BYTES && q > 55 {
-        q = q.saturating_sub(10).max(55);
-        size = encode_once(if want_webp { webp_source } else { img }, q)?;
+
+    let mut q = base_q.clamp(40, 95);
+    let mut size = encode_once(img, q)?;
+    while size > MAX_TELEGRAPH_IMAGE_BYTES && q > 40 {
+        q = q.saturating_sub(10).max(40);
+        size = encode_once(img, q)?;
     }
-    if size <= MAX_TELEGRAPH_IMAGE_BYTES {
-        if !want_webp {
-            let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
-            file.write_all(&jpeg_buf)
-                .map_err(|e| format!("jpeg write failed: {e}"))?;
-            file.flush().map_err(|e| format!("flush failed: {e}"))?;
+    let mut resized_opt: Option<DynamicImage> = None;
+    if size > MAX_TELEGRAPH_IMAGE_BYTES {
+        let mut cur_w = img.width();
+        let mut cur_h = img.height();
+        for _ in 0..8 {
+            if size <= MAX_TELEGRAPH_IMAGE_BYTES || cur_w.min(cur_h) <= 400 {
+                break;
+            }
+            // Preserve aspect ratio using a single uniform scale factor while keeping Luma8 when grayscale.
+            let min_scale = 400.0 / (cur_w.min(cur_h) as f64);
+            let scale = 0.85_f64.max(min_scale);
+            let nw = ((cur_w as f64) * scale).round().max(1.0) as u32;
+            let nh = ((cur_h as f64) * scale).round().max(1.0) as u32;
+            if nw >= cur_w && nh >= cur_h {
+                break;
+            }
+            let src = resized_opt.as_ref().unwrap_or(img);
+            let next = src.resize_exact(nw, nh, FilterType::Triangle);
+            cur_w = next.width();
+            cur_h = next.height();
+            size = encode_once(&next, q)?;
+            resized_opt = Some(next);
         }
-        return Ok(size);
     }
-    let mut cur_w = img.width();
-    let mut cur_h = img.height();
-    for _ in 0..8 {
-        if size <= MAX_TELEGRAPH_IMAGE_BYTES || cur_w.min(cur_h) <= 400 {
-            break;
-        }
-        // Preserve aspect ratio using a single uniform scale factor.
-        let min_scale = 400.0 / (cur_w.min(cur_h) as f64);
-        let scale = 0.85_f64.max(min_scale);
-        let nw = ((cur_w as f64) * scale).round().max(1.0) as u32;
-        let nh = ((cur_h as f64) * scale).round().max(1.0) as u32;
-        if nw >= cur_w && nh >= cur_h {
-            break;
-        }
-        let next = (if want_webp { webp_source } else { img }).resize_exact(
-            nw,
-            nh,
-            FilterType::Triangle,
+    if size > MAX_TELEGRAPH_IMAGE_BYTES {
+        warn!(
+            bytes = size,
+            limit = MAX_TELEGRAPH_IMAGE_BYTES,
+            format = if want_webp { "WEBP" } else { "JPEG" },
+            "encoded_image_still_exceeds_telegraph_target"
         );
-        cur_w = next.width();
-        cur_h = next.height();
-        size = encode_once(&next, q)?;
     }
-    if !want_webp {
-        let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
+    let mut file = File::create(dest).map_err(|e| format!("create temp failed: {e}"))?;
+    if want_webp {
+        let mem = webp_buf.ok_or_else(|| "webp buffer missing".to_string())?;
+        file.write_all(&mem)
+            .map_err(|e| format!("webp write failed: {e}"))?;
+    } else {
         file.write_all(&jpeg_buf)
             .map_err(|e| format!("jpeg write failed: {e}"))?;
-        file.flush().map_err(|e| format!("flush failed: {e}"))?;
     }
+    file.flush().map_err(|e| format!("flush failed: {e}"))?;
     Ok(size)
 }
 
@@ -432,7 +434,6 @@ pub fn optimize_and_slice_page(
     if requested_webp && !cover_force_jpeg && !cfg!(feature = "webp-lossy") {
         warn_webp_fallback_once();
     }
-    let out_ext = if want_webp { ".webp" } else { ".jpg" };
 
     if orig_ext == ".gif" && descramble_segments == 0 {
         let (gw, gh) = read_dimensions_by_content_bounded(input_path, policy.max_pixels)?;
@@ -551,19 +552,23 @@ pub fn optimize_and_slice_page(
 
     let mut outputs = Vec::with_capacity(ranges.len());
     let mut total_out_bytes: u64 = 0;
+    let mut used_any_webp = false;
     for (idx, (y, slice_h)) in ranges.iter().enumerate() {
+        let eff_want_webp = want_webp && w <= 16_383 && *slice_h <= 16_383;
+        used_any_webp |= eff_want_webp;
+        let slice_ext = if eff_want_webp { ".webp" } else { ".jpg" };
         let part_name = if ranges.len() == 1 {
-            format!("{stem}{out_ext}")
+            format!("{stem}{slice_ext}")
         } else {
-            format!("{stem}_{:02}{out_ext}", idx + 1)
+            format!("{stem}_{:02}{slice_ext}", idx + 1)
         };
         let dest = output_dir.join(part_name);
-        let tmp = output_dir.join(format!("{stem}_tmp_{idx}{out_ext}"));
+        let tmp = output_dir.join(format!("{stem}_tmp_{idx}{slice_ext}"));
         let out_bytes = if ranges.len() == 1 {
-            encode_bounded_image(&img, grayscale, target_q, want_webp, &tmp)
+            encode_bounded_image(&img, grayscale, target_q, eff_want_webp, &tmp)
         } else {
             let slice_img = img.crop_imm(0, *y, w, *slice_h);
-            encode_bounded_image(&slice_img, grayscale, target_q, want_webp, &tmp)
+            encode_bounded_image(&slice_img, grayscale, target_q, eff_want_webp, &tmp)
         }
         .map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -594,7 +599,7 @@ pub fn optimize_and_slice_page(
     };
     info!(
         file = %input_path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-        format = if want_webp { "WEBP" } else { "JPEG" },
+        format = if used_any_webp { "WEBP" } else { "JPEG" },
         mode = if grayscale { "BW" } else { "Color" },
         slices = outputs.len(),
         orig_kb = orig_size / 1024,
@@ -603,7 +608,7 @@ pub fn optimize_and_slice_page(
         "image_optimized"
     );
 
-    if !outputs.iter().any(|p| p == input_path) {
+    if outputs.len() == 1 && !outputs.iter().any(|p| p == input_path) {
         let _ = fs::remove_file(input_path);
     }
     Ok(outputs)

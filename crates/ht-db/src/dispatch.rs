@@ -145,6 +145,47 @@ impl Db {
             policy.as_str()
         };
 
+        let has_work = self.with_conn(|db| {
+            let expired_task: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE status IN ('DOWNLOADING','UPLOADING','CANCEL_REQUESTED') \
+                     AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? LIMIT 1",
+                    [now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if expired_task.is_some() {
+                return Ok(true);
+            }
+            let expired_shard: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM task_shards WHERE status='RUNNING' \
+                     AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? LIMIT 1",
+                    [now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if expired_shard.is_some() {
+                return Ok(true);
+            }
+            let ready: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM tasks \
+                     WHERE (status='QUEUED' OR (status='RETRY_WAIT' AND phase!='publish' AND next_at <= ?)) \
+                     AND is_sharded=0 AND assigned_node_id IS NULL AND cancel_requested=0 LIMIT 1",
+                    [now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(ready.is_some())
+        })?;
+        if !has_work {
+            return Ok(None);
+        }
+
         self.with_tx(|db| {
             reclaim_expired_leases_tx(db, now)?;
 
@@ -706,6 +747,21 @@ impl Db {
 
     pub fn claim_publish_task(&self) -> Result<Option<TaskRow>, JobError> {
         let now = unix_now();
+        let has_work = self.with_conn(|db| {
+            let ready: Option<i64> = db
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE (status='READY_TO_PUBLISH' OR (status='RETRY_WAIT' AND phase='publish' AND next_at <= ?)) \
+                     AND cancel_requested=0 LIMIT 1",
+                    [now],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(ready.is_some())
+        })?;
+        if !has_work {
+            return Ok(None);
+        }
         self.with_tx(|db| {
             let row = db
                 .query_row(

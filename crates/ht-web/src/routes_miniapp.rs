@@ -815,6 +815,84 @@ pub async fn get_worker_compression(State(state): State<AppState>) -> Response {
     )
 }
 
+pub async fn get_channel_tags(State(state): State<AppState>) -> Response {
+    let default_tags = state
+        .db
+        .get_channel_default_tags(&state.settings.channel_default_tags);
+    json_ok(
+        json!({
+            "default_tags": default_tags,
+            "env_default": state.settings.channel_default_tags,
+        }),
+        StatusCode::OK,
+    )
+}
+
+pub async fn update_channel_tags(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let parsed: Vec<String> = if let Some(val) = body.get("default_tags") {
+        match val {
+            Value::Array(arr) => {
+                let mut items = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return json_err(
+                            "default_tags 必须是字符串数组",
+                            StatusCode::BAD_REQUEST,
+                            "BAD_REQUEST",
+                        );
+                    };
+                    items.push(s.to_string());
+                }
+                ht_core::parse_default_tags(&items.join(","))
+            }
+            Value::String(s) => ht_core::parse_default_tags(s),
+            _ => {
+                return json_err(
+                    "default_tags 必须是字符串数组或逗号分隔的字符串",
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                );
+            }
+        }
+    } else if let Some(Value::String(raw)) = body.get("raw") {
+        ht_core::parse_default_tags(raw)
+    } else if let Some(Value::Null) = body.get("raw") {
+        Vec::new()
+    } else {
+        return json_err(
+            "缺少 default_tags 或 raw 参数",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    };
+
+    if parsed.len() > 15 {
+        return json_err(
+            "默认标签最多支持 15 个",
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        );
+    }
+
+    match state.db.set_channel_default_tags(&parsed) {
+        Ok(saved) => json_ok(
+            json!({
+                "default_tags": saved,
+                "env_default": state.settings.channel_default_tags,
+            }),
+            StatusCode::OK,
+        ),
+        Err(e) => json_err(
+            e.to_string(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DB_ERROR",
+        ),
+    }
+}
+
 pub async fn update_worker_compression(
     State(state): State<AppState>,
     Json(body): Json<Value>,
@@ -1482,11 +1560,17 @@ pub async fn republish_manga(
         return json_err("未配置频道发布器", StatusCode::BAD_REQUEST, "BAD_REQUEST");
     };
     let target = manga_display_id(source, source_id.trim());
-    let job = state.jobs.create(
-        "republish",
+    let Some(job) = state.jobs.try_create_exclusive(
+        &format!("republish:{target}"),
         sess.user_id,
         &format!("正在准备重新生成 {target} 的 Telegraph 页面..."),
-    );
+    ) else {
+        return json_err(
+            "该漫画正在重新生成 Telegraph 页面，请稍候",
+            StatusCode::CONFLICT,
+            "CONFLICT",
+        );
+    };
     let jid = job.id.clone();
     let st = state.clone();
     let uid = sess.user_id;
@@ -2106,7 +2190,17 @@ pub async fn trigger_update(
     let force = body
         .and_then(|b| b.0.get("force").and_then(|v| v.as_bool()))
         .unwrap_or(false);
-    let job = state.jobs.create("update", sess.user_id, "正在检查更新...");
+    let Some(job) = state.jobs.try_create_exclusive(
+        "update",
+        sess.user_id,
+        "正在检查更新...",
+    ) else {
+        return json_err(
+            "已有更新任务正在运行中，请稍候",
+            StatusCode::CONFLICT,
+            "CONFLICT",
+        );
+    };
     let jid = job.id.clone();
     let st = state.clone();
     let uid = sess.user_id;

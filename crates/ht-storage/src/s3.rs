@@ -449,14 +449,40 @@ impl S3Client {
         local_path: &Path,
         object_key: Option<&str>,
     ) -> Result<String, JobError> {
-        let meta = tokio::fs::symlink_metadata(local_path).await.map_err(|_| {
+        use tokio::io::AsyncReadExt;
+
+        let pre_meta = tokio::fs::symlink_metadata(local_path).await.map_err(|_| {
             JobError::job(
                 "S3_ERROR",
                 format!("文件不存在: {}", local_path.display()),
                 false,
             )
         })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+            return Err(JobError::job(
+                "S3_ERROR",
+                format!("拒绝上传非法文件: {}", local_path.display()),
+                false,
+            ));
+        }
+        let file = tokio::fs::File::open(local_path).await.map_err(|e| {
+            JobError::job("FILESYSTEM", format!("打开待上传文件失败: {e}"), false)
+        })?;
+        let meta = file.metadata().await.map_err(|e| {
+            JobError::job("FILESYSTEM", format!("读取待上传文件元数据失败: {e}"), false)
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if pre_meta.dev() != meta.dev() || pre_meta.ino() != meta.ino() {
+                return Err(JobError::job(
+                    "S3_ERROR",
+                    "待上传文件在打开期间发生变化",
+                    false,
+                ));
+            }
+        }
+        if !meta.is_file() {
             return Err(JobError::job(
                 "S3_ERROR",
                 format!("拒绝上传非法文件: {}", local_path.display()),
@@ -507,9 +533,18 @@ impl S3Client {
                 )
             }
         };
-        let bytes = tokio::fs::read(local_path)
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MEDIA_BYTES as usize));
+        file.take(MAX_MEDIA_BYTES + 1)
+            .read_to_end(&mut bytes)
             .await
             .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传文件失败: {e}"), false))?;
+        if bytes.len() as u64 > MAX_MEDIA_BYTES {
+            return Err(JobError::job(
+                "SIZE_LIMIT",
+                "待上传文件体积超出上限 (64 MiB)",
+                false,
+            ));
+        }
         self.upload_bytes(
             &key,
             bytes,
@@ -536,7 +571,8 @@ impl S3Client {
         object_key: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, JobError> {
-        let url = self.object_url(object_key);
+        let clean_key = validate_object_key(object_key)?;
+        let url = self.object_url(&clean_key);
         let signed = self.sign_request("GET", &url, &[], &[])?;
         let resp = self
             .http
@@ -576,7 +612,8 @@ impl S3Client {
     }
 
     pub async fn head_object_size(&self, object_key: &str) -> Result<Option<u64>, JobError> {
-        let url = self.object_url(object_key);
+        let clean_key = validate_object_key(object_key)?;
+        let url = self.object_url(&clean_key);
         let signed = self.sign_request("HEAD", &url, &[], &[])?;
         let resp = self
             .http
@@ -608,7 +645,7 @@ impl S3Client {
         &self,
         prefix: &str,
         max_objects: usize,
-    ) -> Result<Vec<S3ObjectEntry>, JobError> {
+    ) -> Result<(Vec<S3ObjectEntry>, bool), JobError> {
         if !self.is_configured() {
             return Err(JobError::job(
                 "S3_CONFIG",
@@ -619,6 +656,7 @@ impl S3Client {
         let mut all = Vec::new();
         let mut continuation: Option<String> = None;
         let mut seen_tokens = std::collections::HashSet::new();
+        let mut truncated = false;
         loop {
             let mut query = format!("list-type=2&prefix={}", encode_s3_segment(prefix));
             if let Some(ref token) = continuation {
@@ -643,21 +681,28 @@ impl S3Client {
                 ));
             }
             let xml = read_text_bounded(resp, MAX_XML_BODY_BYTES, false).await?;
-            let (entries, next_token) = parse_list_objects_with_size_xml(&xml)?;
+            let (entries, next_token, page_truncated) = parse_list_objects_with_size_xml(&xml)?;
             for entry in entries {
-                all.push(entry);
                 if all.len() >= max_objects {
-                    return Ok(all);
+                    truncated = true;
+                    return Ok((all, truncated));
                 }
+                all.push(entry);
+            }
+            if !page_truncated {
+                break;
             }
             match next_token {
                 Some(t) if !t.is_empty() && seen_tokens.insert(t.clone()) => {
                     continuation = Some(t);
                 }
-                _ => break,
+                _ => {
+                    truncated = true;
+                    break;
+                }
             }
         }
-        Ok(all)
+        Ok((all, truncated))
     }
 
     pub async fn download_json(&self, object_key: &str) -> Result<Option<Value>, JobError> {
@@ -769,44 +814,48 @@ impl S3Client {
                 }
                 let url = format!("{}/{}?{query}", self.endpoint_url, self.bucket_name);
                 let signed = self.sign_request("GET", &url, &[], &[])?;
-                let resp = match self.http.get(&url).headers(signed).send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        warn!(prefix = %prefix, error = %e, "delete_manga_objects_list_failed");
-                        break;
-                    }
-                };
+                let resp = self.http.get(&url).headers(signed).send().await.map_err(|e| {
+                    warn!(prefix = %prefix, error = %e, "delete_manga_objects_list_failed");
+                    JobError::job("S3_ERROR", format!("列出待删除对象失败: {e}"), true)
+                })?;
                 if !resp.status().is_success() {
-                    warn!(prefix = %prefix, status = %resp.status(), "delete_manga_objects_list_status");
-                    break;
+                    let status = resp.status();
+                    warn!(prefix = %prefix, status = %status, "delete_manga_objects_list_status");
+                    return Err(JobError::job(
+                        "S3_ERROR",
+                        format!("列出待删除对象失败 HTTP {status}"),
+                        true,
+                    ));
                 }
-                let xml = match read_text_bounded(resp, MAX_XML_BODY_BYTES, false).await {
-                    Ok(x) => x,
-                    Err(e) => {
+                let xml = read_text_bounded(resp, MAX_XML_BODY_BYTES, false)
+                    .await
+                    .inspect_err(|e| {
                         warn!(prefix = %prefix, error = %e, "delete_manga_objects_list_body_failed");
-                        break;
-                    }
-                };
-                let (keys, next_token) = match parse_list_objects_xml(&xml) {
-                    Ok(res) => res,
-                    Err(e) => {
+                    })?;
+                let (keys, next_token, page_truncated) =
+                    parse_list_objects_xml(&xml).inspect_err(|e| {
                         warn!(prefix = %prefix, error = %e, "delete_manga_objects_xml_failed");
-                        break;
-                    }
-                };
+                    })?;
                 for chunk in keys.chunks(1000) {
-                    match self.delete_batch(chunk).await {
-                        Ok(n) => deleted_total += n,
-                        Err(e) => {
-                            warn!(prefix = %prefix, error = %e, "delete_manga_objects_batch_failed");
-                        }
-                    }
+                    let n = self.delete_batch(chunk).await.inspect_err(|e| {
+                        warn!(prefix = %prefix, error = %e, "delete_manga_objects_batch_failed");
+                    })?;
+                    deleted_total += n;
+                }
+                if !page_truncated {
+                    break;
                 }
                 match next_token {
                     Some(t) if !t.is_empty() && seen_tokens.insert(t.clone()) => {
                         continuation = Some(t);
                     }
-                    _ => break,
+                    _ => {
+                        return Err(JobError::job(
+                            "S3_ERROR",
+                            "列出待删除对象分页中断，可能存在残留对象",
+                            true,
+                        ));
+                    }
                 }
             }
         }
@@ -847,9 +896,7 @@ impl S3Client {
                 true,
             ));
         }
-        let resp_xml = read_text_bounded(resp, MAX_XML_BODY_BYTES, false)
-            .await
-            .unwrap_or_default();
+        let resp_xml = read_text_bounded(resp, MAX_XML_BODY_BYTES, false).await?;
         let (deleted, errors) = count_delete_result_tags(&resp_xml);
         if errors > 0 {
             warn!(
@@ -859,6 +906,11 @@ impl S3Client {
                 errors = errors,
                 "s3_delete_batch_partial_errors"
             );
+            return Err(JobError::job(
+                "S3_ERROR",
+                format!("批量删除对象部分失败：已删除 {deleted}/{}，失败 {errors}", keys.len()),
+                true,
+            ));
         }
         Ok(deleted)
     }
@@ -891,14 +943,16 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-pub(crate) fn parse_list_objects_xml(xml: &str) -> Result<(Vec<String>, Option<String>), JobError> {
-    let (entries, next) = parse_list_objects_with_size_xml(xml)?;
-    Ok((entries.into_iter().map(|e| e.key).collect(), next))
+pub(crate) fn parse_list_objects_xml(
+    xml: &str,
+) -> Result<(Vec<String>, Option<String>, bool), JobError> {
+    let (entries, next, truncated) = parse_list_objects_with_size_xml(xml)?;
+    Ok((entries.into_iter().map(|e| e.key).collect(), next, truncated))
 }
 
 pub(crate) fn parse_list_objects_with_size_xml(
     xml: &str,
-) -> Result<(Vec<S3ObjectEntry>, Option<String>), JobError> {
+) -> Result<(Vec<S3ObjectEntry>, Option<String>, bool), JobError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut entries = Vec::new();
@@ -970,12 +1024,9 @@ pub(crate) fn parse_list_objects_with_size_xml(
         }
         buf.clear();
     }
-    let next = if is_truncated == Some(false) {
-        None
-    } else {
-        next_token
-    };
-    Ok((entries, next))
+    let truncated = is_truncated == Some(true);
+    let next = if truncated { next_token } else { None };
+    Ok((entries, next, truncated))
 }
 
 fn count_delete_result_tags(xml: &str) -> (usize, usize) {
@@ -1005,16 +1056,18 @@ mod tests {
     #[test]
     fn parses_list_objects_v2_xml() {
         let xml = r#"<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>manga/123/0001/0001.jpg</Key><Size>1234</Size></Contents><Contents><Key>manga/123/0001/0002.jpg</Key><Size>5678</Size></Contents><NextContinuationToken>tok-2</NextContinuationToken></ListBucketResult>"#;
-        let (keys, next) = parse_list_objects_xml(xml).unwrap();
+        let (keys, next, truncated) = parse_list_objects_xml(xml).unwrap();
         assert_eq!(keys.len(), 2);
         assert_eq!(next.as_deref(), Some("tok-2"));
-        let (entries, _) = parse_list_objects_with_size_xml(xml).unwrap();
+        assert!(truncated);
+        let (entries, _, _) = parse_list_objects_with_size_xml(xml).unwrap();
         assert_eq!(entries[0].size, 1234);
         assert_eq!(entries[1].size, 5678);
         let xml_done = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key><![CDATA[manga/123/a&b.jpg]]></Key></Contents><NextContinuationToken>ignored</NextContinuationToken></ListBucketResult>"#;
-        let (keys_done, next_done) = parse_list_objects_xml(xml_done).unwrap();
+        let (keys_done, next_done, truncated_done) = parse_list_objects_xml(xml_done).unwrap();
         assert_eq!(keys_done, vec!["manga/123/a&b.jpg"]);
         assert!(next_done.is_none());
+        assert!(!truncated_done);
     }
 
     #[test]

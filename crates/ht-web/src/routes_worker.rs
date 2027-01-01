@@ -886,14 +886,6 @@ pub async fn upload_raw_page(
         );
     }
 
-    if node.compress_enabled == Some(false) {
-        return json_err(
-            "该节点已配置为由宿主机压缩，禁止直接上传压缩图",
-            StatusCode::FORBIDDEN,
-            "OFFLOAD_DISABLED",
-        );
-    }
-
     let lease_token = headers
         .get("x-lease-token")
         .and_then(|v| v.to_str().ok())
@@ -982,7 +974,7 @@ pub async fn upload_raw_page(
     let chapter_ordinal = chapter.ordinal;
     let is_first_image = min_ordinal == Some(chapter_ordinal) && page_number == 1;
 
-    let max_bytes = state.settings.max_page_bytes;
+    let max_bytes = state.settings.max_page_bytes.min(8 * 1024 * 1024);
     if let Some(cl) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -993,7 +985,7 @@ pub async fn upload_raw_page(
         }
         if cl > max_bytes {
             return json_err(
-                "图片超出大小限制",
+                "压缩图片切片超出大小限制 (8 MiB)",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "SIZE_LIMIT",
             );
@@ -1024,6 +1016,44 @@ pub async fn upload_raw_page(
             "v1".to_string()
         } else {
             v
+        }
+    };
+
+    let node_io_sem = {
+        static NODE_SEMS: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
+        > = std::sync::OnceLock::new();
+        let map = NODE_SEMS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 256 {
+            guard.retain(|_, s| std::sync::Arc::strong_count(s) > 1);
+        }
+        guard
+            .entry(node.id.clone())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)))
+            .clone()
+    };
+    let _node_io_permit = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        node_io_sem.acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, "2")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&json!({
+                        "ok": false,
+                        "code": "BUSY",
+                        "error": "当前节点并发上传过多，请稍后重试"
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|_| StatusCode::TOO_MANY_REQUESTS.into_response());
         }
     };
 
@@ -1339,7 +1369,7 @@ pub async fn upload_compressed_page(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if node.compress_enabled == Some(false) {
+    if effective_node_compress_on_master(&state, &node) {
         return json_err(
             "该节点已配置为由宿主机压缩，禁止直接上传压缩图",
             StatusCode::FORBIDDEN,
@@ -1445,7 +1475,7 @@ pub async fn upload_compressed_page(
     };
     let chapter_ordinal = chapter.ordinal;
 
-    let max_bytes = state.settings.max_page_bytes;
+    let max_bytes = state.settings.max_page_bytes.min(8 * 1024 * 1024);
     if let Some(cl) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -1456,7 +1486,7 @@ pub async fn upload_compressed_page(
         }
         if cl > max_bytes {
             return json_err(
-                "图片超出大小限制",
+                "压缩图片切片超出大小限制 (8 MiB)",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "SIZE_LIMIT",
             );

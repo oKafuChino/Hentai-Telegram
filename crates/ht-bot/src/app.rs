@@ -1,8 +1,8 @@
 use crate::commands::{configure_commands, configure_menu_buttons};
 use crate::excel::build_library_excel;
 use crate::presentation::{
-    describe_batch, describe_manga, describe_task, format_library_summary, parse_command,
-    tail_logs_html,
+    describe_batch_with_secrets, describe_manga, describe_task_with_secrets,
+    format_library_summary, parse_command, tail_logs_html,
 };
 use chrono::Local;
 use ht_core::reference::{
@@ -131,6 +131,7 @@ impl BotRunner {
         configure_menu_buttons(&self.tg, self.users.admin_ids(), &self.miniapp_url).await;
         let mut offset = 0i64;
         let update_sem = Arc::new(tokio::sync::Semaphore::new(16));
+        let fast_sem = Arc::new(tokio::sync::Semaphore::new(8));
         info!("bot_polling_started");
 
         while !cancel.is_cancelled() {
@@ -142,8 +143,39 @@ impl BotRunner {
                 Ok(list) => {
                     for u in list {
                         offset = offset.max(u.update_id + 1);
-                        let Ok(permit) = update_sem.clone().acquire_owned().await else {
-                            break;
+                        let is_fast = if let Some(ref msg) = u.message {
+                            msg.text.as_deref().is_some_and(|t| {
+                                let (cmd, _, _) = parse_command(t);
+                                matches!(cmd.as_str(), "/cancel" | "/tasks" | "/status" | "/logs")
+                            })
+                        } else if let Some(ref cb) = u.callback_query {
+                            cb.data.as_deref().is_some_and(|d| {
+                                d.starts_with("cancel:")
+                                    || d.starts_with("batch_cancel:")
+                                    || d.starts_with("retry:")
+                            })
+                        } else {
+                            false
+                        };
+                        let permit = if is_fast {
+                            match fast_sem.clone().try_acquire_owned() {
+                                Ok(p) => Some(p),
+                                Err(_) => match update_sem.clone().try_acquire_owned() {
+                                    Ok(p) => Some(p),
+                                    Err(_) => {
+                                        warn!("bot_fast_command_concurrency_saturated");
+                                        continue;
+                                    }
+                                },
+                            }
+                        } else {
+                            match tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                p = update_sem.clone().acquire_owned() => p,
+                            } {
+                                Ok(p) => Some(p),
+                                Err(_) => break,
+                            }
                         };
                         let runner = self.clone();
                         tokio::spawn(async move {
@@ -751,10 +783,15 @@ impl BotRunner {
                                     "备用"
                                 };
                             let ok = item.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                            lines.push(format!(
-                                "  └ {target}（{role}）：{}",
-                                if ok { "✅ 成功" } else { "❌ 失败" }
-                            ));
+                            if ok {
+                                lines.push(format!("  └ {target}（{role}）：✅ 成功"));
+                            } else {
+                                let err = item.get("error").and_then(|x| x.as_str()).unwrap_or("未知错误");
+                                lines.push(format!(
+                                    "  └ {target}（{role}）：❌ {}",
+                                    html_escape(&self.format_error(err, 200))
+                                ));
+                            }
                         }
                     }
                 }
@@ -790,6 +827,17 @@ impl BotRunner {
                         lines.push(format!(
                             "• <b>图片同步</b>（{dir_label}）：上传 {up} / 拉取 {down} / 已有跳过 {skipped} / 失败 {failed}"
                         ));
+                        if media.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            lines.push("• <b>提示</b>：对象数量已达单次扫描上限，结果可能被截断".to_string());
+                        }
+                        if let Some(errs) = media.get("errors").and_then(|x| x.as_array()) {
+                            for sample in errs.iter().filter_map(|x| x.as_str()).take(3) {
+                                lines.push(format!(
+                                    "  └ <code>{}</code>",
+                                    html_escape(&self.format_error(sample, 200))
+                                ));
+                            }
+                        }
                     }
                 }
                 lines.join("\n")
@@ -895,6 +943,17 @@ impl BotRunner {
                         "• <b>数据库导入</b>：导入 {imp} 本（跳过 {sk} 本）"
                     ));
                 }
+                if v.get("truncated").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    lines.push("• <b>提示</b>：云端对象数量已达单次扫描上限，结果可能被截断".to_string());
+                }
+                if let Some(errs) = v.get("errors").and_then(|x| x.as_array()) {
+                    for sample in errs.iter().filter_map(|x| x.as_str()).take(3) {
+                        lines.push(format!(
+                            "  └ <code>{}</code>",
+                            html_escape(&self.format_error(sample, 200))
+                        ));
+                    }
+                }
                 lines.join("\n")
             }
             Err(e) => format!(
@@ -947,7 +1006,7 @@ impl BotRunner {
                             let err = item.get("error").and_then(|x| x.as_str()).unwrap_or("失败");
                             lines.push(format!(
                                 "• <b>{target}（{role}）</b>：❌ {}",
-                                html_escape(err)
+                                html_escape(&self.format_error(err, 200))
                             ));
                         }
                     }
@@ -1338,7 +1397,7 @@ impl BotRunner {
             .send_html(
                 chat_id,
                 &format!(
-                    "⏳ 正在移除 <code>{}</code> 及其缓存、R2 存储、Telegraph 页面与频道消息...",
+                    "⏳ 正在移除 <code>{}</code> 及其缓存、云端对象存储 (S3/R2)、Telegraph 页面与频道消息...",
                     html_escape(arg.trim())
                 ),
                 None,
@@ -1375,7 +1434,7 @@ impl BotRunner {
                         res.channel_delete_reason.as_deref(),
                     ),
                     format!(
-                        "• <b>R2 对象存储</b>：已清理 {} 个文件",
+                        "• <b>云端对象存储 (S3/R2)</b>：已清理 {} 个文件",
                         res.deleted_r2_count
                     ),
                     format!(
@@ -1479,7 +1538,7 @@ impl BotRunner {
         let Some(mid) = self
             .send_html(
                 chat_id,
-                "⏳ 正在移除在库的所有漫画、缓存、R2 存储、Telegraph 页面与频道消息...",
+                "⏳ 正在移除在库的所有漫画、缓存、云端对象存储 (S3/R2)、Telegraph 页面与频道消息...",
                 None,
             )
             .await
@@ -1499,7 +1558,7 @@ impl BotRunner {
                     "📭 当前在库暂无任何可移除的内容。".to_string()
                 } else {
                     format!(
-                        "🗑 <b>全部内容已移除</b>\n\n• <b>移除漫画</b>：{} 本\n• <b>Telegraph 页面</b>：已清空删除 {} 篇\n{}\n• <b>R2 对象存储</b>：已清理 {} 个文件\n• <b>本地缓存/临时文件</b>：已清理 {} 项\n• <b>数据库记录</b>：已清理 {} 个章节 / {} 个任务",
+                        "🗑 <b>全部内容已移除</b>\n\n• <b>移除漫画</b>：{} 本\n• <b>Telegraph 页面</b>：已清空删除 {} 篇\n{}\n• <b>云端对象存储 (S3/R2)</b>：已清理 {} 个文件\n• <b>本地缓存/临时文件</b>：已清理 {} 项\n• <b>数据库记录</b>：已清理 {} 个章节 / {} 个任务",
                         res["deleted_manga_count"],
                         res["deleted_telegraph_count"],
                         format_channel_delete_line(
@@ -1516,7 +1575,7 @@ impl BotRunner {
             }
             Err(e) => format!(
                 "❌ <b>全部删除失败</b>\n原因：{}",
-                html_escape(&e.to_string())
+                html_escape(&self.format_error(&e, 400))
             ),
         };
         let _ = self
@@ -1672,7 +1731,11 @@ impl BotRunner {
         };
         match res {
             Ok(task) => {
-                let text = describe_task(&task, &self.channel_id);
+                let text = describe_task_with_secrets(
+                    &task,
+                    &self.channel_id,
+                    &self.diagnostics.secrets,
+                );
                 let markup = InlineKeyboardMarkup {
                     inline_keyboard: vec![vec![InlineKeyboardButton::callback(
                         "⏹ 取消下载",
@@ -1809,7 +1872,12 @@ impl BotRunner {
             }
         }
 
-        let (text, has_active) = describe_batch(&batch_items, &tasks_by_id, &self.channel_id);
+        let (text, has_active) = describe_batch_with_secrets(
+            &batch_items,
+            &tasks_by_id,
+            &self.channel_id,
+            &self.diagnostics.secrets,
+        );
         let markup = if has_active {
             let items_json =
                 serde_json::to_string(&batch_items).unwrap_or_else(|_| "[]".to_string());
@@ -1833,14 +1901,20 @@ impl BotRunner {
         let mut finished_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
         'outer: while !cancel.is_cancelled() {
-            if let Ok(active) = self.db.list_tasks(30, true) {
+            let db_active = self.db.clone();
+            let active_res = tokio::task::spawn_blocking(move || db_active.list_tasks(30, true)).await;
+            if let Ok(Ok(active)) = active_res {
                 let ids: std::collections::HashSet<&str> =
                     active.iter().map(|t| t.id.as_str()).collect();
                 last_text.retain(|k, _| ids.contains(k.as_str()));
                 for t in active {
                     finished_set.remove(&t.id);
                     let Some(mid) = t.message_id else { continue };
-                    let text = describe_task(&t, &self.channel_id);
+                    let text = describe_task_with_secrets(
+                        &t,
+                        &self.channel_id,
+                        &self.diagnostics.secrets,
+                    );
                     if last_text.get(&t.id) == Some(&text) {
                         continue;
                     }
@@ -1867,14 +1941,16 @@ impl BotRunner {
                                 _ = cancel.cancelled() => break 'outer,
                                 _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
                             }
-                            continue 'outer;
+                            continue;
                         }
                         Err(e) => debug!(task = %t.id, error = %e, "task_progress_edit_failed"),
                     }
                 }
             }
 
-            if let Ok(recent) = self.db.list_tasks(20, false) {
+            let db_recent = self.db.clone();
+            let recent_res = tokio::task::spawn_blocking(move || db_recent.list_tasks(20, false)).await;
+            if let Ok(Ok(recent)) = recent_res {
                 // `recent` is ordered newest-first; track seen (chat_id, message_id) so an older
                 // FAILED task sharing a retried message_id never overwrites the newer COMPLETED card.
                 let mut seen_msg_cards: std::collections::HashSet<(i64, i64)> =
@@ -1891,7 +1967,11 @@ impl BotRunner {
                         let mut mark_done = true;
                         if is_latest_for_card {
                             if let Some(mid) = t.message_id {
-                                let text = describe_task(&t, &self.channel_id);
+                                let text = describe_task_with_secrets(
+                                    &t,
+                                    &self.channel_id,
+                                    &self.diagnostics.secrets,
+                                );
                                 let markup = if t.status == "FAILED" {
                                     Some(InlineKeyboardMarkup {
                                         inline_keyboard: vec![vec![InlineKeyboardButton::callback(
@@ -1924,7 +2004,7 @@ impl BotRunner {
                                             _ = cancel.cancelled() => break 'outer,
                                             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
                                         }
-                                        continue 'outer;
+                                        continue;
                                     }
                                     Err(e) => {
                                         mark_done = false;
@@ -1945,7 +2025,9 @@ impl BotRunner {
                 }
             }
 
-            if let Ok(batches) = self.db.active_batches(20) {
+            let db_batches = self.db.clone();
+            let batches_res = tokio::task::spawn_blocking(move || db_batches.active_batches(20)).await;
+            if let Ok(Ok(batches)) = batches_res {
                 let bids: std::collections::HashSet<&str> =
                     batches.iter().map(|b| b.id.as_str()).collect();
                 last_batch_text.retain(|k, _| bids.contains(k.as_str()));
@@ -1954,18 +2036,32 @@ impl BotRunner {
                         continue;
                     }
                     let Ok(items) = serde_json::from_str::<Vec<Value>>(&b.items) else {
-                        let _ = self.db.mark_batch_completed(&b.id);
+                        let db_mark = self.db.clone();
+                        let bid = b.id.clone();
+                        let _ = tokio::task::spawn_blocking(move || db_mark.mark_batch_completed(&bid)).await;
                         continue;
                     };
                     let tids: Vec<String> = items
                         .iter()
                         .filter_map(|x| x.get("task_id").and_then(|v| v.as_str()).map(String::from))
                         .collect();
-                    let tmap = self.db.get_tasks_by_ids(&tids).unwrap_or_default();
-                    let (text, has_active) = describe_batch(&items, &tmap, &self.channel_id);
+                    let db_tasks = self.db.clone();
+                    let tmap = tokio::task::spawn_blocking(move || db_tasks.get_tasks_by_ids(&tids))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    let (text, has_active) = describe_batch_with_secrets(
+                        &items,
+                        &tmap,
+                        &self.channel_id,
+                        &self.diagnostics.secrets,
+                    );
                     let Some(mid) = b.message_id else {
                         if !has_active {
-                            let _ = self.db.mark_batch_completed(&b.id);
+                            let db_mark = self.db.clone();
+                            let bid = b.id.clone();
+                            let _ = tokio::task::spawn_blocking(move || db_mark.mark_batch_completed(&bid)).await;
                         }
                         continue;
                     };
@@ -1993,10 +2089,12 @@ impl BotRunner {
                                     _ = cancel.cancelled() => break 'outer,
                                     _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
                                 }
-                                continue 'outer;
+                                continue;
                             }
                             Err(e) if e.is_not_found() || e.is_cant_edit() => {
-                                let _ = self.db.mark_batch_completed(&b.id);
+                                let db_mark = self.db.clone();
+                                let bid = b.id.clone();
+                                let _ = tokio::task::spawn_blocking(move || db_mark.mark_batch_completed(&bid)).await;
                                 last_batch_text.remove(&b.id);
                                 continue;
                             }
@@ -2006,7 +2104,9 @@ impl BotRunner {
                         }
                     }
                     if !has_active && last_batch_text.get(&b.id) == Some(&key) {
-                        let _ = self.db.mark_batch_completed(&b.id);
+                        let db_mark = self.db.clone();
+                        let bid = b.id.clone();
+                        let _ = tokio::task::spawn_blocking(move || db_mark.mark_batch_completed(&bid)).await;
                         last_batch_text.remove(&b.id);
                     }
                 }

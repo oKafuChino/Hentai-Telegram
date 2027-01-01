@@ -26,11 +26,22 @@ export function OverviewPage({
   const [error, setError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const [channelTagsInput, setChannelTagsInput] = useState("");
+  const [channelTagsSaved, setChannelTagsSaved] = useState<string[]>([]);
+  const [channelTagsLoaded, setChannelTagsLoaded] = useState(false);
+  const [savingChannelTags, setSavingChannelTags] = useState(false);
   const updatePollRef = useRef<number | null>(null);
   const syncPollRef = useRef<number | null>(null);
   const busyTaskIdsRef = useRef<Set<string>>(new Set());
+  const busyActionRef = useRef<string | null>(null);
+  const loadInFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const loadReqIdRef = useRef(0);
+
+  const setBusyActionSync = (next: string | null) => {
+    busyActionRef.current = next;
+    setBusyAction(next);
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -48,6 +59,8 @@ export function OverviewPage({
   }, []);
 
   const load = async (silent = false) => {
+    if (silent && loadInFlightRef.current) return;
+    loadInFlightRef.current = true;
     const reqId = ++loadReqIdRef.current;
     if (!silent) setLoading(true);
     try {
@@ -59,6 +72,7 @@ export function OverviewPage({
       if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
       setError(err instanceof Error ? err.message : "加载总览失败");
     } finally {
+      loadInFlightRef.current = false;
       if (mountedRef.current && reqId === loadReqIdRef.current) {
         setLoading(false);
       }
@@ -67,7 +81,41 @@ export function OverviewPage({
 
   useEffect(() => {
     load();
+    api
+      .getChannelTags()
+      .then((res) => {
+        if (!mountedRef.current) return;
+        setChannelTagsSaved(res.default_tags);
+        setChannelTagsInput(res.default_tags.join(", "));
+        setChannelTagsLoaded(true);
+      })
+      .catch(() => {
+        if (mountedRef.current) setChannelTagsLoaded(true);
+      });
   }, []);
+
+  const handleSaveChannelTags = async () => {
+    if (savingChannelTags) return;
+    hapticLight();
+    setSavingChannelTags(true);
+    try {
+      const res = await api.updateChannelTags(channelTagsInput);
+      if (!mountedRef.current) return;
+      setChannelTagsSaved(res.default_tags);
+      setChannelTagsInput(res.default_tags.join(", "));
+      hapticNotify("success");
+      onToast(
+        res.default_tags.length > 0
+          ? `已保存频道默认标签：${res.default_tags.map((t) => `#${t.replace(/\s+/g, "_")}`).join(" ")}`
+          : "已清空频道默认标签",
+      );
+    } catch (err) {
+      hapticNotify("error");
+      onToast(err instanceof Error ? err.message : "保存默认标签失败");
+    } finally {
+      if (mountedRef.current) setSavingChannelTags(false);
+    }
+  };
 
   useEffect(() => {
     const hasActive = (data?.stats.active_tasks || 0) > 0 || (data?.stats.active_batches || 0) > 0;
@@ -81,20 +129,24 @@ export function OverviewPage({
   }, [data?.stats.active_tasks, data?.stats.active_batches]);
 
   const handleQuickSync = async () => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
     hapticLight();
-    setBusyAction("sync");
+    setBusyActionSync("sync");
     try {
       const job = await api.syncLibrary({
         include_media: true,
         direction: "primary_to_backup",
       });
+      if (!mountedRef.current) return;
       onToast(job.progress || "已启动一键同步漫画库...");
       if (syncPollRef.current !== null) {
         window.clearInterval(syncPollRef.current);
       }
       let pollErrs = 0;
+      let pollInFlight = false;
       syncPollRef.current = window.setInterval(async () => {
+        if (pollInFlight) return;
+        pollInFlight = true;
         try {
           const latest = await api.getJob(job.id);
           pollErrs = 0;
@@ -104,7 +156,7 @@ export function OverviewPage({
               syncPollRef.current = null;
             }
             if (!mountedRef.current) return;
-            setBusyAction(null);
+            setBusyActionSync(null);
             if (latest.status === "COMPLETED") {
               hapticNotify("success");
               onToast(latest.progress || "漫画库同步完成");
@@ -121,25 +173,29 @@ export function OverviewPage({
               syncPollRef.current = null;
             }
             if (mountedRef.current) {
-              setBusyAction(null);
+              setBusyActionSync(null);
               onToast("同步进度查询中断，请稍后刷新查看");
             }
           }
+        } finally {
+          pollInFlight = false;
         }
       }, 1000);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "启动同步失败");
-      setBusyAction(null);
+      setBusyActionSync(null);
     }
   };
 
   const handleBackup = async () => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
     hapticLight();
-    setBusyAction("backup");
+    setBusyActionSync("backup");
     try {
       const res = await api.backupR2();
+      if (!mountedRef.current) return;
       const summary = Array.isArray(res.results) && res.results.length > 0
         ? res.results
             .map((r) => `${r.target === "cloud" ? "云端" : "本地"}${r.ok ? "✓" : "✗"}`)
@@ -153,18 +209,21 @@ export function OverviewPage({
         onToast(`漫画库备份完成：${res.manga_count} 本（${summary}）`);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "备份失败");
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current) setBusyActionSync(null);
     }
   };
 
   const handleProbeChannel = async () => {
+    if (busyActionRef.current) return;
     hapticLight();
-    setBusyAction("channel");
+    setBusyActionSync("channel");
     try {
       const probes = await api.runNodeProbes(true);
+      if (!mountedRef.current) return;
       if (probes.channel.ok) {
         hapticNotify("success");
         const delHint = probes.channel.can_delete_messages ? "含删帖权限" : "无删帖权限";
@@ -174,23 +233,29 @@ export function OverviewPage({
         onToast(`频道异常：${probes.channel.error || "不可达"}`);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "探测失败");
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current) setBusyActionSync(null);
     }
   };
 
   const handleUpdate = async () => {
-    setBusyAction("update");
+    if (busyActionRef.current) return;
+    setBusyActionSync("update");
     try {
       const job = await api.triggerUpdate(false);
+      if (!mountedRef.current) return;
       setConfirmUpdate(false);
       onToast(job.progress || "已触发更新检查...");
       if (updatePollRef.current !== null) {
         window.clearInterval(updatePollRef.current);
       }
+      let pollInFlight = false;
       updatePollRef.current = window.setInterval(async () => {
+        if (pollInFlight) return;
+        pollInFlight = true;
         try {
           const latest = await api.getJob(job.id);
           if (latest.status !== "RUNNING") {
@@ -199,7 +264,7 @@ export function OverviewPage({
               updatePollRef.current = null;
             }
             if (!mountedRef.current) return;
-            setBusyAction(null);
+            setBusyActionSync(null);
             if (latest.status === "COMPLETED") {
               hapticNotify("success");
               onToast(latest.progress || "更新完成");
@@ -214,19 +279,22 @@ export function OverviewPage({
             updatePollRef.current = null;
           }
           if (mountedRef.current) {
-            setBusyAction(null);
+            setBusyActionSync(null);
             onToast(
               err instanceof Error
                 ? `更新状态查询中断（若正在重启请稍后刷新）：${err.message}`
                 : "更新状态查询中断，若正在重启请稍后刷新",
             );
           }
+        } finally {
+          pollInFlight = false;
         }
       }, 1500);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "触发更新失败");
-      setBusyAction(null);
+      setBusyActionSync(null);
     }
   };
 
@@ -443,6 +511,45 @@ export function OverviewPage({
             </button>
           )}
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">频道默认标签</h2>
+          {channelTagsSaved.length > 0 && (
+            <span class="badge badge-info">{channelTagsSaved.length} 个</span>
+          )}
+        </div>
+        <div class="top-sub" style={{ marginBottom: "8px" }}>
+          发布到频道时自动前置附加这些标签（不影响数据库原始标签），多个标签用逗号或换行分隔，留空保存可清空。
+        </div>
+        <div class="row wrap" style={{ gap: "8px" }}>
+          <input
+            type="text"
+            class="input"
+            style={{ flex: 1, minWidth: "180px" }}
+            placeholder="例如：原创, 汉化, 全彩"
+            value={channelTagsInput}
+            disabled={!channelTagsLoaded || savingChannelTags}
+            onInput={(e) => setChannelTagsInput((e.target as HTMLInputElement).value)}
+          />
+          <button
+            class="btn btn-sm btn-primary"
+            disabled={!channelTagsLoaded || savingChannelTags}
+            onClick={handleSaveChannelTags}
+          >
+            {savingChannelTags ? "保存中..." : "保存"}
+          </button>
+        </div>
+        {channelTagsSaved.length > 0 && (
+          <div class="row wrap" style={{ gap: "6px", marginTop: "8px" }}>
+            {channelTagsSaved.map((tag) => (
+              <span key={tag} class="badge badge-muted">
+                #{tag.replace(/\s+/g, "_")}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       <div class="card">

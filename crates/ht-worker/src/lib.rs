@@ -170,7 +170,7 @@ impl WorkerContext {
         self.cleanup_orphaned_staging();
 
         while !cancel.is_cancelled() {
-            match self.run_once().await {
+            match self.run_once(&cancel).await {
                 true => {}
                 false => {
                     tokio::select! {
@@ -182,7 +182,7 @@ impl WorkerContext {
         }
     }
 
-    async fn run_once(&self) -> bool {
+    async fn run_once(&self, cancel: &CancellationToken) -> bool {
         self.touch_heartbeat();
         if self.has_resume_disk() {
             let _ = self.db.resume_paused_disk();
@@ -215,7 +215,7 @@ impl WorkerContext {
                 90.0,
                 10.0,
             ) {
-                self.execute_local_shard(sb).await;
+                self.execute_local_shard(sb, cancel).await;
                 return true;
             }
             let shard_grace = if self
@@ -242,7 +242,7 @@ impl WorkerContext {
                 Ok(Some(b)) => b,
                 _ => return false,
             };
-            self.execute_multi_node_download(bundle.task).await;
+            self.execute_multi_node_download(bundle.task, cancel).await;
             return true;
         }
 
@@ -254,15 +254,15 @@ impl WorkerContext {
         *self.current_task_id.lock().await = Some(task_id.clone());
         let mut preserve_staging = false;
 
-        match self.execute_single_node(&task).await {
+        match self.execute_single_node(&task, cancel).await {
             Ok(()) => {
-                for wait_ms in [0u64, 150, 400] {
+                for wait_ms in [0u64, 200, 600, 1500, 3000] {
                     if wait_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
                     match self.db.finish_task(&task_id, "COMPLETED", None, None) {
                         Ok(()) => break,
-                        Err(e) if e.retryable() && wait_ms < 400 => {
+                        Err(e) if e.retryable() && wait_ms < 3000 => {
                             warn!(task = %task_id, error = %e, "finish_task_completed_retrying");
                         }
                         Err(e) => {
@@ -334,13 +334,13 @@ impl WorkerContext {
         true
     }
 
-    async fn execute_multi_node_download(&self, task: TaskRow) {
+    async fn execute_multi_node_download(&self, task: TaskRow, cancel: &CancellationToken) {
         let task_id = task.id.clone();
         let lease_token = task.lease_token.clone().unwrap_or_default();
         *self.current_task_id.lock().await = Some(task_id.clone());
         let mut preserve_staging = false;
 
-        let hb_cancel = CancellationToken::new();
+        let hb_cancel = cancel.child_token();
         let hb_ctx = self.clone();
         let hb_tid = task_id.clone();
         let hb_tok = lease_token.clone();
@@ -373,7 +373,7 @@ impl WorkerContext {
         let res = self.download_and_upload(&task, Some(&lease_token), &hb_cancel).await;
         match res {
             Ok(()) => {
-                for wait_ms in [0u64, 150, 400] {
+                for wait_ms in [0u64, 200, 600, 1500, 3000] {
                     if wait_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
@@ -382,7 +382,7 @@ impl WorkerContext {
                         .complete_task_download(&task_id, "local", &lease_token, None)
                     {
                         Ok(_) => break,
-                        Err(e) if e.retryable() && wait_ms < 400 => {
+                        Err(e) if e.retryable() && wait_ms < 3000 => {
                             warn!(task = %task_id, error = %e, "complete_task_download_retrying");
                         }
                         Err(e) => {
@@ -444,12 +444,15 @@ impl WorkerContext {
         }
     }
 
-    async fn execute_single_node(&self, task: &TaskRow) -> Result<(), JobError> {
-        let cancel = CancellationToken::new();
-        self.download_and_upload(task, None, &cancel).await?;
+    async fn execute_single_node(
+        &self,
+        task: &TaskRow,
+        cancel: &CancellationToken,
+    ) -> Result<(), JobError> {
+        self.download_and_upload(task, None, cancel).await?;
         let manga = decode_manga(&task.snapshot)
             .map_err(|e| JobError::job("BAD_SNAPSHOT", format!("解析任务快照失败: {e}"), false))?;
-        self.publish_manga_from_chapters(task, &manga).await
+        self.publish_manga_from_chapters(task, &manga, cancel).await
     }
 
     async fn download_and_upload(
@@ -635,9 +638,23 @@ impl WorkerContext {
                 let Some(joined) = next else {
                     break;
                 };
-                let res = joined.map_err(|e| {
-                    JobError::job("INTERNAL", format!("下载任务异常中止: {e}"), true)
-                })??;
+                let res = match joined {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(JobError::job(
+                            "INTERNAL",
+                            format!("下载任务异常中止: {e}"),
+                            true,
+                        ));
+                    }
+                };
                 descramble_map.insert(res.0, res.1);
             }
 
@@ -655,6 +672,9 @@ impl WorkerContext {
 
             let mut image_urls = Vec::with_capacity(pages.len());
             for page in &pages {
+                if cancel_tok.is_cancelled() {
+                    return Err(JobError::cancelled());
+                }
                 self.check_task(task_id, lease_token)?;
                 let candidates = staged_pages(&ch_stage, page.number);
                 if candidates.len() != 1 {
@@ -827,6 +847,7 @@ impl WorkerContext {
         &self,
         task: &TaskRow,
         manga: &Manga,
+        cancel: &CancellationToken,
     ) -> Result<(), JobError> {
         let task_id = &task.id;
         let records = self.db.chapters(task.manga_id)?;
@@ -837,6 +858,9 @@ impl WorkerContext {
 
         let mut published_any = false;
         for rec in &records {
+            if cancel.is_cancelled() {
+                return Err(JobError::cancelled());
+            }
             self.check_task(task_id, None)?;
             if rec
                 .telegraph_url
@@ -962,7 +986,10 @@ impl WorkerContext {
                     ..Default::default()
                 },
             );
-            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(JobError::cancelled()),
+                _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
+            }
         }
         self.check_task(task_id, None)?;
         let _ = self.db.update_task(
@@ -989,8 +1016,11 @@ impl WorkerContext {
         } else {
             0.0
         };
-        let msg_id = self
-            .publisher
+        let active_tags = self
+            .db
+            .get_channel_default_tags(&self.publisher.default_tags);
+        let live_publisher = self.publisher.clone().with_default_tags(active_tags);
+        let msg_id = live_publisher
             .publish(
                 &manga_out,
                 &ch_refs,
@@ -1012,6 +1042,7 @@ impl WorkerContext {
 
     pub async fn run_master_publisher_loop(&self, cancel: CancellationToken) {
         while !cancel.is_cancelled() {
+            self.touch_heartbeat();
             let task = match self.db.claim_publish_task() {
                 Ok(Some(t)) => t,
                 _ => {
@@ -1036,15 +1067,15 @@ impl WorkerContext {
                 }
             };
             info!(task = %task_id, "master_publisher_started");
-            match self.publish_manga_from_chapters(&task, &manga).await {
+            match self.publish_manga_from_chapters(&task, &manga, &cancel).await {
                 Ok(()) => {
-                    for wait_ms in [0u64, 150, 400] {
+                    for wait_ms in [0u64, 200, 600, 1500, 3000] {
                         if wait_ms > 0 {
                             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         }
                         match self.db.finish_task(&task_id, "COMPLETED", None, None) {
                             Ok(()) => break,
-                            Err(e) if e.retryable() && wait_ms < 400 => {
+                            Err(e) if e.retryable() && wait_ms < 3000 => {
                                 warn!(task = %task_id, error = %e, "master_publisher_finish_retrying");
                             }
                             Err(e) => {
@@ -1101,6 +1132,7 @@ impl WorkerContext {
 
     pub async fn run_lease_reaper_loop(&self, cancel: CancellationToken) {
         while !cancel.is_cancelled() {
+            self.touch_heartbeat();
             if let Err(e) = self.db.reclaim_expired_leases() {
                 debug!(error = %e, "lease_reaper_error");
             }
@@ -1122,7 +1154,10 @@ impl WorkerContext {
                 skip_until.retain(|_, until| *until > Instant::now());
                 let excluded: Vec<String> = skip_until.keys().cloned().collect();
                 if let Ok(Some(task)) = self.db.next_task_to_shard(&excluded) {
-                    match self.plan_single_task_shards(&task, shard_cfg.shard_pages).await {
+                    match self
+                        .plan_single_task_shards(&task, shard_cfg.shard_pages, &cancel)
+                        .await
+                    {
                         Ok(count) if count > 0 => {
                             info!(task = %task.id, shards = count, "task_sharded");
                         }
@@ -1163,6 +1198,7 @@ impl WorkerContext {
         &self,
         task: &TaskRow,
         shard_pages: usize,
+        cancel: &CancellationToken,
     ) -> Result<usize, JobError> {
         let manga = decode_manga(&task.snapshot)
             .map_err(|e| JobError::job("BAD_SNAPSHOT", format!("解析任务快照失败: {e}"), false))?;
@@ -1179,6 +1215,9 @@ impl WorkerContext {
         let policy = self.settings.image_policy();
         let mut plan_chapters = Vec::with_capacity(matched.len());
         for rec in &matched {
+            if cancel.is_cancelled() {
+                return Err(JobError::cancelled());
+            }
             if rec
                 .telegraph_url
                 .as_deref()
@@ -1219,13 +1258,14 @@ impl WorkerContext {
             .create_task_shards(&task.id, &plan_chapters, shard_pages, online_nodes)
     }
 
-    async fn execute_local_shard(&self, bundle: ClaimedShardBundle) {
+    async fn execute_local_shard(&self, bundle: ClaimedShardBundle, cancel: &CancellationToken) {
         let shard_id = bundle.shard.id.clone();
         let task_id = bundle.task.id.clone();
         let lease_token = bundle.shard.lease_token.clone().unwrap_or_default();
         *self.current_task_id.lock().await = Some(task_id.clone());
+        let mut preserve_staging = false;
 
-        let hb_cancel = CancellationToken::new();
+        let hb_cancel = cancel.child_token();
         let hb_ctx = self.clone();
         let hb_sid = shard_id.clone();
         let hb_tok = lease_token.clone();
@@ -1258,7 +1298,7 @@ impl WorkerContext {
         let res = self.run_local_shard(&bundle, &lease_token, &hb_cancel).await;
         match res {
             Ok(page_urls) => {
-                for wait_ms in [0u64, 150, 400] {
+                for wait_ms in [0u64, 200, 600, 1500, 3000] {
                     if wait_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
@@ -1267,7 +1307,7 @@ impl WorkerContext {
                         .complete_shard(&shard_id, "local", &lease_token, &page_urls)
                     {
                         Ok(_) => break,
-                        Err(e) if e.retryable() && wait_ms < 400 => {
+                        Err(e) if e.retryable() && wait_ms < 3000 => {
                             warn!(shard = %shard_id, error = %e, "complete_shard_retrying");
                         }
                         Err(e) => {
@@ -1296,6 +1336,7 @@ impl WorkerContext {
             Err(err) => {
                 let jitter: f64 = rand::thread_rng().gen();
                 let delay = if err.retryable() {
+                    preserve_staging = true;
                     err.delay().max(2.0 + jitter)
                 } else {
                     0.0
@@ -1317,8 +1358,10 @@ impl WorkerContext {
         hb_cancel.cancel();
         let _ = hb_handle.await;
         *self.current_task_id.lock().await = None;
-        if let Ok(stage) = contained(&self.storage_root.join("staging"), &shard_id) {
-            let _ = std::fs::remove_dir_all(stage);
+        if !preserve_staging {
+            if let Ok(stage) = contained(&self.storage_root.join("staging"), &shard_id) {
+                let _ = std::fs::remove_dir_all(stage);
+            }
         }
     }
 
@@ -1338,8 +1381,20 @@ impl WorkerContext {
         let policy = self.settings.image_policy();
         let sem = Arc::new(Semaphore::new(policy.download_concurrency.max(1)));
         let mut join_set = tokio::task::JoinSet::new();
+        let mut segs_map: HashMap<u32, usize> = HashMap::new();
 
         for page in &pages {
+            if !staged_pages(&stage_dir, page.number).is_empty() {
+                let segs_file = stage_dir.join(format!("{:06}.segs", page.number));
+                if let Ok(raw) = std::fs::read_to_string(&segs_file) {
+                    if let Ok(s) = raw.trim().parse::<usize>() {
+                        if s > 1 {
+                            segs_map.insert(page.number, s);
+                        }
+                    }
+                }
+                continue;
+            }
             let sem = sem.clone();
             let p_clone = page.clone();
             let prov = provider.clone();
@@ -1363,16 +1418,31 @@ impl WorkerContext {
                         return Err(e);
                     }
                 };
+                let segs_file = stage.join(format!("{:06}.segs", p_clone.number));
+                if segs > 1 {
+                    tokio::fs::write(&segs_file, segs.to_string())
+                        .await
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&part);
+                            JobError::job(
+                                "FILESYSTEM",
+                                format!("写入反混淆元数据失败: {e}"),
+                                true,
+                            )
+                        })?;
+                }
                 let final_path = stage.join(format!("{:06}{ext}", p_clone.number));
                 tokio::fs::rename(&part, &final_path).await.map_err(|e| {
                     let _ = std::fs::remove_file(&part);
+                    if segs > 1 {
+                        let _ = std::fs::remove_file(&segs_file);
+                    }
                     JobError::job("FILESYSTEM", format!("保存图片失败: {e}"), false)
                 })?;
                 Ok::<(u32, usize), JobError>((p_clone.number, segs))
             });
         }
 
-        let mut segs_map: HashMap<u32, usize> = HashMap::new();
         loop {
             let next = tokio::select! {
                 _ = cancel_tok.cancelled() => {
@@ -1385,8 +1455,19 @@ impl WorkerContext {
             let Some(joined) = next else {
                 break;
             };
-            let (pg, segs) = joined
-                .map_err(|e| JobError::job("INTERNAL", format!("分片下载异常: {e}"), true))??;
+            let (pg, segs) = match joined {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(e);
+                }
+                Err(e) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(JobError::job("INTERNAL", format!("分片下载异常: {e}"), true));
+                }
+            };
             if segs > 1 {
                 segs_map.insert(pg, segs);
             }
@@ -1407,6 +1488,13 @@ impl WorkerContext {
         let mut page_urls: BTreeMap<u32, Vec<String>> = BTreeMap::new();
 
         for page in &pages {
+            self.touch_heartbeat();
+            if cancel_tok.is_cancelled() {
+                return Err(JobError::cancelled());
+            }
+            if self.has_low_disk() {
+                return Err(JobError::disk_low());
+            }
             let (_sh, t) = self
                 .db
                 .verify_shard_lease(&bundle.shard.id, "local", lease_token)
@@ -1444,6 +1532,8 @@ impl WorkerContext {
             })
             .await
             .map_err(|e| JobError::job("INTERNAL", format!("图片处理线程失败: {e}"), false))??;
+            let segs_file = stage_dir.join(format!("{:06}.segs", page.number));
+            let _ = tokio::fs::remove_file(&segs_file).await;
 
             let total_slices = upload_files.len();
             let mut urls = Vec::with_capacity(total_slices);

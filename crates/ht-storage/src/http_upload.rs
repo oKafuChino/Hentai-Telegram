@@ -12,14 +12,44 @@ const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_UPLOAD_RESP_BYTES: usize = 64 * 1024;
 
 async fn read_bounded_file(file_path: &Path) -> Result<Vec<u8>, JobError> {
-    let meta = tokio::fs::symlink_metadata(file_path).await.map_err(|e| {
+    use tokio::io::AsyncReadExt;
+
+    let pre_meta = tokio::fs::symlink_metadata(file_path).await.map_err(|e| {
         JobError::job(
             "FILESYSTEM",
             format!("读取待上传图片元数据失败: {e}"),
             false,
         )
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err(JobError::job(
+            "FILESYSTEM",
+            "拒绝上传符号链接或非普通文件",
+            false,
+        ));
+    }
+    let file = tokio::fs::File::open(file_path).await.map_err(|e| {
+        JobError::job("FILESYSTEM", format!("打开待上传图片失败: {e}"), false)
+    })?;
+    let meta = file.metadata().await.map_err(|e| {
+        JobError::job(
+            "FILESYSTEM",
+            format!("读取待上传图片元数据失败: {e}"),
+            false,
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_meta.dev() != meta.dev() || pre_meta.ino() != meta.ino() {
+            return Err(JobError::job(
+                "FILESYSTEM",
+                "待上传图片在打开期间发生变化",
+                false,
+            ));
+        }
+    }
+    if !meta.is_file() {
         return Err(JobError::job(
             "FILESYSTEM",
             "拒绝上传符号链接或非普通文件",
@@ -33,9 +63,25 @@ async fn read_bounded_file(file_path: &Path) -> Result<Vec<u8>, JobError> {
             false,
         ));
     }
-    tokio::fs::read(file_path)
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MEDIA_BYTES as usize));
+    file.take(MAX_MEDIA_BYTES + 1)
+        .read_to_end(&mut bytes)
         .await
-        .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传图片失败: {e}"), false))
+        .map_err(|e| JobError::job("FILESYSTEM", format!("读取待上传图片失败: {e}"), false))?;
+    if bytes.len() as u64 > MAX_MEDIA_BYTES {
+        return Err(JobError::job(
+            "SIZE_LIMIT",
+            "待上传图片体积超出上限 (64 MiB)",
+            false,
+        ));
+    }
+    Ok(bytes)
+}
+
+fn is_valid_http_media_url(raw: &str) -> bool {
+    !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        && reqwest::Url::parse(raw)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
 }
 
 async fn read_text_bounded(resp: reqwest::Response, max_bytes: usize) -> String {
@@ -103,10 +149,11 @@ pub async fn upload_presigned_s3(
                 }
                 let text = read_text_bounded(resp, MAX_UPLOAD_RESP_BYTES).await;
                 let snippet: String = text.chars().take(180).collect();
+                let retryable = !matches!(code, 400 | 401 | 404 | 405 | 413);
                 return Err(JobError::job(
                     "UPLOAD_ERROR",
                     format!("预签名直传失败 HTTP {code}: {snippet}"),
-                    true,
+                    retryable,
                 ));
             }
             Err(e) => {
@@ -178,10 +225,7 @@ pub async fn upload_catbox(
                     .await
                     .trim()
                     .to_string();
-                if code == 200
-                    && (text.starts_with("https://") || text.starts_with("http://"))
-                    && !text.chars().any(char::is_whitespace)
-                {
+                if code == 200 && is_valid_http_media_url(&text) {
                     return Ok(text);
                 }
                 if (code == 429 || code >= 500) && attempt < 2 {
@@ -189,17 +233,18 @@ pub async fn upload_catbox(
                     continue;
                 }
                 let snippet: String = text.chars().take(180).collect();
+                let retryable = !matches!(code, 400 | 401 | 404 | 405 | 413);
                 return Err(JobError::job(
                     "TELEGRAPH_ERROR",
                     format!("Catbox 上传失败 HTTP {code}: {snippet}"),
-                    true,
+                    retryable,
                 ));
             }
             Err(e) => {
                 if attempt == 2 {
                     return Err(JobError::job(
                         "TELEGRAPH_ERROR",
-                        format!("Catbox 连接失败: {e}"),
+                        format!("Catbox 连接失败: {}", e.without_url()),
                         true,
                     ));
                 }
@@ -256,13 +301,14 @@ pub async fn upload_telegraph_proxy(
                         tokio::time::sleep(Duration::from_secs(1 + attempt)).await;
                         continue;
                     }
+                    let retryable = !matches!(code, 400 | 401 | 404 | 405 | 413);
                     return Err(JobError::job(
                         "TELEGRAPH_ERROR",
                         format!(
                             "HTTP {code}: {}",
                             text.chars().take(180).collect::<String>()
                         ),
-                        true,
+                        retryable,
                     ));
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(&text) {
@@ -273,9 +319,19 @@ pub async fn upload_telegraph_proxy(
                         .and_then(|v| v.as_str())
                     {
                         if src.starts_with("http://") || src.starts_with("https://") {
+                            if !is_valid_http_media_url(src) {
+                                return Err(JobError::job(
+                                    "UPLOAD_ERROR",
+                                    "代理上传返回的链接格式无效",
+                                    true,
+                                ));
+                            }
                             return Ok(src.to_string());
                         }
-                        if !src.starts_with('/') || src.starts_with("//") {
+                        if !src.starts_with('/')
+                            || src.starts_with("//")
+                            || src.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
                             return Err(JobError::job(
                                 "UPLOAD_ERROR",
                                 "代理上传返回的相对路径无效",
@@ -301,17 +357,25 @@ pub async fn upload_telegraph_proxy(
                                 ));
                             }
                         };
-                        return Ok(format!("{base}{src}"));
+                        let joined = format!("{base}{src}");
+                        if !is_valid_http_media_url(&joined) {
+                            return Err(JobError::job(
+                                "UPLOAD_ERROR",
+                                "代理上传返回的拼接链接无效",
+                                true,
+                            ));
+                        }
+                        return Ok(joined);
                     }
                     if let Some(u) = val
                         .get("url")
                         .or_else(|| val.get("src"))
                         .and_then(|v| v.as_str())
                     {
-                        if !u.starts_with("http://") && !u.starts_with("https://") {
+                        if !is_valid_http_media_url(u) {
                             return Err(JobError::job(
                                 "UPLOAD_ERROR",
-                                "代理上传返回了非 HTTP(S) 链接",
+                                "代理上传返回了无效的 HTTP(S) 链接",
                                 true,
                             ));
                         }
@@ -326,9 +390,7 @@ pub async fn upload_telegraph_proxy(
                     }
                 }
                 let trimmed = text.trim();
-                if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-                    && !trimmed.chars().any(char::is_whitespace)
-                {
+                if is_valid_http_media_url(trimmed) {
                     return Ok(trimmed.to_string());
                 }
                 return Err(JobError::job(
@@ -344,7 +406,7 @@ pub async fn upload_telegraph_proxy(
                 if attempt == 2 {
                     return Err(JobError::job(
                         "TELEGRAPH_ERROR",
-                        format!("代理上传连接失败: {e}"),
+                        format!("代理上传连接失败: {}", e.without_url()),
                         true,
                     ));
                 }

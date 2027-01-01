@@ -22,6 +22,7 @@ ALLOW_UNVERIFIED=0
 SERVICE_NAME="hentai-telegram-agent"
 TMP_BUILD=""
 TMP_BIN=""
+TMP_ENV=""
 INSTALLED_ALPINE_DEPS=""
 INSTALLED_APT_DEPS=""
 INSTALLED_RUSTUP=0
@@ -35,6 +36,9 @@ HAD_ROOT_RUSTUP=0
 [ -e "/root/.rustup" ] && HAD_ROOT_RUSTUP=1
 
 cleanup() {
+  if [ -n "$TMP_ENV" ] && [ -f "$TMP_ENV" ]; then
+    rm -f "$TMP_ENV"
+  fi
   if [ -n "$TMP_BIN" ] && [ -f "$TMP_BIN" ]; then
     rm -f "$TMP_BIN"
   fi
@@ -233,6 +237,7 @@ JM_API_DOMAINS=$JM_API_DOMAINS
 EOF
 chmod 600 "$TMP_ENV"
 mv -f "$TMP_ENV" "$ENV_FILE"
+TMP_ENV=""
 umask "$OLD_UMASK"
 
 echo "[1/3] 检测到系统: ${OS_FAMILY} (${ARCH})，正在准备原生 Rust Agent..."
@@ -451,7 +456,8 @@ ReadWritePaths="$CACHE_DIR"
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now "$SERVICE_NAME"
+  systemctl enable "$SERVICE_NAME"
+  systemctl restart "$SERVICE_NAME"
   echo "✅ 安装完成！查看日志: journalctl -u $SERVICE_NAME -f"
 elif [ "$(id -u)" -eq 0 ] && command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
   echo "[3/3] 配置并启动 Alpine OpenRC 服务 ($SERVICE_NAME)..."

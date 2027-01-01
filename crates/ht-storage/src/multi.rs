@@ -630,8 +630,8 @@ impl MultiStorage {
 
         let prefix = s3.key_prefix();
         match s3.list_objects(prefix, MAX_SYNC_OBJECTS).await {
-            Ok(entries) => {
-                if entries.len() >= MAX_SYNC_OBJECTS {
+            Ok((entries, cloud_truncated)) => {
+                if cloud_truncated {
                     truncated = true;
                 }
                 let mut cloud_map: BTreeMap<String, u64> = BTreeMap::new();
@@ -733,15 +733,16 @@ impl MultiStorage {
 
         let prefix = s3.key_prefix().to_string();
         let bak_key = s3.library_backup_key();
-        let cloud_entries = match s3.list_objects(&prefix, MAX_SYNC_OBJECTS).await {
-            Ok(list) => list,
+        let (cloud_entries, cloud_truncated) = match s3.list_objects(&prefix, MAX_SYNC_OBJECTS).await
+        {
+            Ok(res_pair) => res_pair,
             Err(e) => {
                 res.failed_count += 1;
                 push_error_sample(&mut res.errors, format!("扫描云端对象列表失败: {e}"));
                 return res;
             }
         };
-        if cloud_entries.len() >= MAX_SYNC_OBJECTS {
+        if cloud_truncated {
             res.truncated = true;
         }
         let mut cloud_map: BTreeMap<String, (String, u64)> = BTreeMap::new();
@@ -783,7 +784,12 @@ impl MultiStorage {
         let union_keys: BTreeSet<&String> = local_map.keys().chain(cloud_map.keys()).collect();
         res.skipped_existing = union_keys
             .iter()
-            .filter(|k| local_map.contains_key(**k) && cloud_map.contains_key(**k))
+            .filter(|k| {
+                matches!(
+                    (local_map.get(**k), cloud_map.get(**k)),
+                    (Some(ls), Some((_, cs))) if ls == cs
+                )
+            })
             .count();
 
         let total_ops = to_upload.len() + to_download.len();
@@ -941,8 +947,8 @@ impl MultiStorage {
 
         on_progress("正在扫描云端对象存储中的全部漫画文件...");
         let prefix = s3.key_prefix().to_string();
-        let cloud_entries = s3.list_objects(&prefix, MAX_SYNC_OBJECTS).await?;
-        res.truncated = cloud_entries.len() >= MAX_SYNC_OBJECTS;
+        let (cloud_entries, cloud_truncated) = s3.list_objects(&prefix, MAX_SYNC_OBJECTS).await?;
+        res.truncated = cloud_truncated;
 
         let mut cloud_map: BTreeMap<String, (String, u64)> = BTreeMap::new();
         for entry in cloud_entries {
@@ -1062,13 +1068,13 @@ impl MultiStorage {
             .get("exported_at")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        self.backup_encoded_payload(&encoded, manga_count, exported_at)
+        self.backup_encoded_payload(encoded, manga_count, exported_at)
             .await
     }
 
     pub async fn backup_encoded_payload(
         &self,
-        encoded: &[u8],
+        encoded: Vec<u8>,
         manga_count: u64,
         exported_at: f64,
     ) -> BackupSyncResult {
@@ -1116,12 +1122,13 @@ impl MultiStorage {
         let mut primary_ok = false;
         let mut backup_ok: Option<bool> = None;
         let mut primary_key = String::new();
+        let mut encoded_opt = Some(encoded);
 
         for (idx, target) in order.iter().copied().enumerate() {
             let role = if idx == 0 { "primary" } else { "backup" };
             let outcome = match target {
                 StorageTarget::Local => match &self.local {
-                    Some(local) => match local.upload_json_bytes(encoded).await {
+                    Some(local) => match local.upload_json_bytes(encoded_opt.as_deref().unwrap_or(&[])).await {
                         Ok(path) => {
                             if idx == 0 {
                                 primary_key = local.library_backup_key();
@@ -1156,10 +1163,15 @@ impl MultiStorage {
                 StorageTarget::Cloud => match &self.s3 {
                     Some(s3) if s3.is_configured() => {
                         let key = s3.library_backup_key();
+                        let body = if idx + 1 < order.len() {
+                            encoded_opt.as_ref().cloned().unwrap_or_default()
+                        } else {
+                            encoded_opt.take().unwrap_or_default()
+                        };
                         match s3
                             .upload_bytes(
                                 &key,
-                                encoded.to_vec(),
+                                body,
                                 "application/json; charset=utf-8",
                                 "no-store",
                             )
@@ -1456,7 +1468,7 @@ fn normalize_cloud_media_key(full_key: &str, prefix: &str, backup_key: &str) -> 
     }
     if rel
         .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.'))
+        .any(|seg| crate::local::validate_storage_id(seg).is_err())
     {
         return None;
     }

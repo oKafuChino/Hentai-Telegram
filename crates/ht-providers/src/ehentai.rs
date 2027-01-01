@@ -55,13 +55,45 @@ fn reload_token_re() -> &'static Regex {
 }
 
 fn unescape_html_basic(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&amp;", "&")
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&i| i > 0 && i <= 10) {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                "nbsp" => Some(' '),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => u32::from_str_radix(&ent[2..], 16)
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .and_then(char::from_u32),
+                _ if ent.starts_with('#') => ent[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v != 0)
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 #[derive(Debug, Default)]
@@ -136,15 +168,14 @@ pub fn parse_gallery_html(html: &str) -> ParsedGalleryPage {
         .or_else(|| html.find("id='gdt'"))
     {
         let tail = &html[idx..];
-        let end = tail
-            .find("id=\"cdiv\"")
-            .or_else(|| tail.find("id='cdiv'"))
-            .or_else(|| tail.find("class=\"gtb\""))
-            .or_else(|| tail.find("class='gtb'"))
+        let end = ["id=\"cdiv\"", "id='cdiv'", "class=\"gtb\"", "class='gtb'"]
+            .into_iter()
+            .filter_map(|m| tail.find(m))
+            .min()
             .unwrap_or(tail.len());
         &tail[..end]
     } else {
-        html
+        ""
     };
     for caps in gdt_section_re().captures_iter(search_slice) {
         out.page_links.push(unescape_html_basic(&caps[1]));
@@ -323,7 +354,7 @@ impl EHentaiProvider {
         if site && matches!(status, 404 | 410) {
             return Err(self.err("NOT_FOUND", "画廊或图片页面不存在"));
         }
-        if !site && matches!(status, 403 | 404 | 410) {
+        if !site && matches!(status, 301 | 302 | 303 | 307 | 308 | 403 | 404 | 410) {
             return Err(JobError::job(
                 "IMAGE_SERVER",
                 format!("{} 图片服务器返回 HTTP {status}", self.name),
@@ -436,6 +467,7 @@ impl EHentaiProvider {
         let mut pages: BTreeMap<u32, Page> = BTreeMap::new();
         for page_index in 0..count {
             if page_index > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 html = self.fetch_html(&format!("{url}?p={page_index}")).await?;
             }
             let before = pages.len();

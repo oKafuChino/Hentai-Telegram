@@ -57,11 +57,13 @@ export function App() {
     setAuthError(null);
     try {
       const profile = await api.getMe();
+      if (!mountedRef.current) return;
       setMe(profile);
     } catch (err) {
+      if (!mountedRef.current) return;
       setAuthError(err instanceof Error ? err.message : "身份认证失败");
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 
@@ -82,8 +84,10 @@ export function App() {
   useEffect(() => {
     if (!me || tab === "overview") return;
     let cancelled = false;
+    let inFlight = false;
     const pollActive = async () => {
-      if (document.visibilityState !== "visible") return;
+      if (inFlight || document.visibilityState !== "visible") return;
+      inFlight = true;
       try {
         const res = await api.getOverview();
         if (!cancelled) {
@@ -91,6 +95,8 @@ export function App() {
         }
       } catch {
         // Ignore background badge refresh errors
+      } finally {
+        inFlight = false;
       }
     };
     pollActive();

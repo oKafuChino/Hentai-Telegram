@@ -4,9 +4,7 @@ use ht_core::security::UserService;
 use ht_core::{
     decode_manga, manga_display_id, manga_storage_id, Chapter, JobError, Manga, GALLERY_SOURCES,
 };
-use ht_db::{
-    ChapterPatch, Db, MangaPatch, MangaWithDetails, TaskPatch, TaskRow, TERMINAL_STATUSES,
-};
+use ht_db::{Db, MangaWithDetails, TaskRow, TERMINAL_STATUSES};
 use ht_providers::SourceProvider;
 use ht_storage::{LibrarySyncer, S3Client, StorageTarget, SyncDirection};
 use ht_telegraph::{is_valid_telegraph_url, IndexChapterLink, TelegraphClient};
@@ -15,7 +13,7 @@ use ht_tg_api::{ChannelPublisher, PublishChapterRef, TgClient};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +42,24 @@ impl Drop for BusyGuard<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
+    }
+}
+
+struct SubmitGuard<'a> {
+    map: &'a Mutex<HashMap<(String, String), usize>>,
+    key: (String, String),
+}
+
+impl Drop for SubmitGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(&self.key) {
+            if *cnt <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 }
 
@@ -102,6 +118,7 @@ pub struct TaskService {
     pub storage_root: PathBuf,
     deleting: Arc<Mutex<HashSet<(String, String)>>>,
     republishing: Arc<Mutex<HashSet<(String, String)>>>,
+    submitting: Arc<Mutex<HashMap<(String, String), usize>>>,
     deleting_all: Arc<AtomicBool>,
 }
 
@@ -134,6 +151,7 @@ impl TaskService {
             storage_root,
             deleting: Arc::new(Mutex::new(HashSet::new())),
             republishing: Arc::new(Mutex::new(HashSet::new())),
+            submitting: Arc::new(Mutex::new(HashMap::new())),
             deleting_all: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -174,6 +192,33 @@ impl TaskService {
         Ok(())
     }
 
+    fn acquire_submit_guard(
+        &self,
+        source: &str,
+        source_id: &str,
+    ) -> Result<SubmitGuard<'_>, JobError> {
+        let key = (source.to_string(), source_id.to_string());
+        let del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
+        let rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sub_guard = self.submitting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.deleting_all.load(Ordering::SeqCst) {
+            return Err(JobError::validation("正在清空漫画库，请稍后重试"));
+        }
+        if del_guard.contains(&key) {
+            return Err(JobError::validation("该漫画正在删除，请稍后重试"));
+        }
+        if rep_guard.contains(&key) {
+            return Err(JobError::validation(
+                "该漫画正在重新生成 Telegraph 页面，请稍后重试",
+            ));
+        }
+        *sub_guard.entry(key.clone()).or_insert(0) += 1;
+        Ok(SubmitGuard {
+            map: &self.submitting,
+            key,
+        })
+    }
+
     fn acquire_busy_guard(
         &self,
         source: &str,
@@ -183,8 +228,12 @@ impl TaskService {
         let key = (source.to_string(), source_id.to_string());
         let mut del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
         let mut rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        let sub_guard = self.submitting.lock().unwrap_or_else(|e| e.into_inner());
         if self.deleting_all.load(Ordering::SeqCst) {
             return Err(JobError::validation("正在清空漫画库，请稍后重试"));
+        }
+        if sub_guard.contains_key(&key) {
+            return Err(JobError::validation("该漫画正在提交入队，请稍后重试"));
         }
         if del_guard.contains(&key) {
             return Err(JobError::validation("该漫画正在删除，请稍后重试"));
@@ -303,7 +352,7 @@ impl TaskService {
         self.users
             .require_admin(user_id)
             .map_err(JobError::validation)?;
-        self.ensure_not_busy(source, source_id)?;
+        let _sub = self.acquire_submit_guard(source, source_id)?;
         self.db.check_submission(source, source_id, force)?;
         self.db
             .submit_task(&manga, user_id, chat_id, message_id, force)
@@ -348,7 +397,7 @@ impl TaskService {
         }
         let manga = decode_manga(&task.snapshot)
             .map_err(|e| JobError::job("BAD_SNAPSHOT", format!("解析任务快照失败: {e}"), false))?;
-        self.ensure_not_busy(&manga.source, &manga.source_id)?;
+        let _sub = self.acquire_submit_guard(&manga.source, &manga.source_id)?;
         self.db
             .check_submission(&manga.source, &manga.source_id, false)?;
         self.db
@@ -478,6 +527,10 @@ impl TaskService {
     fn acquire_exclusive_guard(&self) -> Result<AtomicFlagGuard<'_>, JobError> {
         let del_guard = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
         let rep_guard = self.republishing.lock().unwrap_or_else(|e| e.into_inner());
+        let sub_guard = self.submitting.lock().unwrap_or_else(|e| e.into_inner());
+        if !sub_guard.is_empty() {
+            return Err(JobError::validation("当前有提交入队操作正在进行，请稍后重试"));
+        }
         if !del_guard.is_empty() {
             return Err(JobError::validation("当前有删除操作正在进行，请稍后重试"));
         }
@@ -643,10 +696,13 @@ impl TaskService {
         if self.syncer.storage().is_cloud_enabled() {
             if let Some(ref s3) = self.s3 {
                 if s3.is_configured() {
-                    deleted_r2 = s3
+                    match s3
                         .delete_manga_objects(&manga_storage_id(source, source_id))
                         .await
-                        .unwrap_or(0);
+                    {
+                        Ok(n) => deleted_r2 = n,
+                        Err(e) => warn!(source, source_id, error = %e, "delete_cloud_objects_failed"),
+                    }
                 }
             }
         }
@@ -664,10 +720,13 @@ impl TaskService {
         .unwrap_or(0);
         if self.syncer.storage().is_local_enabled() {
             if let Some(local) = self.syncer.storage().local() {
-                deleted_local += local
+                match local
                     .delete_manga_objects(&manga_storage_id(source, source_id))
                     .await
-                    .unwrap_or(0);
+                {
+                    Ok(n) => deleted_local += n,
+                    Err(e) => warn!(source, source_id, error = %e, "delete_local_objects_failed"),
+                }
             }
         }
         let (del_chs, del_tasks) = info
@@ -718,9 +777,10 @@ impl TaskService {
         let mut del_tasks = 0usize;
         let mut del_local = 0usize;
 
+        let mut errors: Vec<String> = Vec::new();
         let mangas = self.db.list_manga_with_details()?;
         for m in mangas {
-            let r = self
+            match self
                 .delete_record(
                     &m.manga.source,
                     &m.manga.source_id,
@@ -728,20 +788,34 @@ impl TaskService {
                     tg,
                     channel_id,
                 )
-                .await?;
-            manga_cnt += 1;
-            del_ch_msgs += r.deleted_channel_msgs;
-            fail_ch_msgs += r.failed_channel_msgs;
-            if reason.is_none() {
-                reason = r.channel_delete_reason;
+                .await
+            {
+                Ok(r) => {
+                    manga_cnt += 1;
+                    del_ch_msgs += r.deleted_channel_msgs;
+                    fail_ch_msgs += r.failed_channel_msgs;
+                    if reason.is_none() {
+                        reason = r.channel_delete_reason;
+                    }
+                    del_tg += r.deleted_telegraph_count;
+                    del_r2 += r.deleted_r2_count;
+                    del_chs += r.deleted_chapters;
+                    del_tasks += r.deleted_tasks;
+                    del_local += r.deleted_local_files;
+                }
+                Err(e) => {
+                    let disp = manga_display_id(&m.manga.source, &m.manga.source_id);
+                    warn!(manga = %disp, error = %e, "delete_all_entry_failed");
+                    if errors.len() < 20 {
+                        errors.push(format!("{disp}: {e}"));
+                    }
+                }
             }
-            del_tg += r.deleted_telegraph_count;
-            del_r2 += r.deleted_r2_count;
-            del_chs += r.deleted_chapters;
-            del_tasks += r.deleted_tasks;
-            del_local += r.deleted_local_files;
         }
-        del_local += clear_storage_subdirs(&self.storage_root);
+        let storage_root = self.storage_root.clone();
+        del_local += tokio::task::spawn_blocking(move || clear_storage_subdirs(&storage_root))
+            .await
+            .unwrap_or(0);
         let _ = self.db.clear_batches();
         self.syncer.sync_to_r2(&self.db).await;
         Ok(serde_json::json!({
@@ -754,6 +828,8 @@ impl TaskService {
             "deleted_chapters": del_chs,
             "deleted_tasks": del_tasks,
             "deleted_local_files": del_local,
+            "failed_manga_count": errors.len(),
+            "errors": errors,
         }))
     }
 
@@ -955,7 +1031,11 @@ impl TaskService {
                 tags,
                 index_url: new_index.clone(),
             };
-            let new_msg_id = publisher
+            let active_tags = self
+                .db
+                .get_channel_default_tags(&publisher.default_tags);
+            let live_publisher = publisher.clone().with_default_tags(active_tags);
+            let new_msg_id = live_publisher
                 .publish(
                     &updated_manga,
                     &new_ch_refs,
@@ -979,38 +1059,23 @@ impl TaskService {
             }
         };
 
-        for (cid, primary, all) in new_ch_updates {
-            let tg_urls_json = if all.len() > 1 {
-                Some(serde_json::to_string(&all).unwrap_or_default())
-            } else {
-                None
-            };
-            self.db.update_chapter(
-                cid,
-                ChapterPatch {
-                    telegraph_url: Some(Some(primary)),
-                    telegraph_urls: Some(tg_urls_json),
-                    status: Some("COMPLETED".to_string()),
-                    ..Default::default()
-                },
-            )?;
+        let target_task_id = info
+            .tasks
+            .iter()
+            .find(|t| t.status == "COMPLETED")
+            .or_else(|| info.tasks.iter().find(|t| t.status != "FAILED"))
+            .or_else(|| info.tasks.first())
+            .map(|t| t.id.as_str());
+        if target_task_id.is_none() {
+            warn!(source, source_id, new_msg_id, "republish_missing_task_row_for_channel_msg");
         }
-        self.db.update_manga(
+        self.db.apply_republish_updates(
             info.manga.id,
-            MangaPatch {
-                index_url: Some(new_index.clone()),
-                ..Default::default()
-            },
+            &new_ch_updates,
+            new_index.as_deref(),
+            target_task_id,
+            new_msg_id,
         )?;
-        if let Some(latest) = info.tasks.first() {
-            self.db.update_task(
-                &latest.id,
-                TaskPatch {
-                    channel_message_id: Some(Some(new_msg_id)),
-                    ..Default::default()
-                },
-            )?;
-        }
 
         let old_msg_ids: Vec<i64> = {
             let mut seen = BTreeSet::new();

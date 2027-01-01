@@ -195,6 +195,11 @@ async fn spa_tail(state: State<AppState>, Path(tail): Path<String>) -> Response 
 }
 
 async fn serve_local_media(state: State<AppState>, Path(key): Path<String>) -> Response {
+    static MEDIA_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    let sem = MEDIA_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16)));
+    let Ok(_permit) = sem.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     let storage = state.syncer.storage();
     let cfg = storage.config();
     let allow_public = storage.is_local_enabled()
@@ -385,6 +390,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/v1/settings/worker-compression",
                 get(routes_miniapp::get_worker_compression)
                     .patch(routes_miniapp::update_worker_compression),
+            )
+            .route(
+                "/api/v1/settings/channel-tags",
+                get(routes_miniapp::get_channel_tags).patch(routes_miniapp::update_channel_tags),
             )
             .route("/api/v1/storage/scan", post(routes_miniapp::scan_storage))
             .route(

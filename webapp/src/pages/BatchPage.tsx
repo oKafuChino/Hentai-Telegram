@@ -26,7 +26,9 @@ export function BatchPage({
   const [loadingList, setLoadingList] = useState(true);
   const reqIdRef = useRef(0);
   const previewReqIdRef = useRef(0);
+  const loadInFlightRef = useRef(false);
   const mountedRef = useRef(true);
+  const busyActionRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -41,6 +43,8 @@ export function BatchPage({
       : batches.some((b) => b.has_active || b.submit_state === "SUBMITTING");
 
   const loadList = async (silent = false) => {
+    if (silent && loadInFlightRef.current) return;
+    loadInFlightRef.current = true;
     const reqId = ++reqIdRef.current;
     if (!silent) setLoadingList(true);
     try {
@@ -58,6 +62,7 @@ export function BatchPage({
         onToast(err instanceof Error ? err.message : "加载任务列表失败");
       }
     } finally {
+      loadInFlightRef.current = false;
       if (mountedRef.current && reqId === reqIdRef.current) setLoadingList(false);
     }
   };
@@ -99,11 +104,13 @@ export function BatchPage({
   };
 
   const handleSubmit = async () => {
+    if (submitting || busyActionRef.current) return;
     if (!rawText.trim()) {
       onToast("请先输入要下载的漫画 ID 或链接");
       return;
     }
     previewReqIdRef.current += 1;
+    busyActionRef.current = true;
     hapticLight();
     setSubmitting(true);
     try {
@@ -113,6 +120,7 @@ export function BatchPage({
         notify_bot: notifyBot,
         gallery_source: gallerySource,
       });
+      if (!mountedRef.current) return;
       hapticNotify("success");
       setRawText("");
       setPreview(null);
@@ -121,10 +129,12 @@ export function BatchPage({
       onToast(`已提交批次（共 ${created.stats.total} 条），正在后台解析入队`);
       loadList(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "提交批量任务失败");
     } finally {
-      setSubmitting(false);
+      busyActionRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -132,10 +142,11 @@ export function BatchPage({
     hapticLight();
     try {
       const res = await api.cancelBatch(batchId);
+      if (!mountedRef.current) return;
       onToast(`已请求取消 ${res.cancelled_count} 个未完成任务`);
       loadList(true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "取消批次失败");
+      if (mountedRef.current) onToast(err instanceof Error ? err.message : "取消批次失败");
     }
   };
 

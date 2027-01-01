@@ -12,6 +12,39 @@ use std::path::Path;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
+/// DNS resolver that rejects any non-public IP address at connect time (defeats DNS rebinding SSRF).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PublicIpResolver;
+
+impl reqwest::dns::Resolve for PublicIpResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let mut out = Vec::new();
+            for addr in addrs {
+                if !ht_core::security::is_public_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("拒绝连接到非公网地址: {}", addr.ip()),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                out.push(addr);
+            }
+            if out.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("域名无可用解析结果: {host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(out.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Stream an HTTP image response directly to disk with bounded size (minimal RAM).
 pub async fn stream_response_to_file(
     resp: Response,

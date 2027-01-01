@@ -69,10 +69,15 @@ const SECRET_ENV_SUBSTRINGS: &[&str] = &[
     "PASSWD",
     "API_KEY",
     "ACCESS_KEY",
+    "KEY_ID",
+    "APPLICATION_KEY",
     "PRIVATE_KEY",
     "COOKIE",
     "USERHASH",
     "WEBHOOK",
+    "CREDENTIAL",
+    "AUTH",
+    "SESSION",
 ];
 
 fn env_allowed(key: &str) -> bool {
@@ -121,7 +126,15 @@ impl ProcessGroupGuard {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        if let Some(p) = self.pid.take() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &p.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             self.pid = None;
         }
@@ -172,6 +185,9 @@ impl CommandProvider {
         if argv.is_empty() || argv.iter().any(|s| s.is_empty()) {
             return Err("PROVIDER_COMMAND must be a nonempty JSON argv list".to_string());
         }
+        if timeout_secs == 0 {
+            return Err("PROVIDER_TIMEOUT must be greater than 0".to_string());
+        }
         Ok(Self {
             argv,
             timeout: Duration::from_secs(timeout_secs),
@@ -210,30 +226,37 @@ impl CommandProvider {
         let mut stdout = child.stdout.take();
 
         let run_future = async {
-            if let Some(mut s) = stdin.take() {
-                let _ = s.write_all(line.as_bytes()).await;
-                let _ = s.shutdown().await;
-            }
-            let mut out = Vec::new();
-            if let Some(mut r) = stdout.take() {
-                let mut chunk = [0u8; 65536];
-                loop {
-                    let n = r.read(&mut chunk).await.map_err(|_| {
-                        JobError::job("PROVIDER_FAILED", "读取数据源输出失败", true)
-                    })?;
-                    if n == 0 {
-                        break;
-                    }
-                    if out.len() + n > MAX_STDOUT_BYTES {
-                        return Err(JobError::job(
-                            "PROVIDER_PROTOCOL",
-                            "数据源输出超出限制",
-                            false,
-                        ));
-                    }
-                    out.extend_from_slice(&chunk[..n]);
+            let write_fut = async {
+                if let Some(mut s) = stdin.take() {
+                    let _ = s.write_all(line.as_bytes()).await;
+                    let _ = s.shutdown().await;
                 }
-            }
+            };
+            let read_fut = async {
+                let mut out = Vec::new();
+                if let Some(mut r) = stdout.take() {
+                    let mut chunk = [0u8; 65536];
+                    loop {
+                        let n = r.read(&mut chunk).await.map_err(|_| {
+                            JobError::job("PROVIDER_FAILED", "读取数据源输出失败", true)
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        if out.len() + n > MAX_STDOUT_BYTES {
+                            return Err(JobError::job(
+                                "PROVIDER_PROTOCOL",
+                                "数据源输出超出限制",
+                                false,
+                            ));
+                        }
+                        out.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Ok::<Vec<u8>, JobError>(out)
+            };
+            let (_, read_res) = tokio::join!(write_fut, read_fut);
+            let out = read_res?;
             let status = child
                 .wait()
                 .await
@@ -283,7 +306,7 @@ impl CommandProvider {
             .as_object()
             .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源返回格式不正确", false))?;
 
-        if let Some(err_val) = obj.get("error") {
+        if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
             let err_obj = err_val
                 .as_object()
                 .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源返回格式不正确", false))?;
@@ -298,7 +321,12 @@ impl CommandProvider {
             };
             let retryable = matches!(
                 code,
-                "TIMEOUT" | "RATE_LIMIT" | "NETWORK" | "SERVER_ERROR" | "JM_RESPONSE_UNEXPECTED"
+                "TIMEOUT"
+                    | "RATE_LIMIT"
+                    | "NETWORK"
+                    | "SERVER_ERROR"
+                    | "JM_RESPONSE_UNEXPECTED"
+                    | "PROVIDER_KILLED"
             );
             let raw_delay = err_obj
                 .get("retry_after")
@@ -327,6 +355,8 @@ impl CommandProvider {
         let title = res
             .get("title")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源章节信息不完整", false))?
             .to_string();
         let ch_arr = res
@@ -341,9 +371,11 @@ impl CommandProvider {
                 .get("id")
                 .and_then(|v| {
                     v.as_str()
+                        .map(str::trim)
                         .map(String::from)
                         .or_else(|| v.as_i64().map(|n| n.to_string()))
                 })
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| JobError::job("PROVIDER_PROTOCOL", "数据源章节信息不完整", false))?;
             let ctitle = item
                 .get("title")

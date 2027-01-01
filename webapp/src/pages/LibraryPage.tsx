@@ -61,12 +61,13 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
   }, []);
 
   useEffect(() => {
+    if (query === debouncedQuery) return;
     const t = window.setTimeout(() => {
       setPage(1);
       setDebouncedQuery(query);
     }, 300);
     return () => window.clearTimeout(t);
-  }, [query]);
+  }, [query, debouncedQuery]);
 
   const loadList = async (silent = false) => {
     const reqId = ++listReqIdRef.current;
@@ -181,7 +182,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
             window.clearInterval(timerRef.current);
             timerRef.current = null;
           }
-          if (mountedRef.current) {
+          if (mountedRef.current && (!expectedKey || currentDetailKeyRef.current === expectedKey)) {
             onUpdate({ ...job, status: "FAILED", error: "进度轮询中断，请刷新查看结果" });
             onToast("进度轮询中断，请稍后刷新查看");
           }
@@ -293,7 +294,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       onToast(
         `已删除：Telegraph ${res.deleted_telegraph_count ?? 0} 篇 · 频道 ${
           res.deleted_channel_msgs ?? 0
-        } 条 · R2 ${res.deleted_r2_count ?? 0} 个文件`,
+        } 条 · 云端对象存储 (S3/R2) ${res.deleted_r2_count ?? 0} 个文件`,
       );
       loadList(true);
     } catch (err) {
@@ -421,7 +422,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
               setStatus((e.target as HTMLSelectElement).value);
             }}
           >
-            <option value="all">状态：全部 ({total})</option>
+            <option value="all">状态：全部</option>
             <option value="completed">已完成发布</option>
             <option value="active">处理中 / 排队中</option>
             <option value="failed">失败 / 已取消</option>
@@ -547,9 +548,13 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
         {showDangerZone && (
           <div style={{ marginTop: "10px", paddingTop: "10px", borderTop: "1px solid var(--sep)" }}>
             <p class="top-sub" style={{ margin: "0 0 10px" }}>
-              将彻底移除在库全部漫画记录、本地缓存、R2 对象存储文件、Telegraph 页面及频道推文。此操作不可逆！
+              将彻底移除在库全部漫画记录、本地缓存、云端对象存储 (S3/R2) 文件、Telegraph 页面及频道推文。此操作不可逆！
             </p>
-            <button class="btn btn-danger btn-sm" onClick={() => setConfirmDeleteAll(true)}>
+            <button
+              class="btn btn-danger btn-sm"
+              disabled={startingDeleteAll || deleteAllJob?.status === "RUNNING"}
+              onClick={() => setConfirmDeleteAll(true)}
+            >
               清空全库内容
             </button>
           </div>
@@ -673,13 +678,17 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
                     )}
                     <button
                       class="btn btn-sm"
-                      disabled={activeJob?.status === "RUNNING"}
+                      disabled={startingRepublish || activeJob?.status === "RUNNING"}
                       onClick={handleRepublish}
                     >
                       重发 Telegraph
                     </button>
-                    <button class="btn btn-sm" onClick={handleRedownload}>
-                      强制重下
+                    <button
+                      class="btn btn-sm"
+                      disabled={redownloading || activeJob?.status === "RUNNING"}
+                      onClick={handleRedownload}
+                    >
+                      {redownloading ? "重下中..." : "强制重下"}
                     </button>
                     <button class="btn btn-sm btn-danger" onClick={() => setConfirmDeleteOne(detail)}>
                       删除漫画
@@ -769,7 +778,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       {confirmDeleteOne && (
         <ConfirmModal
           title={`确认删除 ${confirmDeleteOne.display_id}？`}
-          message={`将清除《${confirmDeleteOne.title}》的：\n• 本地数据库记录与缓存文件\n• Cloudflare R2 对象存储图片\n• Telegraph 页面内容\n• 尝试撤回 Telegram 频道消息（若 Bot 缺权限或消息已超 48 小时，需在频道手动清理）`}
+          message={`将清除《${confirmDeleteOne.title}》的：\n• 本地数据库记录与缓存文件\n• 云端对象存储 (S3/R2) 图片\n• Telegraph 页面内容\n• 尝试撤回 Telegram 频道消息（若 Bot 缺权限或消息已超 48 小时，需在频道手动清理）`}
           confirmText="彻底删除"
           danger
           busy={deletingOne}
@@ -781,7 +790,7 @@ export function LibraryPage({ onToast }: { onToast: (msg: string) => void }) {
       {confirmDeleteAll && (
         <ConfirmModal
           title="危险：清空全库所有内容"
-          message="此操作将删除数据库中的所有漫画、缓存、R2 对象、Telegraph 页面及频道消息，且无法恢复！"
+          message="此操作将删除数据库中的所有漫画、缓存、云端对象存储 (S3/R2) 对象、Telegraph 页面及频道消息，且无法恢复！"
           confirmText="确认全部清空"
           danger
           busy={startingDeleteAll}

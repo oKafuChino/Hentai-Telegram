@@ -189,6 +189,7 @@ fn build_http_client(timeout_secs: u64) -> Result<Client, String> {
         .connect_timeout(Duration::from_secs(15.min(timeout_secs.max(5))))
         .pool_max_idle_per_host(6)
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(ht_providers::PublicIpResolver))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
@@ -308,7 +309,8 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
         &settings.telegram_channel_id,
         &settings.telegram_cache_chat_id,
         settings.instant_view_prewarm_delay,
-    );
+    )
+    .with_default_tags(settings.channel_default_tags.clone());
 
     let http = build_http_client(settings.operation_timeout)?;
     let (jm_provider, exhentai_provider, ehentai_provider, nhentai_provider) =
@@ -431,16 +433,15 @@ async fn run_main(settings: Settings, static_dir: PathBuf, logs: RecentLogs) -> 
     let cancel = CancellationToken::new();
     let mut handles = Vec::new();
 
-    // Heartbeat file writer for container healthcheck
+    // Heartbeat file writer for container healthcheck (only reads hb_atomic so hung loops trip health).
     let hb_file = data_dir.join("heartbeat");
     let hb_cancel = cancel.clone();
     let hb_atomic = heartbeat_ms.clone();
     handles.push(tokio::spawn(async move {
         while !hb_cancel.is_cancelled() {
-            let now = unix_now();
-            hb_atomic.store((now * 1000.0) as i64, Ordering::Relaxed);
+            let hb_ts = hb_atomic.load(Ordering::Relaxed) as f64 / 1000.0;
             let tmp = hb_file.with_extension("tmp");
-            if tokio::fs::write(&tmp, format!("{now:.3}\n")).await.is_ok() {
+            if tokio::fs::write(&tmp, format!("{hb_ts:.3}\n")).await.is_ok() {
                 let _ = tokio::fs::rename(&tmp, &hb_file).await;
             }
             tokio::select! {
@@ -766,6 +767,13 @@ async fn main() {
             Err(e) => Err(e),
         },
         Commands::BackupR2 => {
+            let _lock = match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{}", redact_secrets(&e, &secrets, false, Some(800)));
+                    std::process::exit(1);
+                }
+            };
             let s3 = S3Client::from_settings(&settings);
             let syncer = LibrarySyncer::new(s3);
             match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
@@ -805,6 +813,13 @@ async fn main() {
             }
         }
         Commands::BackupLibrary => {
+            let _lock = match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{}", redact_secrets(&e, &secrets, false, Some(800)));
+                    std::process::exit(1);
+                }
+            };
             let s3 = S3Client::from_settings(&settings);
             match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {
                 Ok(db) => {
@@ -870,6 +885,13 @@ async fn main() {
             direction,
             include_media,
         } => {
+            let _lock = match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{}", redact_secrets(&e, &secrets, false, Some(800)));
+                    std::process::exit(1);
+                }
+            };
             let dir = match SyncDirection::parse_alias(&direction) {
                 Ok(d) => d,
                 Err(e) => {
@@ -910,16 +932,12 @@ async fn main() {
             skip_backup,
             restore_db,
         } => {
-            let _lock = if restore_db {
-                match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        eprintln!("{}", redact_secrets(&e, &secrets, false, Some(800)));
-                        std::process::exit(1);
-                    }
+            let _lock = match InstanceLock::acquire(&resolve_data_dir(&settings).join("master.lock")) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{}", redact_secrets(&e, &secrets, false, Some(800)));
+                    std::process::exit(1);
                 }
-            } else {
-                None
             };
             let s3 = S3Client::from_settings(&settings);
             match resolve_db_path(&settings).and_then(|p| Db::open(&p)) {

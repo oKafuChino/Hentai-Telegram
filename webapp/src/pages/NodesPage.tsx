@@ -79,6 +79,7 @@ export function NodesPage({
   const [loadingLogs, setLoadingLogs] = useState(false);
   const mountedRef = useRef(true);
   const nodesReqIdRef = useRef(0);
+  const nodesInFlightRef = useRef(false);
   const logsReqIdRef = useRef(0);
 
   useEffect(() => {
@@ -89,6 +90,8 @@ export function NodesPage({
   }, []);
 
   const loadNodes = async (silent = false) => {
+    if (silent && nodesInFlightRef.current) return;
+    nodesInFlightRef.current = true;
     const reqId = ++nodesReqIdRef.current;
     if (!silent) setLoading(true);
     try {
@@ -107,6 +110,7 @@ export function NodesPage({
         onToast(err instanceof Error ? err.message : "加载节点状态失败");
       }
     } finally {
+      nodesInFlightRef.current = false;
       if (mountedRef.current && reqId === nodesReqIdRef.current) setLoading(false);
     }
   };
@@ -213,6 +217,10 @@ export function NodesPage({
     setCreating(true);
     try {
       const res = await api.createNode({ name: cleanName, capabilities: newNodeCaps, priority: prio });
+      if (!mountedRef.current) {
+        onToast(`节点「${res.node.name}」已创建，但页面已切换未能展示一次性令牌，请前往节点列表轮换令牌`);
+        return;
+      }
       hapticNotify("success");
       setShowCreateModal(false);
       setNewNodeName("");
@@ -221,10 +229,11 @@ export function NodesPage({
       setIssuedTokenInfo({ node: res.node, token: res.token, rotated: false });
       loadNodes(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "创建节点失败");
     } finally {
-      setCreating(false);
+      if (mountedRef.current) setCreating(false);
     }
   };
 
@@ -235,8 +244,10 @@ export function NodesPage({
       const updated = await api.updateWorkerCompression({
         worker_compress_enabled: workerCompressEnabled,
       });
-      setWorkerCompressEnabled(Boolean(updated.worker_compress_enabled));
+      nodesReqIdRef.current += 1;
       setCompressDirty(false);
+      if (!mountedRef.current) return;
+      setWorkerCompressEnabled(Boolean(updated.worker_compress_enabled));
       hapticNotify("success");
       onToast(
         updated.worker_compress_enabled
@@ -267,9 +278,11 @@ export function NodesPage({
     setSavingShard(true);
     try {
       const updated = await api.updateSharding({ enabled: shardEnabled, shard_pages: pages });
+      nodesReqIdRef.current += 1;
+      setShardDirty(false);
+      if (!mountedRef.current) return;
       setShardEnabled(Boolean(updated.enabled));
       setShardPagesInput(String(updated.shard_pages ?? 0));
-      setShardDirty(false);
       hapticNotify("success");
       onToast(
         updated.enabled
@@ -406,15 +419,20 @@ export function NodesPage({
     setBusyNodeId(target.id);
     try {
       const res = await api.rotateNodeToken(target.id);
+      if (!mountedRef.current) {
+        onToast(`节点「${target.name}」令牌已轮换，但页面已切换未能展示一次性令牌，请重新轮换`);
+        return;
+      }
       hapticNotify("success");
       setConfirmRotateNode(null);
       setIssuedTokenInfo({ node: res.node, token: res.token, rotated: true });
       loadNodes(true);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "轮换令牌失败");
     } finally {
-      setBusyNodeId(null);
+      if (mountedRef.current) setBusyNodeId(null);
     }
   };
 
@@ -1082,7 +1100,17 @@ export function NodesPage({
       </div>
 
       {showCreateModal && (
-        <div class="modal-backdrop" onClick={() => !creating && setShowCreateModal(false)}>
+        <div
+          class="modal-backdrop"
+          onClick={() => {
+            if (!creating) {
+              setShowCreateModal(false);
+              setNewNodeName("");
+              setNewNodeCaps([...ALL_SOURCES]);
+              setNewNodePriority("0");
+            }
+          }}
+        >
           <div class="sheet" style={{ maxWidth: "480px" }} onClick={(e) => e.stopPropagation()}>
             <h3 style={{ margin: "0 0 10px", fontSize: "16px" }}>新增远程下载节点</h3>
             <div style={{ marginBottom: "12px" }}>

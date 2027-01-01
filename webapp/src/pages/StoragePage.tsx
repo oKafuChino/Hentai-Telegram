@@ -122,9 +122,11 @@ export function StoragePage({
     setSaving(true);
     try {
       const res = await api.updateStorage(draft);
+      storageReqIdRef.current += 1;
+      dirtyRef.current = false;
+      if (!mountedRef.current) return;
       setStatus(res);
       setDraft({ ...res.config });
-      dirtyRef.current = false;
       hapticNotify("success");
       onToast(
         res.effective_backup
@@ -135,10 +137,11 @@ export function StoragePage({
       );
       onRefreshMe?.();
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "保存存储策略失败");
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -169,7 +172,14 @@ export function StoragePage({
   };
 
   const handleOneClickSync = async () => {
-    if (startingSyncRef.current || syncJob?.status === "RUNNING") return;
+    if (
+      startingSyncRef.current ||
+      startingPullRef.current ||
+      syncJob?.status === "RUNNING" ||
+      pullJob?.status === "RUNNING"
+    ) {
+      return;
+    }
     startingSyncRef.current = true;
     hapticLight();
     try {
@@ -177,13 +187,17 @@ export function StoragePage({
         include_media: syncIncludeMedia,
         direction: syncDirection,
       });
+      if (!mountedRef.current) return;
       setSyncJob(job);
       setLastSyncResult(null);
       if (syncPollRef.current !== null) {
         window.clearInterval(syncPollRef.current);
       }
       let syncErrs = 0;
+      let syncInFlight = false;
       syncPollRef.current = window.setInterval(async () => {
+        if (syncInFlight) return;
+        syncInFlight = true;
         try {
           const latest = await api.getJob(job.id);
           syncErrs = 0;
@@ -219,9 +233,12 @@ export function StoragePage({
             syncPollRef.current = null;
             if (mountedRef.current) onToast("同步进度轮询中断，请稍后刷新查看");
           }
+        } finally {
+          syncInFlight = false;
         }
       }, 1000);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "启动同步失败");
     } finally {
@@ -230,7 +247,14 @@ export function StoragePage({
   };
 
   const handlePullAllFromCloud = async () => {
-    if (startingPullRef.current || pullJob?.status === "RUNNING") return;
+    if (
+      startingPullRef.current ||
+      startingSyncRef.current ||
+      pullJob?.status === "RUNNING" ||
+      syncJob?.status === "RUNNING"
+    ) {
+      return;
+    }
     startingPullRef.current = true;
     hapticLight();
     try {
@@ -239,13 +263,17 @@ export function StoragePage({
         include_backup: pullIncludeBackup,
         restore_db: pullRestoreDb,
       });
+      if (!mountedRef.current) return;
       setPullJob(job);
       setLastPullResult(null);
       if (pullPollRef.current !== null) {
         window.clearInterval(pullPollRef.current);
       }
       let pullErrs = 0;
+      let pullInFlight = false;
       pullPollRef.current = window.setInterval(async () => {
+        if (pullInFlight) return;
+        pullInFlight = true;
         try {
           const latest = await api.getJob(job.id);
           pullErrs = 0;
@@ -281,9 +309,12 @@ export function StoragePage({
             pullPollRef.current = null;
             if (mountedRef.current) onToast("拉取进度轮询中断，请稍后刷新查看");
           }
+        } finally {
+          pullInFlight = false;
         }
       }, 1000);
     } catch (err) {
+      if (!mountedRef.current) return;
       hapticNotify("error");
       onToast(err instanceof Error ? err.message : "启动拉取失败");
     } finally {

@@ -506,3 +506,8 @@ export interface AdminJob {
   created_at: number;
   updated_at: number;
 }
+
+export interface ChannelTagsSetting {
+  default_tags: string[];
+  env_default: string[];
+}
